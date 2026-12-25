@@ -3,10 +3,11 @@ import io
 import json
 import os
 import tarfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 
 import pytest
 
+from app.services.node_nvram_recovery import NvramRecoveryEngine
 from app.services.runtime.dynamips_snapshot import (
     DynamipsSnapshotError,
     DynamipsSnapshotStore,
@@ -19,7 +20,9 @@ from app.services.runtime.nvram_recovery import (
     MAX_ARCHIVE_BYTES,
     MAX_COMPONENT_BYTES,
     NativeCapture,
+    NativeComponent,
     NvramRecoveryError,
+    NvramRecoveryStore,
 )
 
 
@@ -605,3 +608,422 @@ def test_dynamips_adapter_legacy_rejects_permissive_archive_mode(tmp_path):
     with pytest.raises(NvramRecoveryError) as excinfo:
         adapter.legacy()
     assert excinfo.value.code == "invalid_archive"
+
+
+def engine_for(tmp_path, adapter, node_type="iol", template="router", image="router.bin"):
+    node = {"id": 1, "name": "R1", "type": node_type, "template": template, "image": image}
+    return NvramRecoveryEngine(tmp_path, "lab-a", node, adapter)
+
+
+class FrozenDateTime:
+    fixed = datetime(2026, 12, 24, 12, 0, 0, tzinfo=UTC)
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.fixed
+
+
+def freeze_clock(monkeypatch):
+    monkeypatch.setattr("app.services.node_nvram_recovery.datetime", FrozenDateTime)
+
+
+def test_capture_imports_legacy_and_selects_new_point(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    IolLauncher.capture_snapshot(tmp_path, IolSource(application_id=1))
+    before = (tmp_path / "iol-snapshot.tar").read_bytes()
+    (tmp_path / "nvram_00001").write_bytes(b"b")
+    engine = engine_for(tmp_path, adapter)
+    captured = engine.capture("after change")
+    history = engine.list()
+    assert captured["active"] is True
+    assert captured["legacy_source"] is False
+    assert len(history) == 2
+    assert sum(bool(item["legacy_source"]) for item in history) == 1
+    imported = next(item for item in history if item["legacy_source"])
+    assert imported["active"] is False
+    assert imported["label"] == "Legacy snapshot"
+    assert imported["name"].endswith("-legacy.tar")
+    assert (tmp_path / "iol-snapshot.tar").read_bytes() == before
+
+
+def test_multiple_captures_keep_newest_first_and_only_latest_active(tmp_path, monkeypatch):
+    freeze_clock(monkeypatch)
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    first = engine.capture("first")
+    second = engine.capture("second")
+    third = engine.capture("third")
+    history = engine.list()
+    assert [item["name"] for item in history] == [third["name"], second["name"], first["name"]]
+    assert [item["active"] for item in history] == [True, False, False]
+    assert [item["label"] for item in history] == ["third", "second", "first"]
+
+
+def test_legacy_list_is_read_only(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    IolLauncher.capture_snapshot(tmp_path, IolSource(application_id=1))
+    before = (tmp_path / "iol-snapshot.tar").read_bytes()
+    engine = engine_for(tmp_path, adapter)
+    listed = engine.list()
+    assert listed[0]["name"] == "iol-snapshot.tar"
+    assert listed[0]["active"] is True
+    assert listed[0]["legacy"] is True
+    assert listed[0]["captured_at"]
+    assert listed[0]["sha256"] == hashlib.sha256(before).hexdigest()
+    assert not (tmp_path / "nvram-recovery").exists()
+    assert (tmp_path / "iol-snapshot.tar").read_bytes() == before
+
+
+def test_list_without_pointer_keeps_legacy_active_beside_inactive_points(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    IolLauncher.capture_snapshot(tmp_path, IolSource(application_id=1))
+    store = NvramRecoveryStore(tmp_path)
+    manifest = {
+        "version": 1,
+        "kind": "nvram-recovery-point",
+        "name": "20261224T120000Z-base.tar",
+        "label": "base",
+        "captured_at": "2026-12-24T12:00:00Z",
+        "legacy_source": False,
+        "lab_id": "lab-a",
+        "node": {"id": 1, "name": "R1", "type": "iol", "template": "router", "image": "router.bin"},
+        "runtime": {"platform": None, "application_id": 1, "vm_name": None, "vm_id": None},
+        "files": [{
+            "name": "nvram_00001",
+            "member": "files/nvram_00001",
+            "component": "nvram",
+            "bytes": 1,
+            "sha256": hashlib.sha256(b"b").hexdigest(),
+        }],
+    }
+    store.publish(manifest["name"], manifest, (NativeComponent("nvram_00001", "nvram", b"b"),))
+    engine = engine_for(tmp_path, adapter)
+    listed = engine.list()
+    assert [item["name"] for item in listed] == ["20261224T120000Z-base.tar", "iol-snapshot.tar"]
+    assert listed[0]["active"] is False
+    assert listed[1]["active"] is True
+    assert listed[1]["legacy"] is True
+    assert "native_capture" not in listed[1]
+
+
+def test_corrupt_pointer_fails_closed_and_never_falls_back_to_legacy(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    IolLauncher.capture_snapshot(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    first = engine.capture("first")
+    pointer = tmp_path / "nvram-recovery" / "active.json"
+    pointer.write_text("{}", encoding="utf-8")
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.list()
+    assert excinfo.value.code == "invalid_selection"
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.capture("second")
+    assert excinfo.value.code == "invalid_selection"
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        NvramRecoveryStore(tmp_path).list()
+    assert excinfo.value.code == "invalid_selection"
+    assert (tmp_path / "nvram-recovery" / "points" / first["name"]).exists()
+    assert (tmp_path / "iol-snapshot.tar").exists()
+
+
+def test_label_is_trimmed_and_slugified_for_the_point_name(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    point = engine.capture("  Base Config_1. ")
+    assert point["label"] == "Base Config_1."
+    assert point["name"].endswith("-base-config-1.tar")
+
+
+def test_empty_label_normalizes_to_none_and_whitespace_only_is_rejected(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    assert engine.capture("")["label"] is None
+    assert engine.capture(None)["label"] is None
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.capture("   ")
+    assert excinfo.value.code == "invalid_label"
+
+
+@pytest.mark.parametrize("label", ["bad/slash", "bad:colon", "x" * 65])
+def test_invalid_label_characters_and_length_are_refused(tmp_path, label):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.capture(label)
+    assert excinfo.value.code == "invalid_label"
+
+
+def test_slug_is_limited_to_32_characters(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    point = engine.capture("A" * 40)
+    slug = point["name"].split("-", 1)[1].removesuffix(".tar")
+    assert slug == "a" * 32
+
+
+def test_timestamp_name_collisions_get_numeric_suffixes_without_overwrite(tmp_path, monkeypatch):
+    freeze_clock(monkeypatch)
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    first = engine.capture("dup")
+    (tmp_path / "nvram_00001").write_bytes(b"b")
+    second = engine.capture("dup")
+    (tmp_path / "nvram_00001").write_bytes(b"c")
+    third = engine.capture("dup")
+    assert [first["name"], second["name"], third["name"]] == [
+        "20261224T120000Z-dup.tar",
+        "20261224T120000Z-dup-2.tar",
+        "20261224T120000Z-dup-3.tar",
+    ]
+
+    def member_bytes(name):
+        with engine.open(name) as handle:
+            raw = handle.read()
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+            return archive.extractfile("files/nvram_00001").read()
+
+    assert member_bytes(first["name"]) == b"a"
+    assert member_bytes(third["name"]) == b"c"
+
+
+def test_capture_refuses_beyond_point_limit_without_mutation(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    for _ in range(64):
+        engine.capture()
+    selected = NvramRecoveryStore(tmp_path).selection()["name"]
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.capture()
+    assert excinfo.value.code == "point_limit"
+    assert excinfo.value.status == 409
+    history = engine.list()
+    assert len(history) == 64
+    assert sum(1 for item in history if item["active"]) == 1
+    assert next(item for item in history if item["active"])["name"] == selected
+    assert NvramRecoveryStore(tmp_path).selection()["name"] == selected
+
+
+def test_native_capture_failure_leaves_history_and_pointer_unchanged(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    first = engine.capture("first")
+    (tmp_path / "nvram_00001").unlink()
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.capture("second")
+    assert excinfo.value.code == "nvram_missing"
+    history = engine.list()
+    assert [item["name"] for item in history] == [first["name"]]
+    assert history[0]["active"] is True
+
+
+def test_pointer_publication_failure_keeps_new_point_inactive(tmp_path, monkeypatch):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    first = engine.capture("first")
+    (tmp_path / "nvram_00001").write_bytes(b"b")
+
+    def fail_write(path, payload):
+        raise NvramRecoveryError("store_busy", "The selection is being updated.", status=409)
+
+    monkeypatch.setattr("app.services.runtime.nvram_recovery._atomic_private_write", fail_write)
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.capture("second")
+    assert excinfo.value.code == "store_busy"
+    history = {item["name"]: item for item in engine.list()}
+    assert history[first["name"]]["active"] is True
+    new_name = next(name for name in history if name != first["name"])
+    assert history[new_name]["active"] is False
+    assert history[new_name]["label"] == "second"
+
+
+def test_open_returns_verified_common_archive(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    point = engine.capture("base")
+    with engine.open(point["name"]) as handle:
+        assert handle.name == point["name"]
+        raw = handle.read()
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        assert archive.getnames() == ["manifest.json", "files/nvram_00001"]
+        manifest = json.loads(archive.extractfile("manifest.json").read())
+        assert manifest["label"] == "base"
+        assert archive.extractfile("files/nvram_00001").read() == b"a"
+
+
+def test_open_synthetic_legacy_download_returns_original_native_archive(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    IolLauncher.capture_snapshot(tmp_path, IolSource(application_id=1))
+    original = (tmp_path / "iol-snapshot.tar").read_bytes()
+    engine = engine_for(tmp_path, adapter)
+    with engine.open("iol-snapshot.tar") as handle:
+        raw = handle.read()
+    assert raw == original
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        assert archive.extractfile("nvram_00001").read() == b"a"
+
+
+@pytest.mark.parametrize("name", ["missing.tar", "../escape.tar", "iol-snapshot.tar"])
+def test_open_unknown_or_hidden_names_fail_closed(tmp_path, name):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    engine.capture("base")
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.open(name)
+    assert excinfo.value.code == "invalid_point_name"
+
+
+def test_open_legacy_active_exports_selected_point_in_native_format(tmp_path, monkeypatch):
+    freeze_clock(monkeypatch)
+    (tmp_path / "nvram_00001").write_bytes(b"config-a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    point = engine.capture("base")
+    (tmp_path / "nvram_00001").write_bytes(b"config-b")
+    with engine.open_legacy_active() as handle:
+        raw = handle.read()
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        assert archive.getnames() == ["nvram_00001"]
+        assert archive.extractfile("nvram_00001").read() == b"config-a"
+    assert point["captured_at"] == "2026-12-24T12:00:00Z"
+
+
+def test_open_legacy_active_without_pointer_returns_legacy_native_archive(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    IolLauncher.capture_snapshot(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    with engine.open_legacy_active() as handle:
+        raw = handle.read()
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        assert archive.extractfile("nvram_00001").read() == b"a"
+    assert not (tmp_path / "nvram-recovery").exists()
+
+
+def test_open_legacy_active_without_any_point_is_not_found(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.open_legacy_active()
+    assert excinfo.value.code == "point_not_found"
+    assert excinfo.value.status == 404
+
+
+def test_delete_inactive_point_and_refuse_active_or_unknown(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    first = engine.capture("first")
+    second = engine.capture("second")
+    engine.delete(first["name"])
+    assert [item["name"] for item in engine.list()] == [second["name"]]
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.delete(second["name"])
+    assert excinfo.value.code == "active_point"
+    assert excinfo.value.status == 409
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.delete("missing.tar")
+    assert excinfo.value.code == "invalid_point_name"
+
+
+def test_delete_synthetic_legacy_point_is_refused(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    IolLauncher.capture_snapshot(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.delete("iol-snapshot.tar")
+    assert excinfo.value.code == "active_point"
+    assert (tmp_path / "iol-snapshot.tar").exists()
+
+
+def test_delete_corrupt_point_fails_closed(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    engine.capture("first")
+    second = engine.capture("second")
+    corrupt = tmp_path / "nvram-recovery" / "points" / second["name"]
+    corrupt.write_bytes(b"garbage")
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.delete(second["name"])
+    assert excinfo.value.code == "invalid_archive"
+    assert corrupt.exists()
+
+
+def test_dynamips_capture_imports_legacy_once_and_selects_native(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-a")
+    source = DynamipsSource(platform="c3725", vm_name=vm_name)
+    DynamipsSnapshotStore.capture(tmp_path, vm_root=vm_root, platform="c3725", vm_name=vm_name)
+    (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-b")
+    adapter = DynamipsNvramAdapter(tmp_path, vm_root, source)
+    engine = engine_for(tmp_path, adapter, node_type="dynamips", template="c3725", image="c3725.bin")
+    captured = engine.capture("after change")
+    history = engine.list()
+    assert captured["active"] is True
+    assert len(history) == 2
+    assert sum(bool(item["legacy_source"]) for item in history) == 1
+    engine.capture("again")
+    assert sum(bool(item["legacy_source"]) for item in engine.list()) == 1
+    assert (tmp_path / "dynamips-snapshot.tar").exists()
+
+
+def test_dynamips_open_legacy_active_preserves_captured_at_and_components(tmp_path, monkeypatch):
+    freeze_clock(monkeypatch)
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-a")
+    (vm_root / f"c3725_{vm_name}_rommon_vars").write_bytes(b"vars-a")
+    source = DynamipsSource(platform="c3725", vm_name=vm_name)
+    adapter = DynamipsNvramAdapter(tmp_path, vm_root, source)
+    engine = engine_for(tmp_path, adapter, node_type="dynamips", template="c3725", image="c3725.bin")
+    point = engine.capture("base")
+    (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-b")
+    with engine.open_legacy_active() as handle:
+        raw = handle.read()
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        manifest = json.loads(archive.extractfile("manifest.json").read())
+        assert manifest["kind"] == "dynamips-nvram-snapshot"
+        assert manifest["platform"] == "c3725"
+        assert manifest["vm_name"] == vm_name
+        assert manifest["captured_at"] == point["captured_at"] == "2026-12-24T12:00:00Z"
+        assert archive.extractfile(f"files/c3725_{vm_name}_rom").read() == b"rom-a"
+        assert archive.extractfile(f"files/c3725_{vm_name}_rommon_vars").read() == b"vars-a"
+
+
+def test_dynamips_open_legacy_active_without_pointer_returns_legacy_archive(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-a")
+    source = DynamipsSource(platform="c3725", vm_name=vm_name)
+    DynamipsSnapshotStore.capture(tmp_path, vm_root=vm_root, platform="c3725", vm_name=vm_name)
+    adapter = DynamipsNvramAdapter(tmp_path, vm_root, source)
+    engine = engine_for(tmp_path, adapter, node_type="dynamips", template="c3725", image="c3725.bin")
+    with engine.open_legacy_active() as handle:
+        raw = handle.read()
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        manifest = json.loads(archive.extractfile("manifest.json").read())
+        assert manifest["kind"] == "dynamips-nvram-snapshot"
+        assert archive.extractfile(f"files/c3725_{vm_name}_rom").read() == b"rom-a"
+    assert not (tmp_path / "nvram-recovery").exists()

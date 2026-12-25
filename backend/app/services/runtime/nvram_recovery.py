@@ -68,6 +68,9 @@ class VerifiedRecoveryPoint:
     def close(self) -> None:
         self.handle.close()
 
+    def read(self, size: int = -1) -> bytes:
+        return self.handle.read(size)
+
     def __enter__(self) -> "VerifiedRecoveryPoint":
         return self
 
