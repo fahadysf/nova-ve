@@ -1,7 +1,14 @@
+import hashlib
+import io
+import json
+import os
+import tarfile
+
 import pytest
 
 from app.services.runtime.nvram_recovery import (
     NvramRecoveryError,
+    NvramRecoveryStore,
     NativeComponent,
     validate_manifest,
     validate_point_name,
@@ -354,3 +361,450 @@ def test_legacy_source_must_be_boolean():
     manifest["legacy_source"] = "false"
     with pytest.raises(NvramRecoveryError):
         validate_manifest(manifest, (NativeComponent("nvram_00001", "nvram", b"test"),))
+
+
+# --- Task 2: store lifecycle, pointer, and deletion ---
+
+
+def publish(store, name="20261224T120000Z-base.tar"):
+    manifest = iol_manifest()
+    manifest["name"] = name
+    return store.publish(name, manifest, (NativeComponent("nvram_00001", "nvram", b"test"),))
+
+
+def manifest_bytes(manifest):
+    return json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+
+
+def raw_archive(manifest_payload=None, members=()):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:") as archive:
+        if manifest_payload is not None:
+            info = tarfile.TarInfo("manifest.json")
+            info.size = len(manifest_payload)
+            info.mode = 0o600
+            info.mtime = 0
+            archive.addfile(info, io.BytesIO(manifest_payload))
+        for name, data in members:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o600
+            info.mtime = 0
+            archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def drop_point(tmp_path, name, payload, mode=0o600):
+    points = tmp_path / "nvram-recovery" / "points"
+    points.mkdir(parents=True, exist_ok=True)
+    target = points / name
+    target.write_bytes(payload)
+    os.chmod(target, mode)
+    return target
+
+
+def write_pointer(tmp_path, payload):
+    pointer = tmp_path / "nvram-recovery" / "active.json"
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    pointer.write_text(json.dumps(payload), encoding="utf-8")
+    os.chmod(pointer, 0o600)
+    return pointer
+
+
+def test_publish_read_activate_list_and_delete(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    assert store.selection() is None
+    with store.read(published["name"]) as point:
+        assert point.components[0]["sha256"] == published["files"][0]["sha256"]
+        assert point.handle.read(1)
+    active = store.activate(published["name"])
+    assert active["active"] is True
+    assert store.selection()["sha256"] == published["sha256"]
+    assert store.list()[0]["active"] is True
+
+
+def test_active_delete_is_refused_and_inactive_delete_works(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    first = publish(store)
+    store.activate(first["name"])
+    second = iol_manifest()
+    second["name"] = "20261224T120100Z-next.tar"
+    second["files"][0]["sha256"] = hashlib.sha256(b"next").hexdigest()
+    store.publish(second["name"], second, (NativeComponent("nvram_00001", "nvram", b"next"),))
+    with pytest.raises(NvramRecoveryError, match="active"):
+        store.delete(first["name"])
+    store.delete(second["name"])
+    assert [item["name"] for item in store.list()] == [first["name"]]
+
+
+def test_pointer_corruption_does_not_fallback(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    store.activate(published["name"])
+    (tmp_path / "nvram-recovery" / "active.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(NvramRecoveryError):
+        store.open_active()
+
+
+def test_publish_summary_fields_and_private_layout(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    assert published["name"] == "20261224T120000Z-base.tar"
+    assert published["label"] == "base"
+    assert published["captured_at"] == "2026-12-24T12:00:00Z"
+    assert published["legacy_source"] is False
+    assert published["legacy"] is False
+    assert published["valid"] is True
+    assert published["active"] is False
+    assert len(published["sha256"]) == 64
+    assert len(published["manifest_sha256"]) == 64
+    assert published["files"][0]["sha256"] == SHA_TEST
+    assert published["bytes"] == (tmp_path / "nvram-recovery" / "points" / published["name"]).stat().st_size
+    assert (tmp_path / "nvram-recovery").stat().st_mode & 0o777 == 0o700
+    assert (tmp_path / "nvram-recovery" / "points").stat().st_mode & 0o777 == 0o700
+    archive_path = tmp_path / "nvram-recovery" / "points" / published["name"]
+    assert archive_path.stat().st_mode & 0o777 == 0o600
+    with tarfile.open(archive_path, mode="r:") as archive:
+        members = archive.getmembers()
+        assert [member.name for member in members] == ["manifest.json", "files/nvram_00001"]
+        assert all(member.isreg() for member in members)
+        assert all(member.mode == 0o600 for member in members)
+        assert all(member.mtime == 0 for member in members)
+
+
+def test_publish_refuses_overwrite(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    first = publish(store)
+    with pytest.raises(NvramRecoveryError, match="exist") as excinfo:
+        publish(store)
+    assert excinfo.value.code == "point_exists"
+    assert excinfo.value.status == 409
+    with store.read(first["name"]) as point:
+        assert point.archive_sha256 == first["sha256"]
+
+
+def test_publish_refuses_symlink_target(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    victim = tmp_path / "victim.bin"
+    victim.write_bytes(b"victim")
+    points = tmp_path / "nvram-recovery" / "points"
+    points.mkdir(parents=True)
+    os.symlink(victim, points / "20261224T120000Z-base.tar")
+    with pytest.raises(NvramRecoveryError, match="exist"):
+        publish(store)
+    assert victim.read_bytes() == b"victim"
+
+
+def test_publish_cleans_up_temporary_files_on_readback_failure(tmp_path, monkeypatch):
+    store = NvramRecoveryStore(tmp_path)
+
+    def broken_read(name):
+        raise RuntimeError("read-back failed")
+
+    monkeypatch.setattr(store, "read", broken_read)
+    with pytest.raises(RuntimeError, match="read-back"):
+        publish(store)
+    points = tmp_path / "nvram-recovery" / "points"
+    assert list(points.iterdir()) == []
+
+
+def test_publish_keeps_existing_points_on_failure(tmp_path, monkeypatch):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+
+    def broken_read(name):
+        raise RuntimeError("read-back failed")
+
+    monkeypatch.setattr(store, "read", broken_read)
+    with pytest.raises(RuntimeError):
+        store.publish("20261224T120100Z-next.tar", iol_manifest(), (NativeComponent("nvram_00001", "nvram", b"next"),))
+    monkeypatch.undo()
+    assert [item["name"] for item in store.list()] == [published["name"]]
+    assert store.open_active() is None
+    assert list((tmp_path / "nvram-recovery" / "points").glob(".*.tmp")) == []
+
+
+def test_read_rejects_payload_before_manifest_member_order(tmp_path):
+    manifest = iol_manifest()
+    payload = raw_archive(
+        None, [("files/nvram_00001", b"test"), ("manifest.json", manifest_bytes(manifest))])
+    drop_point(tmp_path, manifest["name"], payload)
+    store = NvramRecoveryStore(tmp_path)
+    with pytest.raises(NvramRecoveryError, match="member"):
+        store.read(manifest["name"])
+
+
+def test_read_rejects_member_order_mismatch_against_manifest(tmp_path):
+    manifest = dynamips_manifest()
+    payload = raw_archive(manifest_bytes(manifest), [
+        ("files/c3725_i2_rom", b"test"),
+        ("files/c3725_nv_lab-a_n2_nvram", b"test"),
+    ])
+    drop_point(tmp_path, manifest["name"], payload)
+    store = NvramRecoveryStore(tmp_path)
+    with pytest.raises(NvramRecoveryError, match="invalid"):
+        store.read(manifest["name"])
+
+
+def test_read_rejects_extra_members(tmp_path):
+    manifest = iol_manifest()
+    payload = raw_archive(manifest_bytes(manifest), [
+        ("files/nvram_00001", b"test"),
+        ("files/nvram_00002", b"extra"),
+    ])
+    drop_point(tmp_path, manifest["name"], payload)
+    store = NvramRecoveryStore(tmp_path)
+    with pytest.raises(NvramRecoveryError):
+        store.read(manifest["name"])
+
+
+def test_read_rejects_non_regular_members(tmp_path):
+    manifest = iol_manifest()
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:") as archive:
+        info = tarfile.TarInfo("manifest.json")
+        raw = manifest_bytes(manifest)
+        info.size = len(raw)
+        archive.addfile(info, io.BytesIO(raw))
+        link = tarfile.TarInfo("files/nvram_00001")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "nvram_00001"
+        archive.addfile(link)
+    drop_point(tmp_path, manifest["name"], buffer.getvalue())
+    store = NvramRecoveryStore(tmp_path)
+    with pytest.raises(NvramRecoveryError, match="non-regular"):
+        store.read(manifest["name"])
+
+
+def test_read_rejects_member_digest_mismatch(tmp_path):
+    manifest = iol_manifest()
+    payload = raw_archive(manifest_bytes(manifest), [("files/nvram_00001", b"evil")])
+    drop_point(tmp_path, manifest["name"], payload)
+    store = NvramRecoveryStore(tmp_path)
+    with pytest.raises(NvramRecoveryError, match="digest|invalid"):
+        store.read(manifest["name"])
+
+
+def test_read_rejects_whole_archive_tampering(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    target = tmp_path / "nvram-recovery" / "points" / published["name"]
+    tampered = bytearray(target.read_bytes())
+    tampered[600] ^= 0xFF
+    target.write_bytes(bytes(tampered))
+    with pytest.raises(NvramRecoveryError):
+        store.read(published["name"])
+
+
+def test_read_rejects_oversized_archive(tmp_path):
+    drop_point(tmp_path, "20261224T120000Z-base.tar", b"x" * (100 * 1024 * 1024 + 1))
+    store = NvramRecoveryStore(tmp_path)
+    with pytest.raises(NvramRecoveryError, match="invalid"):
+        store.read("20261224T120000Z-base.tar")
+
+
+def test_read_rejects_oversized_manifest_member(tmp_path):
+    payload = raw_archive(b" " * (64 * 1024 + 1), [("files/nvram_00001", b"test")])
+    drop_point(tmp_path, "20261224T120000Z-base.tar", payload)
+    store = NvramRecoveryStore(tmp_path)
+    with pytest.raises(NvramRecoveryError):
+        store.read("20261224T120000Z-base.tar")
+
+
+def test_read_rejects_oversized_component_member(tmp_path):
+    manifest = iol_manifest()
+    big = b"x" * (32 * 1024 * 1024 + 1)
+    manifest["files"] = [dict(manifest["files"][0], bytes=len(big), sha256=hashlib.sha256(big).hexdigest())]
+    payload = raw_archive(manifest_bytes(manifest), [("files/nvram_00001", big)])
+    drop_point(tmp_path, manifest["name"], payload)
+    store = NvramRecoveryStore(tmp_path)
+    with pytest.raises(NvramRecoveryError, match="large|size"):
+        store.read(manifest["name"])
+
+
+def test_read_rejects_group_readable_archive(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    os.chmod(tmp_path / "nvram-recovery" / "points" / published["name"], 0o640)
+    with pytest.raises(NvramRecoveryError, match="invalid"):
+        store.read(published["name"])
+
+
+def test_read_rejects_symlink_point(tmp_path):
+    publish(NvramRecoveryStore(tmp_path))
+    points = tmp_path / "nvram-recovery" / "points"
+    os.symlink(points / "20261224T120000Z-base.tar", points / "20261224T120100Z-link.tar")
+    store = NvramRecoveryStore(tmp_path)
+    with pytest.raises(NvramRecoveryError):
+        store.read("20261224T120100Z-link.tar")
+    assert [item["name"] for item in store.list()] == ["20261224T120100Z-link.tar", "20261224T120000Z-base.tar"]
+    assert store.list()[0]["valid"] is False
+
+
+@pytest.mark.parametrize("payload", [
+    {"version": 1, "name": "20261224T120000Z-base.tar", "sha256": SHA_TEST, "extra": True},
+    {"version": 1, "name": "20261224T120000Z-base.tar"},
+    {"version": 2, "name": "20261224T120000Z-base.tar", "sha256": SHA_TEST},
+    {"version": 1, "name": "../evil.tar", "sha256": SHA_TEST},
+    {"version": 1, "name": "20261224T120000Z-base.tar", "sha256": "zz"},
+    {"version": 1, "name": "20261224T120000Z-base.tar", "sha256": SHA_TEST.upper()},
+    {"version": 1, "name": 7, "sha256": SHA_TEST},
+])
+def test_pointer_payloads_are_rejected(tmp_path, payload):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    store.activate(published["name"])
+    write_pointer(tmp_path, payload)
+    with pytest.raises(NvramRecoveryError, match="selection|invalid"):
+        store.open_active()
+
+
+def test_pointer_symlink_is_rejected(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    store.activate(published["name"])
+    pointer = tmp_path / "nvram-recovery" / "active.json"
+    pointer.unlink()
+    os.symlink(published["name"], pointer)
+    with pytest.raises(NvramRecoveryError):
+        store.open_active()
+
+
+def test_pointer_permissive_mode_is_rejected(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    store.activate(published["name"])
+    os.chmod(tmp_path / "nvram-recovery" / "active.json", 0o644)
+    with pytest.raises(NvramRecoveryError, match="selection|invalid"):
+        store.open_active()
+
+
+def test_pointer_is_private_regular_file(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    store.activate(published["name"])
+    pointer = tmp_path / "nvram-recovery" / "active.json"
+    info = pointer.lstat()
+    assert info.st_mode & 0o777 == 0o600
+    assert pointer.read_text(encoding="utf-8") == json.dumps(
+        {"version": 1, "name": published["name"], "sha256": published["sha256"]}, sort_keys=True)
+
+
+def test_active_digest_mismatch_raises(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    store.activate(published["name"])
+    replacement = iol_manifest()
+    replacement["files"] = [dict(replacement["files"][0], sha256=hashlib.sha256(b"next").hexdigest())]
+    drop_point(tmp_path, published["name"], raw_archive(
+        manifest_bytes(replacement), [("files/nvram_00001", b"next")]))
+    with pytest.raises(NvramRecoveryError, match="digest"):
+        store.open_active()
+
+
+def test_activate_rejects_invalid_point_without_pointer(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    manifest = iol_manifest()
+    drop_point(tmp_path, manifest["name"], raw_archive(
+        manifest_bytes(manifest), [("files/nvram_00001", b"evil")]))
+    with pytest.raises(NvramRecoveryError):
+        store.activate(manifest["name"])
+    assert not (tmp_path / "nvram-recovery" / "active.json").exists()
+    assert store.open_active() is None
+
+
+def test_list_marks_invalid_points_without_hiding_valid_history(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    drop_point(tmp_path, "20261224T120100Z-corrupt.tar", b"not a tar archive")
+    summaries = store.list()
+    assert [item["name"] for item in summaries] == ["20261224T120100Z-corrupt.tar", published["name"]]
+    assert summaries[1]["valid"] is True
+    assert summaries[0]["valid"] is False
+    assert summaries[0]["active"] is False
+    assert summaries[0]["error"]
+
+
+def test_list_is_newest_first(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    publish(store)
+    second = iol_manifest()
+    second["name"] = "20261224T120100Z-next.tar"
+    second["files"][0]["sha256"] = hashlib.sha256(b"next").hexdigest()
+    store.publish(second["name"], second, (NativeComponent("nvram_00001", "nvram", b"next"),))
+    assert [item["name"] for item in store.list()] == [second["name"], "20261224T120000Z-base.tar"]
+
+
+def test_list_ignores_temporary_and_unrelated_files(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    points = tmp_path / "nvram-recovery" / "points"
+    (points / ".20261224T120100Z-next.tar.tmp").write_bytes(b"partial")
+    (points / "random-notes.txt").write_bytes(b"notes")
+    assert [item["name"] for item in store.list()] == [published["name"]]
+
+
+def test_delete_missing_point_raises(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    publish(store)
+    with pytest.raises(NvramRecoveryError):
+        store.delete("20261224T120100Z-missing.tar")
+    assert [item["name"] for item in store.list()] == ["20261224T120000Z-base.tar"]
+
+
+def test_delete_invalid_point_raises_and_preserves_file(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    manifest = iol_manifest()
+    target = drop_point(tmp_path, "20261224T120100Z-bad.tar", raw_archive(
+        manifest_bytes(manifest), [("files/nvram_00001", b"evil")]))
+    with pytest.raises(NvramRecoveryError):
+        store.delete("20261224T120100Z-bad.tar")
+    assert target.exists()
+
+
+def test_delete_refuses_when_pointer_is_corrupt(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    first = publish(store)
+    store.activate(first["name"])
+    second = iol_manifest()
+    second["name"] = "20261224T120100Z-next.tar"
+    second["files"][0]["sha256"] = hashlib.sha256(b"next").hexdigest()
+    store.publish(second["name"], second, (NativeComponent("nvram_00001", "nvram", b"next"),))
+    (tmp_path / "nvram-recovery" / "active.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(NvramRecoveryError):
+        store.delete(second["name"])
+    assert (tmp_path / "nvram-recovery" / "points" / second["name"]).exists()
+
+
+def test_read_handle_is_owned_and_context_manager_closes_it(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    with store.read(published["name"]) as point:
+        assert point.handle.tell() == 0
+        assert point.handle.read() != b""
+        assert point.handle.tell() != 0
+    with pytest.raises(ValueError):
+        point.handle.read(1)
+
+
+def test_point_close_is_idempotent(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    point = store.read(published["name"])
+    point.close()
+    point.close()
+    with pytest.raises(ValueError):
+        point.handle.read(1)
+
+
+def test_selection_returns_verified_active_summary(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    store.activate(published["name"])
+    selection = store.selection()
+    assert selection["active"] is True
+    assert selection["valid"] is True
+    assert selection["name"] == published["name"]
+    assert selection["sha256"] == published["sha256"]
+    assert selection["manifest_sha256"] == published["manifest_sha256"]

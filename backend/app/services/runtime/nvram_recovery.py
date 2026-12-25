@@ -1,9 +1,14 @@
-"""Versioned NVRAM recovery-point archive model and strict validation."""
+"""Versioned NVRAM recovery-point archive model, store, and strict validation."""
 
 from __future__ import annotations
 
 import hashlib
+import io
+import json
+import os
 import re
+import stat
+import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -21,6 +26,9 @@ NODE_KEYS = {"id", "name", "type", "template", "image"}
 RUNTIME_KEYS = {"platform", "application_id", "vm_name", "vm_id"}
 FILE_KEYS = {"name", "member", "component", "bytes", "sha256"}
 MAX_COMPONENT_BYTES = 32 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
+MAX_MANIFEST_BYTES = 64 * 1024
+MAX_POINTER_BYTES = 4096
 
 
 class NvramRecoveryError(RuntimeError):
@@ -170,3 +178,348 @@ def _validate_runtime(manifest: dict[str, Any]) -> None:
         expected_names = {f"{platform}_{owner}_{entry['component']}" for owner in owners}
         if entry["name"] not in expected_names:
             raise _invalid("The Dynamips native component name is invalid.")
+
+
+def _open_dir_no_follow(path: Path, *, dir_fd: int | None = None) -> int:
+    return os.open(
+        path,
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        dir_fd=dir_fd,
+    )
+
+
+def _open_private_dir(path: Path) -> int:
+    try:
+        directory_fd = _open_dir_no_follow(path)
+    except FileNotFoundError:
+        try:
+            path.mkdir(mode=0o700)
+        except FileNotFoundError:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(path.parent, 0o700)
+            path.mkdir(mode=0o700)
+        directory_fd = _open_dir_no_follow(path)
+    info = os.fstat(directory_fd)
+    if not stat.S_ISDIR(info.st_mode):
+        os.close(directory_fd)
+        raise _invalid("The NVRAM recovery store directory is invalid.")
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        os.fchmod(directory_fd, 0o700)
+    return directory_fd
+
+
+def manifest_bytes(manifest: dict[str, Any]) -> bytes:
+    return json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _add_member(archive: tarfile.TarFile, name: str, data: bytes) -> None:
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    info.mode = 0o600
+    info.mtime = 0
+    archive.addfile(info, io.BytesIO(data))
+
+
+def _atomic_private_write(path: Path, payload: bytes) -> None:
+    directory_fd = _open_private_dir(path.parent)
+    temporary = f".{path.name}.tmp"
+    try:
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+            dir_fd=directory_fd,
+        )
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+        os.close(directory_fd)
+
+
+def _read_pointer(path: Path) -> dict[str, Any] | None:
+    try:
+        directory_fd = _open_private_dir(path.parent)
+    except (OSError, NvramRecoveryError) as exc:
+        raise NvramRecoveryError(
+            "invalid_selection", "The active NVRAM recovery selection is invalid."
+        ) from exc
+    handle = None
+    try:
+        try:
+            descriptor = os.open(
+                path.name,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK,
+                dir_fd=directory_fd,
+            )
+        except FileNotFoundError:
+            return None
+        handle = os.fdopen(descriptor, "rb")
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o077:
+            raise NvramRecoveryError(
+                "invalid_selection", "The active NVRAM recovery selection is invalid."
+            )
+        if not 0 < info.st_size <= MAX_POINTER_BYTES:
+            raise NvramRecoveryError(
+                "invalid_selection", "The active NVRAM recovery selection is invalid."
+            )
+        try:
+            value = json.loads(handle.read().decode("utf-8"))
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise NvramRecoveryError(
+                "invalid_selection", "The active NVRAM recovery selection is invalid."
+            ) from exc
+        if not isinstance(value, dict) or set(value) != {"version", "name", "sha256"}:
+            raise NvramRecoveryError(
+                "invalid_selection", "The active NVRAM recovery selection is invalid."
+            )
+        if type(value["version"]) is not int or value["version"] != 1:
+            raise NvramRecoveryError(
+                "invalid_selection", "The active NVRAM recovery selection is invalid."
+            )
+        try:
+            validate_point_name(value["name"])
+        except NvramRecoveryError as exc:
+            raise NvramRecoveryError(
+                "invalid_selection", "The active NVRAM recovery selection is invalid."
+            ) from exc
+        if not isinstance(value["sha256"], str) or not HEX_RE.fullmatch(value["sha256"]):
+            raise NvramRecoveryError(
+                "invalid_selection", "The active NVRAM recovery selection is invalid."
+            )
+        return value
+    except OSError as exc:
+        raise NvramRecoveryError(
+            "invalid_selection", "The active NVRAM recovery selection is invalid."
+        ) from exc
+    finally:
+        if handle is not None:
+            handle.close()
+        os.close(directory_fd)
+
+
+class NvramRecoveryStore:
+    """Publishes, verifies, selects, lists, and deletes versioned recovery points."""
+
+    def __init__(self, work_dir: Path) -> None:
+        self.work_dir = work_dir
+        self.root = work_dir / "nvram-recovery"
+        self.points = self.root / "points"
+        self.pointer = self.root / "active.json"
+
+    def publish(
+        self, name: str, manifest: dict[str, Any], components: tuple[NativeComponent, ...]
+    ) -> dict[str, Any]:
+        validate_point_name(name)
+        manifest = {**manifest, "name": name}
+        validate_manifest(manifest, components)
+        directory_fd = _open_private_dir(self.points)
+        temporary = f".{name}.tmp"
+        try:
+            descriptor = os.open(
+                temporary,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=directory_fd,
+            )
+            with os.fdopen(descriptor, "wb") as raw:
+                with tarfile.open(fileobj=raw, mode="w:") as archive:
+                    _add_member(archive, "manifest.json", manifest_bytes(manifest))
+                    for component in components:
+                        _add_member(archive, f"files/{component.name}", component.data)
+                raw.flush()
+                os.fsync(raw.fileno())
+            try:
+                os.link(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+            except FileExistsError as exc:
+                raise NvramRecoveryError(
+                    "point_exists", "The NVRAM recovery point already exists.", status=409
+                ) from exc
+            os.unlink(temporary, dir_fd=directory_fd)
+            try:
+                with self.read(name) as verified:
+                    return self.summary(verified)
+            except Exception:
+                try:
+                    os.unlink(name, dir_fd=directory_fd)
+                except FileNotFoundError:
+                    pass
+                raise
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+            os.close(directory_fd)
+
+    def read(self, name: str) -> VerifiedRecoveryPoint:
+        validate_point_name(name)
+        handle = None
+        try:
+            directory_fd = _open_dir_no_follow(self.points)
+            try:
+                handle = open(
+                    name,
+                    "rb",
+                    opener=lambda _name, flags: os.open(
+                        _name,
+                        flags | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK,
+                        dir_fd=directory_fd,
+                    ),
+                )
+            finally:
+                os.close(directory_fd)
+            info = os.fstat(handle.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or stat.S_IMODE(info.st_mode) & 0o077
+                or not 0 < info.st_size <= MAX_ARCHIVE_BYTES
+            ):
+                raise _invalid("The NVRAM recovery archive is invalid.")
+            raw = handle.read(MAX_ARCHIVE_BYTES + 1)
+            if len(raw) > MAX_ARCHIVE_BYTES:
+                raise _invalid("The NVRAM recovery archive exceeds the size limit.")
+            archive_sha256 = hashlib.sha256(raw).hexdigest()
+            with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+                members = archive.getmembers()
+                if (
+                    not 2 <= len(members) <= 4
+                    or members[0].name != "manifest.json"
+                    or members[0].size > MAX_MANIFEST_BYTES
+                ):
+                    raise _invalid("The NVRAM recovery archive members are invalid.")
+                if any(not member.isreg() for member in members):
+                    raise _invalid("The NVRAM recovery archive contains a non-regular member.")
+                manifest_file = archive.extractfile(members[0])
+                if manifest_file is None:
+                    raise _invalid("The NVRAM recovery archive manifest is missing.")
+                with manifest_file:
+                    manifest_bytes_read = manifest_file.read()
+                manifest = json.loads(manifest_bytes_read.decode("utf-8"))
+                natives: list[NativeComponent] = []
+                for member in members[1:]:
+                    if member.size > MAX_COMPONENT_BYTES:
+                        raise _invalid("The NVRAM recovery component exceeds the size limit.")
+                    extracted = archive.extractfile(member)
+                    if extracted is None:
+                        raise _invalid("The NVRAM recovery archive member is missing.")
+                    with extracted:
+                        data = extracted.read()
+                    natives.append(
+                        NativeComponent(member.name.removeprefix("files/"), "", data)
+                    )
+                entries = manifest.get("files") if isinstance(manifest, dict) else None
+                if not isinstance(entries, list) or len(entries) != len(natives):
+                    raise _invalid("The NVRAM recovery component list is invalid.")
+                components = tuple(
+                    NativeComponent(
+                        native.name,
+                        entries[index].get("component") if isinstance(entries[index], dict) else None,
+                        native.data,
+                    )
+                    for index, native in enumerate(natives)
+                )
+                validate_manifest(manifest, components)
+                if [member.name for member in members[1:]] != [entry["member"] for entry in entries]:
+                    raise _invalid("The NVRAM recovery member order is invalid.")
+            handle.seek(0)
+            point = VerifiedRecoveryPoint(
+                name,
+                self.points / name,
+                manifest,
+                archive_sha256,
+                hashlib.sha256(manifest_bytes_read).hexdigest(),
+                tuple(manifest["files"]),
+                handle,
+            )
+            handle = None
+            return point
+        except NvramRecoveryError:
+            raise
+        except (OSError, ValueError, UnicodeError, tarfile.TarError, RecursionError) as exc:
+            raise _invalid("The NVRAM recovery archive is invalid.") from exc
+        finally:
+            if handle is not None:
+                handle.close()
+
+    def activate(self, name: str) -> dict[str, Any]:
+        with self.read(name) as point:
+            payload = json.dumps(
+                {"version": 1, "name": name, "sha256": point.archive_sha256}, sort_keys=True
+            ).encode()
+            _atomic_private_write(self.pointer, payload)
+            return {**self.summary(point), "active": True}
+
+    def open_active(self) -> VerifiedRecoveryPoint | None:
+        pointer = _read_pointer(self.pointer)
+        if pointer is None:
+            return None
+        point = self.read(pointer["name"])
+        if point.archive_sha256 != pointer["sha256"]:
+            point.close()
+            raise NvramRecoveryError(
+                "invalid_selection",
+                "The active NVRAM recovery archive digest does not match.",
+            )
+        return point
+
+    def selection(self) -> dict[str, Any] | None:
+        point = self.open_active()
+        if point is None:
+            return None
+        with point:
+            return {**self.summary(point), "active": True}
+
+    def summary(self, point: VerifiedRecoveryPoint) -> dict[str, Any]:
+        return {
+            "name": point.name,
+            "label": point.manifest["label"],
+            "captured_at": point.manifest["captured_at"],
+            "bytes": os.fstat(point.handle.fileno()).st_size,
+            "sha256": point.archive_sha256,
+            "manifest_sha256": point.manifest_sha256,
+            "files": list(point.components),
+            "legacy_source": point.manifest["legacy_source"],
+            "legacy": False,
+            "valid": True,
+            "active": False,
+        }
+
+    def list(self) -> list[dict[str, Any]]:
+        if not self.points.is_dir():
+            return []
+        selected = self.selection()
+        active_name = selected["name"] if selected else None
+        summaries = []
+        for path in sorted(self.points.iterdir(), reverse=True):
+            if path.name.startswith(".") or not POINT_NAME_RE.fullmatch(path.name):
+                continue
+            try:
+                with self.read(path.name) as point:
+                    summaries.append({**self.summary(point), "active": path.name == active_name})
+            except (OSError, ValueError, UnicodeError, tarfile.TarError, NvramRecoveryError) as exc:
+                summaries.append({"name": path.name, "valid": False, "active": False, "error": str(exc)})
+        return summaries
+
+    def delete(self, name: str) -> None:
+        selected = self.selection()
+        if selected and selected["name"] == name:
+            raise NvramRecoveryError(
+                "active_point",
+                "The recovery point is active; select another recovery point before deleting this one.",
+                status=409,
+            )
+        with self.read(name):
+            pass
+        directory_fd = _open_dir_no_follow(self.points)
+        try:
+            os.unlink(name, dir_fd=directory_fd)
+        finally:
+            os.close(directory_fd)
