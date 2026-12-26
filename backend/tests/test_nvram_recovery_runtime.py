@@ -1266,6 +1266,45 @@ def test_restore_rejects_stale_current_state(tmp_path):
     assert engine.store.selection()["name"] == point["name"]
 
 
+def test_restore_rejects_lab_revision_drift(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = NvramRecoveryEngine(tmp_path, "lab-a", iol_node(), adapter, lab_revision=1)
+    point = engine.capture("base")
+    review = engine.review(point["name"])
+    bumped = NvramRecoveryEngine(tmp_path, "lab-a", iol_node(), adapter, lab_revision=2)
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        bumped.restore(point["name"], review["review_digest"])
+    assert excinfo.value.code == "stale_review"
+    assert excinfo.value.status == 409
+    assert engine.store.selection()["name"] == point["name"]
+
+
+def test_restore_outcomes_share_active_summary_schema(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    point = engine.capture("base")
+    review = engine.review(point["name"])
+    already = engine.restore(point["name"], review["review_digest"])
+    (tmp_path / "nvram_00001").write_bytes(b"b")
+    newer = engine.capture("newer")
+    review = engine.review(point["name"])
+    selected = engine.restore(point["name"], review["review_digest"])
+    assert already["outcome"] == "already_selected"
+    assert selected["outcome"] == "selected"
+    assert set(already) == set(selected) == {"outcome", "active", "next_boot"}
+    assert set(already["active"]) == set(selected["active"])
+    assert already["active"]["active"] is True
+    assert selected["active"]["active"] is True
+    assert already["active"]["name"] == point["name"]
+    assert selected["active"]["name"] == point["name"]
+    assert selected["active"]["sha256"] == point["sha256"]
+    assert selected["active"]["label"] == "base"
+    assert engine.store.selection()["name"] == point["name"]
+    assert newer["name"] != point["name"]
+
+
 def test_restore_rejects_identity_drift(tmp_path):
     (tmp_path / "nvram_00001").write_bytes(b"a")
     adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))

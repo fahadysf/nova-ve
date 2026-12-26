@@ -366,13 +366,13 @@ class NvramRecoveryEngine:
         ):
             return {
                 "outcome": "already_selected",
-                "active": active,
+                "active": {**projection["selected"], "active": True},
                 "next_boot": NEXT_BOOT_SAVED,
             }
-        selected = self.store.activate(name)
+        self.store.activate(name)
         return {
             "outcome": "selected",
-            "active": selected,
+            "active": {**projection["selected"], "active": True},
             "next_boot": NEXT_BOOT_SAVED,
         }
 
