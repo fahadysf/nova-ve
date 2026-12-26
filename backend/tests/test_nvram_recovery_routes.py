@@ -112,7 +112,7 @@ def _capture_second_point(client_and_lab, nvram_runtime, label="second"):
     """A second capture of changed native state, returning the point name."""
     test_client, lab_path = client_and_lab
     nvram_runtime.native_path.write_bytes(b"changed-config")
-    assert test_client.post(f"{BASE}?label={label}").status_code == 200
+    assert test_client.post(BASE, json={"label": label}).status_code == 200
     points = test_client.get(BASE).json()["data"]["points"]
     return [point["name"] for point in points if point.get("label") == label][0]
 
@@ -127,7 +127,7 @@ def test_capture_list_compare_review_restore_download_delete_happy_path(
 ):
     test_client, _ = client
 
-    captured = test_client.post(f"{BASE}?label=base")
+    captured = test_client.post(BASE, json={"label": "base"})
     assert captured.status_code == 200
     capture_body = captured.json()
     assert capture_body["code"] == 200
@@ -199,7 +199,7 @@ def test_capture_list_compare_review_restore_download_delete_happy_path(
 
 def test_capture_audit_carries_metadata_only(client, nvram_runtime, audit_events):
     test_client, _ = client
-    assert test_client.post(f"{BASE}?label=secret-free").status_code == 200
+    assert test_client.post(BASE, json={"label": "secret-free"}).status_code == 200
 
     event = audit_events[-1]
     assert event.event == "node.nvram_recovery_capture"
@@ -222,7 +222,7 @@ def test_restore_audit_carries_review_binding_and_outcome_only(
     client, nvram_runtime, audit_events
 ):
     test_client, _ = client
-    point = test_client.post(f"{BASE}?label=audited").json()["data"]["name"]
+    point = test_client.post(BASE, json={"label": "audited"}).json()["data"]["name"]
     # A newer capture takes the active selection; restoring the older point
     # is then a real selection, not the already-selected no-op.
     _capture_second_point(client, nvram_runtime, label="newer")
@@ -243,7 +243,7 @@ def test_restore_audit_carries_review_binding_and_outcome_only(
 
 def test_delete_audit_names_the_point_only(client, nvram_runtime, audit_events):
     test_client, _ = client
-    point_a = test_client.post(f"{BASE}?label=keep").json()["data"]["name"]
+    point_a = test_client.post(BASE, json={"label": "keep"}).json()["data"]["name"]
     point_b = _capture_second_point(client, nvram_runtime, label="drop")
     # The newest capture is active; the older point is the deletable one.
     assert test_client.delete(f"{BASE}/{point_a}").status_code == 200
@@ -259,21 +259,31 @@ def test_delete_audit_names_the_point_only(client, nvram_runtime, audit_events):
 # ---------------------------------------------------------------------------
 
 
-def test_capture_rejects_unknown_query_keys(client):
+def test_capture_rejects_unknown_body_keys(client, nvram_runtime):
     test_client, _ = client
-    response = test_client.post(f"{BASE}?label=ok&surprise=1")
+    response = test_client.post(BASE, json={"label": "ok", "surprise": 1})
     assert response.status_code == 422
+    # An empty body is the no-label capture.
+    assert test_client.post(BASE, json={}).status_code == 200
+    assert test_client.get(BASE).json()["data"]["points"][0]["label"] is None
+
+
+def test_capture_label_reaches_the_service(client, nvram_runtime):
+    test_client, _ = client
+    response = test_client.post(BASE, json={"label": "base"})
+    assert response.status_code == 200
+    assert response.json()["data"]["label"] == "base"
 
 
 def test_capture_label_longer_than_64_chars_is_rejected(client):
     test_client, _ = client
-    assert test_client.post(f"{BASE}?label={'x' * 64}").status_code == 200
-    assert test_client.post(f"{BASE}?label={'x' * 65}").status_code == 422
+    assert test_client.post(BASE, json={"label": "x" * 64}).status_code == 200
+    assert test_client.post(BASE, json={"label": "x" * 65}).status_code == 422
 
 
 def test_compare_rejects_unknown_keys_and_blank_names(client, nvram_runtime):
     test_client, _ = client
-    point = test_client.post(f"{BASE}?label=cmp").json()["data"]["name"]
+    point = test_client.post(BASE, json={"label": "cmp"}).json()["data"]["name"]
     assert test_client.post(
         f"{BASE}/compare", json={"left": point, "right": point, "extra": True}
     ).status_code == 422
@@ -283,7 +293,7 @@ def test_compare_rejects_unknown_keys_and_blank_names(client, nvram_runtime):
 
 def test_restore_review_rejects_unknown_keys(client, nvram_runtime):
     test_client, _ = client
-    point = test_client.post(f"{BASE}?label=rev").json()["data"]["name"]
+    point = test_client.post(BASE, json={"label": "rev"}).json()["data"]["name"]
     response = test_client.post(
         f"{BASE}/{point}/restore-review", json={"acknowledge_mismatch": True, "why": "no"}
     )
@@ -292,7 +302,7 @@ def test_restore_review_rejects_unknown_keys(client, nvram_runtime):
 
 def test_restore_digest_must_be_64_lowercase_hex(client, nvram_runtime):
     test_client, _ = client
-    point = test_client.post(f"{BASE}?label=digest").json()["data"]["name"]
+    point = test_client.post(BASE, json={"label": "digest"}).json()["data"]["name"]
     for bad in ("abc", "F" * 64, "g" * 64, None):
         body = {} if bad is None else {"review_digest": bad}
         response = test_client.post(f"{BASE}/{point}/restore", json=body)
@@ -301,7 +311,7 @@ def test_restore_digest_must_be_64_lowercase_hex(client, nvram_runtime):
 
 def test_session_restore_without_digest_is_rejected(client, nvram_runtime):
     test_client, _ = client
-    point = test_client.post(f"{BASE}?label=nodigest").json()["data"]["name"]
+    point = test_client.post(BASE, json={"label": "nodigest"}).json()["data"]["name"]
     response = test_client.post(f"{BASE}/{point}/restore", json={})
     assert response.status_code == 422
 
@@ -314,7 +324,7 @@ def test_session_restore_without_digest_is_rejected(client, nvram_runtime):
 def test_capture_maps_typed_errors_to_their_status(client, nvram_runtime):
     test_client, _ = client
     nvram_runtime.native_path.unlink()
-    response = test_client.post(f"{BASE}?label=missing")
+    response = test_client.post(BASE, json={"label": "missing"})
     assert response.status_code == 400
     body = response.json()
     assert body["status"] == "fail"
@@ -323,7 +333,7 @@ def test_capture_maps_typed_errors_to_their_status(client, nvram_runtime):
 
 def test_restore_maps_stale_review_to_409(client, nvram_runtime):
     test_client, _ = client
-    point = test_client.post(f"{BASE}?label=stale").json()["data"]["name"]
+    point = test_client.post(BASE, json={"label": "stale"}).json()["data"]["name"]
     response = test_client.post(f"{BASE}/{point}/restore", json={"review_digest": "a" * 64})
     assert response.status_code == 409
     assert response.json()["reason"] == "stale_review"
@@ -352,7 +362,7 @@ def test_download_allows_the_active_point_but_delete_refuses_it(
     client, nvram_runtime
 ):
     test_client, _ = client
-    point = test_client.post(f"{BASE}?label=active").json()["data"]["name"]
+    point = test_client.post(BASE, json={"label": "active"}).json()["data"]["name"]
     # The active point is still a readable archive; only deletion moves
     # through selection of another point first.
     downloaded = test_client.get(f"{BASE}/{point}")
@@ -366,7 +376,9 @@ def test_download_allows_the_active_point_but_delete_refuses_it(
 
 def test_missing_lab_is_404(client):
     test_client, _ = client
-    response = test_client.post("/api/labs/trainee/nested/absent.json/nodes/7/nvram-recovery-points")
+    response = test_client.post(
+        "/api/labs/trainee/nested/absent.json/nodes/7/nvram-recovery-points", json={}
+    )
     assert response.status_code == 404
     assert response.json()["code"] == 404
 
@@ -399,7 +411,7 @@ def test_qemu_node_is_422_unsupported(client, nvram_runtime):
     test_client, lab_path = client
     nvram_runtime.lab_data["nodes"]["7"]["type"] = "qemu"
     lab_path.write_text(json.dumps(nvram_runtime.lab_data))
-    response = test_client.post(f"{BASE}?label=qemu")
+    response = test_client.post(BASE, json={"label": "qemu"})
     assert response.status_code == 422
     assert response.json()["reason"] == "unsupported"
 
@@ -427,7 +439,7 @@ def test_a_running_node_refuses_capture_with_the_typed_node_running_reason(
     )
     lab_path.write_text(json.dumps(nvram_runtime.lab_data))
 
-    response = test_client.post(f"{BASE}?label=running")
+    response = test_client.post(BASE, json={"label": "running"})
 
     assert response.status_code == 409
     body = response.json()
@@ -439,7 +451,7 @@ def test_apply_restore_placeholder_does_not_mutate(client, nvram_runtime):
     """Task 12 owns token approvals; the placeholder refuses without touching
     the store."""
     test_client, _ = client
-    point = test_client.post(f"{BASE}?label=apply").json()["data"]["name"]
+    point = test_client.post(BASE, json={"label": "apply"}).json()["data"]["name"]
     response = test_client.post(f"{BASE}/{point}/apply-restore", json={})
     assert response.status_code == 403
     assert response.json()["reason"] == "approval_required"

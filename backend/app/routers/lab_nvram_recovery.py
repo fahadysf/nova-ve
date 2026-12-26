@@ -11,9 +11,8 @@ and counts — never the label payload, the NVRAM bytes, or component data.
 
 import asyncio
 from functools import partial
-from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
@@ -69,7 +68,7 @@ def _read_scoped_lab(lab_path: str) -> tuple[str, dict]:
 async def capture_nvram_recovery_point(
     lab_path: str,
     node_id: int,
-    params: Annotated[NvramCaptureRequest, Query()],
+    body: NvramCaptureRequest,
     current_user: UserRead = Depends(get_current_user),
 ):
     """Capture the stopped node's NVRAM as a versioned, verified recovery point."""
@@ -77,7 +76,7 @@ async def capture_nvram_recovery_point(
         scoped_path, data = _read_scoped_lab(lab_path)
         summary, cancelled = await run_mutation(
             lambda: NodeRuntimeService().capture_nvram_recovery_point(
-                data, node_id, params.label
+                data, node_id, body.label
             )
         )
     except LegacyLabSchemaError as exc:

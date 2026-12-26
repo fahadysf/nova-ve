@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class NvramCaptureRequest(BaseModel):
-    """Optional capture label; sent as the ``label`` query parameter."""
+    """Optional capture label, sent as the JSON request body."""
 
     model_config = ConfigDict(extra="forbid")
 

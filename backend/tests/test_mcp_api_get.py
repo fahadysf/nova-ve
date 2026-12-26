@@ -40,6 +40,7 @@ ALLOWED = [
     f"{LAB}/snippets/runs/run1",
     f"{NODE}/logs",
     f"{NODE}/console/headless",
+    f"{NODE}/nvram-recovery-points/20260101T000000Z.tar",  # safe versioned download (#796)
     "/api/cluster/status",
 ]
 
@@ -244,6 +245,7 @@ READABLE_TEMPLATES = {
     f"{_N}/interfaces/v2",
     f"{_N}/logs",
     f"{_N}/nvram-recovery-points",
+    f"{_N}/nvram-recovery-points/{{point_name}}",
     f"{_N}/recording",
     f"{_N}/snippets",
     f"{_N}/startup-config",
@@ -279,18 +281,17 @@ def test_the_assistant_readable_routes_are_pinned():
         template for method, template in api_tokens.REST_PAT_ROUTES if method == "GET" and not is_denied(template)
     }
     assert readable == READABLE_TEMPLATES
-    assert len(READABLE_TEMPLATES) == 57
+    assert len(READABLE_TEMPLATES) == 58
 
 
-def test_the_nvram_recovery_download_is_not_an_assistant_read():
-    """#796 task 10: the recovery-point list is JSON the assistant may read;
-    the versioned download is a binary tar of NVRAM bytes, refused like the
-    legacy snapshot downloads."""
+def test_the_nvram_recovery_download_is_an_assistant_read():
+    """#796 task 10: the versioned-point download is a safe read the
+    assistant may issue, exactly like the recovery-point list."""
     template = "/api/labs/{lab_path:path}/nodes/{node_id}/nvram-recovery-points/{point_name}"
 
     assert ("GET", template) in api_tokens.REST_PAT_ROUTES
-    assert template not in READABLE_TEMPLATES
-    assert is_denied(template)
+    assert template in READABLE_TEMPLATES
+    assert not is_denied(template)
 
 
 def test_the_config_restore_apply_is_not_an_assistant_read():
