@@ -20,6 +20,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 
+from app.routers import lab_config_restore_approvals as restore_approvals
 from app.routers import lab_nvram_recovery, labs
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 from app.services.runtime.iol import IolLauncher
@@ -467,15 +468,14 @@ def test_a_running_node_refuses_capture_with_the_typed_node_running_reason(
     assert body["status"] == "fail"
 
 
-def test_apply_restore_placeholder_does_not_mutate(client, nvram_runtime):
-    """Task 12 owns token approvals; the placeholder refuses without touching
-    the store."""
-    test_client, _ = client
-    point = test_client.post(BASE, json={"label": "apply"}).json()["data"]["name"]
-    response = test_client.post(f"{BASE}/{point}/apply-restore", json={})
-    assert response.status_code == 403
-    assert response.json()["reason"] == "approval_required"
-    listed = test_client.get(BASE).json()["data"]["points"]
+def test_apply_restore_without_an_approval_executes_nothing(approval_client, nvram_runtime):
+    """Applying names an approval; an unknown id answers 404 before any read
+    of the store or the node's state."""
+    point = _capture_point(approval_client, nvram_runtime, "apply")
+    response = _token_apply(approval_client, point, "nope")
+    assert response.status_code == 404
+    assert response.json()["reason"] == "approval_unknown"
+    listed = approval_client.get(BASE).json()["data"]["points"]
     assert [item["name"] for item in listed] == [point]
 
 
@@ -649,7 +649,7 @@ def test_legacy_iol_snapshot_route_keeps_shape_and_adds_summary_only_when_return
 
 
 # ---------------------------------------------------------------------------
-# Personal access tokens: restore never executes before task 12
+# Personal access tokens: a restore requests an approval, it never executes
 # ---------------------------------------------------------------------------
 
 
@@ -670,7 +670,14 @@ async def _pat_restore_request(nvram_runtime, monkeypatch, body):
     app.dependency_overrides[labs.get_db] = lambda: None
 
     account = SimpleNamespace(username="admin", role="admin", folder="")
-    principal = SimpleNamespace(scopes=frozenset({"console:config"}))
+    principal = SimpleNamespace(
+        user=account,
+        id="nvrambot-id",
+        credential_id="nova_nvrambot",
+        name="nvrambot",
+        scopes=frozenset({"console:config"}),
+        lab_prefix=None,
+    )
 
     async def principal_dependency(request: Request):
         # The route reads the principal off request.state, the same place the
@@ -695,7 +702,7 @@ async def _pat_restore_request(nvram_runtime, monkeypatch, body):
 
 
 @pytest.mark.asyncio
-async def test_token_restore_returns_approval_required_without_executing(
+async def test_token_restore_requests_a_pending_approval_without_executing(
     nvram_runtime, monkeypatch
 ):
     reached = []
@@ -710,24 +717,33 @@ async def test_token_restore_returns_approval_required_without_executing(
     )
     response, _ = await _pat_restore_request(nvram_runtime, monkeypatch, {})
 
-    assert response.status_code == 403
+    assert response.status_code == 202
     body = response.json()
-    assert body["status"] == "fail"
-    assert body["reason"] == "approval_required"
+    assert body["code"] == 202
+    approval = body["data"]
+    assert approval["state"] == "pending"
+    assert approval["operation"] == "nvram_restore"
+    assert approval["actor"] == "admin"
+    assert approval["credential_id"] == "nova_nvrambot"
+    # The review ran, the selection never did.
+    assert len(approval["review_digest"]) == 64
     assert reached == []
 
 
 @pytest.mark.asyncio
-async def test_token_restore_with_digest_is_still_refused_without_executing(
+async def test_token_restore_with_a_digest_still_requests_an_approval(
     nvram_runtime, monkeypatch
 ):
-    """The placeholder is non-success for tokens even with a digest; execution
-    itself was asserted not to run by the token test above."""
+    """A gratuitous digest is ignored, never executed against: the approval
+    binds the review the server computed."""
     response, point = await _pat_restore_request(
         nvram_runtime, monkeypatch, {"review_digest": "a" * 64}
     )
-    assert response.status_code == 403
-    assert response.json()["reason"] == "approval_required"
+    assert response.status_code == 202
+    approval = response.json()["data"]
+    assert approval["operation"] == "nvram_restore"
+    assert approval["review_digest"] != "a" * 64
+    assert approval["archive"]["name"] == point
     listed = nvram_runtime.service.list_nvram_recovery_points(nvram_runtime.lab_data, 7)
     assert listed[0]["name"] == point
 
@@ -1073,3 +1089,510 @@ def test_runtime_error_without_cluster_cause_stays_a_flat_400(
         "status": "fail",
         "message": "Cluster state is not loaded yet. Retry the request.",
     }
+
+
+# ---------------------------------------------------------------------------
+# Task 12: the token's restore is a pending approval the account's signed-in
+# user decides; only the requesting token applies it, once, replayably.
+# ---------------------------------------------------------------------------
+
+_TOKEN_PRINCIPALS: dict = {}
+CI_TOKEN, LAPTOP_TOKEN = "nova_ci9f3a", "nova_laptop7b21"
+
+
+class _NvramTokenHeader:
+    """Test stand-in for the auth layer's ``request.state.api_token``."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            prefix = dict(scope.get("headers") or {}).get(b"x-test-credential")
+            principal = _TOKEN_PRINCIPALS.get(prefix.decode()) if prefix else None
+            if principal is not None:
+                scope.setdefault("state", {})["api_token"] = principal
+        await self.app(scope, receive, send)
+
+
+def _nvram_principal(credential: str, username: str = "trainee") -> SimpleNamespace:
+    return SimpleNamespace(
+        user=SimpleNamespace(username=username, role="user", folder="/trainee"),
+        id=f"{credential}-id",
+        credential_id=credential,
+        name=credential,
+        scopes=frozenset({"console:config"}),
+        lab_prefix=None,
+    )
+
+
+@pytest.fixture
+def approval_client(nvram_runtime, monkeypatch):
+    """The real NVRAM routes and labs router with two token principals."""
+    lab_path = nvram_runtime.settings.LABS_DIR / "trainee" / "nested" / "sample.json"
+    lab_path.parent.mkdir(parents=True, exist_ok=True)
+    lab_path.write_text(json.dumps(nvram_runtime.lab_data))
+    other = nvram_runtime.settings.LABS_DIR / "trainee" / "nested" / "other.json"
+    other.write_text(json.dumps({**nvram_runtime.lab_data, "id": "lab-other"}))
+
+    _TOKEN_PRINCIPALS.clear()
+    _TOKEN_PRINCIPALS[CI_TOKEN] = _nvram_principal(CI_TOKEN)
+    _TOKEN_PRINCIPALS[LAPTOP_TOKEN] = _nvram_principal(LAPTOP_TOKEN)
+    restore_approvals.store.clear()
+
+    app = FastAPI()
+    app.add_middleware(_NvramTokenHeader)
+    app.include_router(lab_nvram_recovery.router)
+    app.include_router(labs.router)
+    app.add_exception_handler(labs.LabAccessDenied, labs.lab_access_denied_handler)
+    app.dependency_overrides[labs.get_db] = lambda: None
+
+    async def registered_lab(_service, path):
+        if path in ("trainee/nested/sample.json", "trainee/nested/other.json"):
+            return SimpleNamespace(owner="trainee", id=nvram_runtime.lab_data["id"])
+        return None
+
+    monkeypatch.setattr(labs.LabService, "get_lab_by_filename", registered_lab)
+    app.dependency_overrides[labs.get_current_user] = lambda: SimpleNamespace(
+        username="trainee", role="user", folder="/trainee"
+    )
+    with TestClient(app) as test_client:
+        yield test_client
+    _TOKEN_PRINCIPALS.clear()
+    restore_approvals.store.clear()
+
+
+def _capture_point(client, nvram_runtime, label):
+    """Capture the (rewritten) native state under ``label``; return the name."""
+    nvram_runtime.native_path.write_bytes(f"{label}-config".encode())
+    assert client.post(BASE, json={"label": label}).status_code == 200
+    points = client.get(BASE).json()["data"]["points"]
+    return [point["name"] for point in points if point.get("label") == label][0]
+
+
+def _token_request(client, point, body=None, credential=CI_TOKEN):
+    return client.post(
+        f"{BASE}/{point}/restore",
+        json=body if body is not None else {},
+        headers={"X-Test-Credential": credential},
+    )
+
+
+def _token_apply(client, point, approval_id, credential=CI_TOKEN):
+    return client.post(
+        f"{BASE}/{point}/apply-restore",
+        json={"approval_id": approval_id},
+        headers={"X-Test-Credential": credential} if credential else {},
+    )
+
+
+def _approve(client, approval_id, note="recover it"):
+    return client.post(
+        f"/api/labs/_/config-restore-approvals/{approval_id}/decision",
+        json={"approve": True, "note": note},
+    )
+
+
+def _request_and_approve(client, nvram_runtime, point):
+    approval = _token_request(client, point).json()["data"]
+    assert _approve(client, approval["id"]).status_code == 200
+    return approval
+
+
+def _active_points(client):
+    return [p["name"] for p in client.get(BASE).json()["data"]["points"] if p["active"]]
+
+
+# -- request --------------------------------------------------------------------
+
+
+def test_token_restore_returns_202_pending_approval_with_review_metadata(
+    approval_client, nvram_runtime
+):
+    point_a = _capture_point(approval_client, nvram_runtime, "first")
+    point_b = _capture_point(approval_client, nvram_runtime, "second")
+
+    response = _token_request(approval_client, point_a)
+
+    assert response.status_code == 202
+    body = response.json()
+    assert body["code"] == 202
+    approval = body["data"]
+    assert approval["operation"] == "nvram_restore"
+    assert approval["state"] == "pending"
+    assert approval["actor"] == "trainee"
+    assert (approval["credential_id"], approval["credential_name"]) == (CI_TOKEN, CI_TOKEN)
+    assert approval["lab"] == "/trainee/nested/sample.json"
+    assert approval["lab_id"] == nvram_runtime.lab_data["id"]
+    assert approval["revision"] == 3
+    assert (approval["node_id"], approval["node_name"]) == (7, "iol-7")
+    assert (approval["node_type"], approval["node_template"], approval["node_image"]) == (
+        "iol", "", "i86bi-linux-l3")
+    assert approval["stopped"] is True
+    assert approval["archive"]["name"] == point_a
+    assert len(approval["archive"]["manifest_sha256"]) == 64
+    assert approval["review_digest"] and len(approval["review_digest"]) == 64
+    assert approval["acknowledged"] is False
+    assert approval["effects"]["requires_stopped"] is True
+    assert "next Saved boot" in approval["effects"]["downtime"]
+    assert approval["decision"] is None and approval["stale_reason"] is None
+    # Component effects: metadata only, never payload.
+    assert approval["counts"]["replace"] >= 1
+    (file,) = [f for f in approval["files"] if f["action"] == "replace"]
+    assert file["path"] and file["deletes"] is False
+    assert file["archive"]["sha256"] and file["archive"]["bytes"] > 0
+    assert "data" not in file["archive"] and "data" not in (file["current"] or {})
+    assert approval["expires_at"] > approval["created_at"]
+    # The store binds the review's projection beyond the response.
+    record = restore_approvals.store.get(approval["id"])
+    assert record is not None
+    assert record.operation == "nvram_restore"
+    assert record.archive_digest and record.active_digest
+    assert record.active_digest != record.archive_digest
+    assert record.current_hashes and all(len(v) == 64 for v in record.current_hashes.values())
+    # Nothing was selected: the newest capture stays active.
+    assert _active_points(approval_client) == [point_b]
+
+
+def test_the_token_request_binds_the_engines_exact_review_digest(
+    approval_client, nvram_runtime
+):
+    point = _capture_point(approval_client, nvram_runtime, "exact")
+    review = approval_client.post(f"{BASE}/{point}/restore-review", json={}).json()["data"]
+
+    approval = _token_request(approval_client, point, {"review_digest": "c" * 64}).json()["data"]
+
+    assert approval["review_digest"] == review["review_digest"]
+
+
+def test_a_mismatched_point_requires_acknowledgement_at_request(approval_client, nvram_runtime):
+    point = _capture_point(approval_client, nvram_runtime, "moved")
+    lab_path = nvram_runtime.settings.LABS_DIR / "trainee" / "nested" / "sample.json"
+    moved = json.loads(lab_path.read_text())
+    moved["nodes"]["7"]["image"] = "i86bi-linux-l2"
+    lab_path.write_text(json.dumps(moved))
+
+    refused = _token_request(approval_client, point)
+    assert (refused.status_code, refused.json()["reason"]) == (409, "mismatch_ack_required")
+    assert restore_approvals.store.for_actor("trainee") == []
+
+    approval = _token_request(approval_client, point, {"acknowledge_mismatch": True}).json()["data"]
+    assert approval["acknowledged"] is True
+    assert approval["state"] == "pending"
+
+
+def test_a_refused_review_creates_no_approval(approval_client, nvram_runtime):
+    missing = _token_request(approval_client, "20260101T000000Z-nope.tar")
+    assert (missing.status_code, missing.json()["reason"]) == (404, "point_not_found")
+    unknown_node = approval_client.post(
+        f"{BASE.replace('/nodes/7/', '/nodes/99/')}/20260101T000000Z-nope.tar/restore",
+        json={}, headers={"X-Test-Credential": CI_TOKEN},
+    )
+    assert (unknown_node.status_code, unknown_node.json()["reason"]) == (422, "unknown_node")
+    malformed = _token_request(approval_client, "x", {"acknowledge_mismatch": "maybe"})
+    assert malformed.status_code == 422
+    assert restore_approvals.store.for_actor("trainee") == []
+
+
+# -- the signed-in user's side ----------------------------------------------------
+
+
+def test_the_signed_in_user_lists_and_decides_and_a_pat_cannot(approval_client, nvram_runtime):
+    point = _capture_point(approval_client, nvram_runtime, "listed")
+    approval = _token_request(approval_client, point).json()["data"]
+
+    listed = approval_client.get("/api/labs/_/config-restore-approvals")
+    assert listed.status_code == 200
+    operations = [item["operation"] for item in listed.json()["data"]["approvals"]]
+    assert operations == ["nvram_restore"]
+
+    denied_list = approval_client.get(
+        "/api/labs/_/config-restore-approvals",
+        headers={"X-Test-Credential": CI_TOKEN},
+    )
+    assert (denied_list.status_code, denied_list.json()["reason"]) == (403, "session_required")
+    denied_decide = approval_client.post(
+        f"/api/labs/_/config-restore-approvals/{approval['id']}/decision",
+        json={"approve": True},
+        headers={"X-Test-Credential": CI_TOKEN},
+    )
+    assert (denied_decide.status_code, denied_decide.json()["reason"]) == (403, "session_required")
+
+    decided = _approve(approval_client, approval["id"], note="recover it")
+    assert decided.status_code == 200
+    decided_approval = decided.json()["data"]
+    assert decided_approval["state"] == "approved"
+    assert decided_approval["decision"]["approve"] is True
+    assert decided_approval["decision"]["note"] == "recover it"
+    assert decided_approval["decision"]["by"] == "trainee"
+
+    again = _approve(approval_client, approval["id"])
+    assert (again.status_code, again.json()["reason"]) == (409, "approval_not_pending")
+
+
+def test_a_denied_approval_cannot_be_applied_and_preserves_the_decision(
+    approval_client, nvram_runtime
+):
+    point = _capture_point(approval_client, nvram_runtime, "denied")
+    approval = _token_request(approval_client, point).json()["data"]
+    denied = approval_client.post(
+        f"/api/labs/_/config-restore-approvals/{approval['id']}/decision",
+        json={"approve": False, "note": "not now"},
+    )
+    assert denied.status_code == 200
+
+    applied = _token_apply(approval_client, point, approval["id"])
+
+    assert (applied.status_code, applied.json()["reason"]) == (409, "approval_denied")
+    record = restore_approvals.store.get(approval["id"])
+    assert record.approval.state == "denied"
+    assert record.approval.decision.note == "not now"
+
+
+# -- apply ------------------------------------------------------------------------
+
+
+def test_only_the_requesting_pat_applies_once_and_replays(approval_client, nvram_runtime, monkeypatch):
+    point_a = _capture_point(approval_client, nvram_runtime, "apply-a")
+    point_b = _capture_point(approval_client, nvram_runtime, "apply-b")
+    approval = _request_and_approve(approval_client, nvram_runtime, point_a)
+    reached = []
+    real_restore = NodeRuntimeService.restore_nvram_recovery_point
+
+    def track_restore(service, lab_data, node_id, name, review_digest, acknowledge_mismatch=False):
+        reached.append((node_id, name, review_digest, acknowledge_mismatch))
+        return real_restore(service, lab_data, node_id, name, review_digest, acknowledge_mismatch)
+
+    monkeypatch.setattr(NodeRuntimeService, "restore_nvram_recovery_point", track_restore)
+
+    applied = _token_apply(approval_client, point_a, approval["id"])
+    assert applied.status_code == 200
+    body = applied.json()
+    assert body["replayed"] is False
+    assert body["approval_id"] == approval["id"]
+    assert body["data"]["outcome"] == "selected"
+    assert body["data"]["active"]["name"] == point_a
+    assert body["data"]["next_boot"] == "Saved"
+    assert _active_points(approval_client) == [point_a]
+    assert len(reached) == 1
+    assert reached[0][:3] == (7, point_a, approval["review_digest"])
+
+    replayed = _token_apply(approval_client, point_a, approval["id"])
+    assert (replayed.status_code, replayed.json()["replayed"]) == (200, True)
+    assert replayed.json()["data"] == body["data"]
+    assert len(reached) == 1
+
+    wrong_pat = _token_apply(approval_client, point_a, approval["id"], credential=LAPTOP_TOKEN)
+    assert (wrong_pat.status_code, wrong_pat.json()["reason"]) == (404, "approval_unknown")
+    session = _token_apply(approval_client, point_a, approval["id"], credential=None)
+    assert (session.status_code, session.json()["reason"]) == (403, "credential_required")
+    assert _active_points(approval_client) == [point_a]
+
+    listed = approval_client.get("/api/labs/_/config-restore-approvals").json()["data"]
+    (entry,) = listed["approvals"]
+    assert entry["state"] == "applied"
+    assert entry["apply"]["outcome"] == "selected"
+
+
+def test_apply_of_the_already_active_point_records_and_replays(
+    approval_client, nvram_runtime, monkeypatch
+):
+    point = _capture_point(approval_client, nvram_runtime, "current")
+    approval = _request_and_approve(approval_client, nvram_runtime, point)
+    reached = []
+    real_restore = NodeRuntimeService.restore_nvram_recovery_point
+
+    def track_restore(service, lab_data, node_id, name, review_digest, acknowledge_mismatch=False):
+        reached.append(name)
+        return real_restore(service, lab_data, node_id, name, review_digest, acknowledge_mismatch)
+
+    monkeypatch.setattr(NodeRuntimeService, "restore_nvram_recovery_point", track_restore)
+
+    applied = _token_apply(approval_client, point, approval["id"])
+    assert applied.status_code == 200
+    assert applied.json()["data"]["outcome"] == "already_selected"
+    replayed = _token_apply(approval_client, point, approval["id"])
+    assert (replayed.status_code, replayed.json()["replayed"]) == (200, True)
+    assert replayed.json()["data"]["outcome"] == "already_selected"
+    assert reached == [point]
+
+
+def test_an_apply_still_pending_cannot_run(approval_client, nvram_runtime):
+    point = _capture_point(approval_client, nvram_runtime, "waiting")
+    approval = _token_request(approval_client, point).json()["data"]
+
+    applied = _token_apply(approval_client, point, approval["id"])
+
+    assert (applied.status_code, applied.json()["reason"]) == (409, "approval_pending")
+    assert _active_points(approval_client) == [point]
+
+
+def test_the_apply_url_must_match_the_approved_binding(approval_client, nvram_runtime):
+    point_a = _capture_point(approval_client, nvram_runtime, "url-a")
+    point_b = _capture_point(approval_client, nvram_runtime, "url-b")
+    approval = _request_and_approve(approval_client, nvram_runtime, point_a)
+
+    other_point = _token_apply(approval_client, point_b, approval["id"])
+    assert (other_point.status_code, other_point.json()["reason"]) == (
+        409, "approval_target_mismatch")
+    other_lab = approval_client.post(
+        f"/api/labs/trainee/nested/other.json/nodes/7/nvram-recovery-points/"
+        f"{point_a}/apply-restore",
+        json={"approval_id": approval["id"]},
+        headers={"X-Test-Credential": CI_TOKEN},
+    )
+    assert (other_lab.status_code, other_lab.json()["reason"]) == (409, "approval_lab_mismatch")
+    assert restore_approvals.store.get(approval["id"]).approval.state == "approved"
+
+
+# -- stale guards: a changed lab or node consumes the approval before mutation ----
+
+
+def test_a_changed_lab_revision_consumes_the_approval_stale(approval_client, nvram_runtime):
+    point = _capture_point(approval_client, nvram_runtime, "rev")
+    approval = _request_and_approve(approval_client, nvram_runtime, point)
+    lab_path = nvram_runtime.settings.LABS_DIR / "trainee" / "nested" / "sample.json"
+    bumped = json.loads(lab_path.read_text())
+    bumped["meta"]["revision"] = 4
+    lab_path.write_text(json.dumps(bumped))
+
+    applied = _token_apply(approval_client, point, approval["id"])
+
+    assert applied.status_code == 409
+    assert applied.json()["reason"] == "approval_stale"
+    assert applied.json()["data"]["reason"] == "revision"
+    record = restore_approvals.store.get(approval["id"])
+    assert record.approval.state == "stale"
+    assert record.approval.stale_reason == "revision"
+    assert _active_points(approval_client) == [point]
+
+
+def test_changed_native_state_consumes_the_approval_stale(approval_client, nvram_runtime):
+    point = _capture_point(approval_client, nvram_runtime, "native")
+    approval = _request_and_approve(approval_client, nvram_runtime, point)
+    nvram_runtime.native_path.write_bytes(b"drifted-outside-the-review")
+
+    applied = _token_apply(approval_client, point, approval["id"])
+
+    assert (applied.status_code, applied.json()["reason"]) == (409, "approval_stale")
+    assert applied.json()["data"]["reason"] == "stale_review"
+    assert restore_approvals.store.get(approval["id"]).approval.state == "stale"
+
+
+def test_a_changed_active_selection_consumes_the_approval_stale(
+    approval_client, nvram_runtime
+):
+    point_a = _capture_point(approval_client, nvram_runtime, "sel-a")
+    _capture_point(approval_client, nvram_runtime, "sel-b")
+    approval = _request_and_approve(approval_client, nvram_runtime, point_a)
+    point_c = _capture_point(approval_client, nvram_runtime, "sel-c")
+
+    applied = _token_apply(approval_client, point_a, approval["id"])
+
+    assert (applied.status_code, applied.json()["reason"]) == (409, "approval_stale")
+    assert applied.json()["data"]["reason"] == "stale_review"
+    assert _active_points(approval_client) == [point_c]
+
+
+def test_a_deleted_selected_point_consumes_the_approval_stale(approval_client, nvram_runtime):
+    point_a = _capture_point(approval_client, nvram_runtime, "del-a")
+    point_b = _capture_point(approval_client, nvram_runtime, "del-b")
+    approval = _request_and_approve(approval_client, nvram_runtime, point_a)
+    assert approval_client.delete(f"{BASE}/{point_a}").status_code == 200
+
+    applied = _token_apply(approval_client, point_a, approval["id"])
+
+    assert (applied.status_code, applied.json()["reason"]) == (409, "approval_stale")
+    assert applied.json()["data"]["reason"] == "point_not_found"
+    assert _active_points(approval_client) == [point_b]
+
+
+def test_a_started_node_consumes_the_approval_stale(approval_client, nvram_runtime, monkeypatch):
+    point = _capture_point(approval_client, nvram_runtime, "boot")
+    approval = _request_and_approve(approval_client, nvram_runtime, point)
+    state_path = Path(nvram_runtime.service._state_path(nvram_runtime.lab_data["id"], 7))
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps({
+        "lab_id": nvram_runtime.lab_data["id"], "node_id": 7,
+        "pid": 424242, "pid_create_time": 1.0,
+    }))
+    monkeypatch.setattr(
+        NodeRuntimeService, "_iol_pid_running", lambda self, pid, create_time=None: True
+    )
+
+    applied = _token_apply(approval_client, point, approval["id"])
+
+    assert (applied.status_code, applied.json()["reason"]) == (409, "approval_stale")
+    assert applied.json()["data"]["reason"] == "node_running"
+    assert _active_points(approval_client) == [point]
+
+
+def test_an_expired_approval_cannot_be_applied(approval_client, nvram_runtime):
+    point = _capture_point(approval_client, nvram_runtime, "expired")
+    approval = _token_request(approval_client, point).json()["data"]
+    record = restore_approvals.store.get(approval["id"])
+    record.expires_at = record.expires_at - 1200
+
+    applied = _token_apply(approval_client, point, approval["id"])
+
+    assert (applied.status_code, applied.json()["reason"]) == (409, "approval_expired")
+    assert record.approval.state == "expired"
+
+
+# -- the session's direct lane and the audit trail --------------------------------
+
+
+def test_session_restore_with_the_exact_digest_executes_without_an_approval(
+    approval_client, nvram_runtime, audit_events
+):
+    point_a = _capture_point(approval_client, nvram_runtime, "dir-a")
+    _capture_point(approval_client, nvram_runtime, "dir-b")
+    review = approval_client.post(f"{BASE}/{point_a}/restore-review", json={}).json()["data"]
+
+    restored = approval_client.post(
+        f"{BASE}/{point_a}/restore", json={"review_digest": review["review_digest"]}
+    )
+
+    assert restored.status_code == 200
+    assert restored.json()["data"]["outcome"] == "selected"
+    assert _active_points(approval_client) == [point_a]
+    assert restore_approvals.store.for_actor("trainee") == []
+    events = [event.event for event in audit_events]
+    assert events.count("node.nvram_recovery_restore") == 1
+    assert not any(event.startswith("approval.") for event in events)
+
+
+def test_approval_audit_carries_ids_digests_and_counts_only(
+    approval_client, nvram_runtime, audit_events
+):
+    _capture_point(approval_client, nvram_runtime, "secret-free-a")
+    # A newer capture takes the active selection, so restoring the older
+    # point really changes a component and the counts are meaningful.
+    point = _capture_point(approval_client, nvram_runtime, "secret-free-b")
+    _capture_point(approval_client, nvram_runtime, "secret-free-c")
+    approval = _request_and_approve(approval_client, nvram_runtime, point)
+
+    assert _token_apply(approval_client, point, approval["id"]).status_code == 200
+
+    events = {event.event: event for event in audit_events}
+    requested = events["approval.requested"]
+    assert requested.actor == "trainee"
+    assert requested.detail["approval_id"] == approval["id"]
+    assert requested.detail["credential_id"] == CI_TOKEN
+    assert requested.detail["review_digest"] == approval["review_digest"]
+    assert requested.detail["counts"]["replace"] >= 1
+    approved = events["approval.approved"]
+    assert approved.detail["note"] == "recover it"
+    applied = events["approval.applied"]
+    assert applied.detail["review_digest"] == approval["review_digest"]
+    restore_event = events["node.nvram_recovery_restore"]
+    assert restore_event.event == "node.nvram_recovery_restore"
+    assert restore_event.target_id == 7 and restore_event.target_name == "iol-7"
+    assert restore_event.detail["point"] == point
+    assert restore_event.detail["review_digest"] == approval["review_digest"]
+    assert restore_event.detail["outcome"] == "selected"
+    # No NVRAM payload, component data or label text in the approval trail.
+    trail = json.dumps([event.detail for event in audit_events
+                        if event.event.startswith(("approval.", "node.nvram_recovery_restore"))])
+    assert "secret-free-config" not in trail
+    assert "files" not in trail and "components" not in trail

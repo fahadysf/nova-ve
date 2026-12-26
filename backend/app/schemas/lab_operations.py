@@ -424,10 +424,15 @@ class ConfigRestoreArchive(BaseModel):
 
 
 class ConfigRestoreApproval(BaseModel):
-    """One config-restore request: what would change, who asked, who decided."""
+    """One config-restore request: what would change, who asked, who decided.
+
+    ``operation`` is ``config_restore`` for QEMU recipe archives (#767) and
+    ``nvram_restore`` for versioned NVRAM recovery points (#796 task 12); the
+    same queue decides both.
+    """
 
     id: str
-    operation: Literal["config_restore"] = "config_restore"
+    operation: Literal["config_restore", "nvram_restore"] = "config_restore"
     state: ConfigRestoreApprovalState
     actor: str
     credential_id: str

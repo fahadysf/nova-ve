@@ -41,8 +41,9 @@ class NvramRestoreRequest(NvramRestoreReviewRequest):
 
     ``review_digest`` is 64 lowercase hexadecimal characters, so the body
     can only name a review, never smuggle content. A personal access token
-    leaves it out — task 12 turns its POST into a pending approval instead
-    of an execution.
+    leaves it out — its POST restore becomes a pending approval the
+    account's signed-in user decides (#796 task 12); the token applies the
+    approved restore by its opaque approval id.
     """
 
     model_config = ConfigDict(extra="forbid")

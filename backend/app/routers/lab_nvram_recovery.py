@@ -1,12 +1,16 @@
 # Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 # SPDX-License-Identifier: Apache-2.0
 
-"""NVRAM recovery point routes (#796, task 10).
+"""NVRAM recovery point routes (#796).
 
 Versioned capture, listing, metadata-only comparison, digest-bound restore
 review and selection, and the versioned download for IOL/IOU and Dynamips
-nodes. The audit trail records lab/node identity plus archive name, digest
-and counts — never the label payload, the NVRAM bytes, or component data.
+nodes. A personal access token never selects a point directly: its restore
+POST stores a pending approval in the config-restore queue (#796 task 12)
+that the account's signed-in user decides, and only the requesting token
+applies it by the opaque approval id. The audit trail records lab/node
+identity plus point name, digest and counts — never the label payload, the
+NVRAM bytes, or component data.
 """
 
 import asyncio
@@ -15,8 +19,10 @@ from functools import partial
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
+from app.database import get_db
 from app.dependencies import get_current_user
 from app.openapi import COMMON_RESPONSES
 from app.routers.labs import (
@@ -27,6 +33,7 @@ from app.routers.labs import (
     _legacy_schema_response,
     _read_lab_data,
 )
+from app.schemas.lab_operations import ConfigRestoreApplyRequest
 from app.schemas.nvram_recovery import (
     NvramCaptureRequest,
     NvramCompareRequest,
@@ -377,30 +384,26 @@ async def restore_nvram_recovery_point(
     body: NvramRestoreRequest,
     request: Request,
     current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """Select a reviewed recovery point, digest-bound and verified.
 
-    A personal access token does not execute the selection: task 12 turns its
-    POST into a pending approval the account's signed-in user decides, so
-    until then the request refuses with ``approval_required`` before any
-    state is read. A signed-in session must name the ``review_digest`` a
-    review returned; the digest is recomputed against the node's current
-    state under the node lifecycle lock, and any drift refuses with the
-    typed reason before the active pointer moves.
+    A personal access token does not execute the selection: its POST stores
+    a pending approval bound to the review the server computed — the token
+    may acknowledge a mismatch, but a digest in its body is ignored, never
+    executed against — which the account's signed-in user decides in the
+    config-restore queue (``lab_config_restore_approvals``, #796 task 12).
+    A signed-in session must name the ``review_digest`` a review returned;
+    the digest is recomputed against the node's current state under the node
+    lifecycle lock, and any drift refuses with the typed reason before the
+    active pointer moves.
     """
-    if getattr(request.state, "api_token", None) is not None:
-        return _json_error(
-            403,
-            {
-                "code": 403,
-                "status": "fail",
-                "message": (
-                    "A personal access token cannot select an NVRAM recovery "
-                    "point directly; approved restores arrive with the restore "
-                    "approval flow."
-                ),
-                "reason": "approval_required",
-            },
+    from app.routers import lab_config_restore_approvals
+
+    principal = getattr(request.state, "api_token", None)
+    if principal is not None:
+        return await lab_config_restore_approvals.request_nvram_restore_approval(
+            lab_path, node_id, point_name, body.acknowledge_mismatch, principal, db,
         )
     if body.review_digest is None:
         raise RequestValidationError(
@@ -457,23 +460,40 @@ async def restore_nvram_recovery_point(
 @router.post(
     "/{lab_path:path}/nodes/{node_id}/nvram-recovery-points/{point_name}/apply-restore",
     dependencies=[LAB_ACCESS],
-    summary="Apply an approved NVRAM recovery restore (task 12)",
+    summary="Apply an approved NVRAM recovery restore (#796 task 12)",
 )
 async def apply_nvram_recovery_restore(
     lab_path: str,
     node_id: int,
     point_name: str,
-    current_user: UserRead = Depends(get_current_user),
+    body: ConfigRestoreApplyRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
 ):
-    """Task-12 placeholder: the approval lane is wired in task 12, so until
-    then the route is registered — for the scope table and the OpenAPI spec —
-    but never executes a selection."""
-    return _json_error(
-        403,
-        {
-            "code": 403,
-            "status": "fail",
-            "message": "Applying an approved NVRAM recovery restore is not available yet.",
-            "reason": "approval_required",
-        },
+    """Apply the approved NVRAM recovery restore. Only the requesting token.
+
+    The strict body carries nothing but the opaque ``approval_id``; the
+    approval binds the lab, node, recovery point, review digest and
+    acknowledgement the runtime selects against, revalidated under the lab's
+    file lock before the active pointer moves. A repeated apply replays the
+    recorded outcome without executing the selection again.
+    """
+    from app.routers import lab_config_restore_approvals
+
+    principal = getattr(request.state, "api_token", None)
+    if principal is None:
+        return _json_error(
+            403,
+            {
+                "code": 403,
+                "status": "fail",
+                "message": (
+                    "Apply an NVRAM recovery restore approval with the personal "
+                    "access token that requested it. Nothing was changed."
+                ),
+                "reason": "credential_required",
+            },
+        )
+    return await lab_config_restore_approvals.apply_nvram_restore(
+        body.approval_id, lab_path, node_id, point_name, principal, db,
     )
