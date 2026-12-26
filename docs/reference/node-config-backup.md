@@ -237,9 +237,11 @@ first-class citizens:
 `POST .../nvram-recovery-points/compare` with `{"left", "right"}` diffs two
 points **by verified component metadata only**: each component in either
 point appears once as `added`, `removed`, `changed` (different content
-digest) or `unchanged`, carrying per-side `bytes` and `sha256`. There is no
-text diff and **no component payload ever leaves the archive** — comparison,
-like every other read, is hash-and-size metadata.
+digest) or `unchanged`. Entries are flat — `name`, `component`, `bytes`,
+`sha256`, `status` — with the byte count and digest taken from the side that
+holds the component. There is no text diff and **no component payload ever
+leaves the archive** — comparison, like every other read, is hash-and-size
+metadata.
 
 ### Restore review and selection
 
@@ -265,9 +267,9 @@ Restoring means **selecting a recovery point for the node's next explicit
   node is refused before the pointer moves. The outcome is `selected` (the
   active pointer moved) or `already_selected` (that point, or its legacy
   equivalent, is already active).
-- **Runtime checks.** A point captured for another runtime family refuses
-  `incompatible_runtime` (422); a Dynamips point whose platform differs from
-  the node's refuses `incompatible_platform` (422).
+- **Runtime checks.** A point captured for another runtime family, or a
+  Dynamips point whose platform differs from the node's, refuses the typed
+  code `incompatible` (422).
 - **Saved boot resolution.** A start with the node's **Config** set to
   `Saved` resolves `active.json` first, re-verifies the archive and its
   digest, and materializes the components into a fresh private workspace
@@ -316,7 +318,7 @@ typed reason: a remote `stale_review` answers 409, not a flattened 400.
   history and the legacy snapshots with it.
 - **Bundles** export every versioned point plus an `active: true` marker on
   the selected one (`kind: nvram-recovery-point`,
-  `member: artifacts/<node>/nvram-recovery/<name>`); legacy-only bundles
+  `member: artifacts/<node>/nvram-recovery/points/<name>`); legacy-only bundles
   exported before #796 still import unchanged, with no selection. Import
   re-verifies every inner archive in staging, refuses a bundle with zero
   consistency (for example duplicate active markers per node) and publishes
@@ -595,12 +597,12 @@ running state:
 
 `bundle.json` records each artifact's node, kind, method/consistency (or run
 status), byte count and SHA-256; versioned recovery points name their archive
-member under `artifacts/<node>/nvram-recovery/`. Export is available from the
-**Export** button on a lab row (or `GET /api/labs/{lab}/bundle`); API tokens
-need the `console:config` scope. Legacy-only bundles exported before #796
-still import unchanged; import verifies every inner recovery archive and
-refuses zero-or-one-violating manifests such as duplicate active markers
-before the new lab is created.
+member under `artifacts/<node>/nvram-recovery/points/<name>`. Export is
+available from the **Export** button on a lab row (or `GET
+/api/labs/{lab}/bundle`); API tokens need the `console:config` scope.
+Legacy-only bundles exported before #796 still import unchanged; import
+verifies every inner recovery archive and refuses zero-or-one-violating
+manifests such as duplicate active markers before the new lab is created.
 
 **Import bundle** on the Labs page (or `POST /api/labs/import-bundle`,
 `labs:write` scope) verifies the outer archive, the manifest hashes and every

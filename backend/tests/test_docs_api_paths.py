@@ -223,3 +223,20 @@ def test_crash_consistent_stays_out_of_nvram_sections() -> None:
 
     assert "crash-consistent" not in _section(text, "NVRAM recovery")
     assert "crash-consistent" in _section(text, "How the capture works")
+
+
+def test_nvram_recovery_shapes_match_the_implementation() -> None:
+    """Pin the exact comparison entry shape, the single typed incompatibility
+    code and the bundle member path — the prose mirrors the engine's
+    flattened entries, the one ``incompatible`` 422 code and the bundle
+    writer's member layout."""
+    text = REFERENCE_DOC.read_text(encoding="utf-8")
+    nvram = _section(text, "NVRAM recovery")
+
+    assert "`name`, `component`, `bytes`, `sha256`, `status`" in nvram
+    assert "per-side `bytes`" not in nvram
+    assert "incompatible` (422)" in nvram
+    assert "incompatible_runtime" not in nvram
+    assert "incompatible_platform" not in nvram
+    assert "artifacts/<node>/nvram-recovery/points/<name>" in nvram
+    assert "artifacts/<node>/nvram-recovery/<name>" not in nvram
