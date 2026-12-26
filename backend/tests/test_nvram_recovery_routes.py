@@ -831,12 +831,19 @@ def remote_nvram_host(nvram_runtime, tmp_path, monkeypatch):
             finally:
                 swap(nvram_runtime.settings)
 
+        def remote(self, lab_id_arg, node_id_arg):
+            return None
+
+    fake_cluster = FakeCluster()
     monkeypatch.setattr(nvram_runtime.service, "_routed", lambda lab_data, node_id: dict(entry))
-    monkeypatch.setattr(nvram_runtime.service, "_cluster", lambda: FakeCluster())
+    monkeypatch.setattr(nvram_runtime.service, "_cluster", lambda: fake_cluster)
     yield SimpleNamespace(
+        agent_labs=agent_settings.LABS_DIR,
         agent_native=agent_native,
         agent_work=agent_work,
         calls=calls,
+        cluster=fake_cluster,
+        entry=entry,
         lab_data=nvram_runtime.lab_data,
         lock_held=lock_held,
         service=nvram_runtime.service,
@@ -1596,3 +1603,143 @@ def test_approval_audit_carries_ids_digests_and_counts_only(
                         if event.event.startswith(("approval.", "node.nvram_recovery_restore"))])
     assert "secret-free-config" not in trail
     assert "files" not in trail and "components" not in trail
+
+
+# ---------------------------------------------------------------------------
+# Cluster-routed approvals and binding enforcement (#796, task 12 fixes)
+# ---------------------------------------------------------------------------
+
+
+def test_a_remote_refusal_at_request_creates_no_approval(
+    approval_client, nvram_runtime, remote_refusing_cluster
+):
+    """The compute host's typed refusal answers exactly like a local one —
+    409 with the reason — and stores nothing."""
+    response = _token_request(approval_client, "20260101T000000Z-a.tar")
+
+    assert response.status_code == 409
+    body = response.json()
+    assert body["status"] == "fail"
+    assert body["reason"] == "stale_review"
+    assert restore_approvals.store.for_actor("trainee") == []
+
+
+def _route_everything_to(fx, monkeypatch):
+    """Class-level routing so fresh controller-side service instances reach
+    the remote host; the agent's own instances (running under the swapped
+    settings inside the core) keep executing locally."""
+    import app.services.node_runtime_service as runtime_service
+
+    controller_tmp = fx.service.settings.TMP_DIR
+
+    def routed(self, lab_data, node_id):
+        if runtime_service.get_settings().TMP_DIR != controller_tmp:
+            return None
+        return dict(fx.entry)
+
+    def cluster(self):
+        if runtime_service.get_settings().TMP_DIR != controller_tmp:
+            return None
+        return fx.cluster
+
+    monkeypatch.setattr(NodeRuntimeService, "_routed", routed)
+    monkeypatch.setattr(NodeRuntimeService, "_cluster", cluster)
+
+
+def _remote_capture(client, fx, label):
+    """Capture on the placed host by rewriting its native state first."""
+    fx.agent_native.write_bytes(f"{label}-config".encode())
+    assert client.post(BASE, json={"label": label}).status_code == 200
+    points = client.get(BASE).json()["data"]["points"]
+    return [point["name"] for point in points if point.get("label") == label][0]
+
+
+def test_an_approved_remote_restore_is_consumed_stale_by_cluster_drift(
+    approval_client, nvram_runtime, remote_nvram_host, monkeypatch
+):
+    """The host's lab copy moves on after approval: the apply-time engine
+    recompute refuses ``stale_review`` over the cluster, the approval is
+    consumed without touching the active pointer, and a replay answers the
+    recorded outcome without another execution."""
+    fx = remote_nvram_host
+    _route_everything_to(fx, monkeypatch)
+    point_a = _remote_capture(approval_client, fx, "remote-a")
+    point_b = _remote_capture(approval_client, fx, "remote-b")
+    approval = _request_and_approve(approval_client, nvram_runtime, point_a)
+
+    agent_lab = fx.agent_labs / f"{nvram_runtime.lab_data['id']}.json"
+    moved = json.loads(agent_lab.read_text())
+    moved["meta"]["revision"] = 99
+    agent_lab.write_text(json.dumps(moved))
+
+    applied = _token_apply(approval_client, point_a, approval["id"])
+
+    assert applied.status_code == 409
+    assert applied.json()["reason"] == "approval_stale"
+    assert applied.json()["data"]["reason"] == "stale_review"
+    record = restore_approvals.store.get(approval["id"])
+    assert record.approval.state == "stale"
+    assert record.approval.stale_reason == "stale_review"
+    assert _active_points(approval_client) == [point_b]
+    actions = [call["action"] for call in fx.calls]
+    assert actions.count("restore") == 1
+
+    replayed = _token_apply(approval_client, point_a, approval["id"])
+    assert (replayed.status_code, replayed.json()["reason"]) == (409, "approval_stale")
+    assert replayed.json()["data"]["reason"] == "stale_review"
+    assert [call["action"] for call in fx.calls].count("restore") == 1
+
+
+def _tamper_current_hashes(review):
+    (item,) = review["current_files"]
+    review["current_files"] = [{**item, "sha256": "f" * 64}]
+
+
+def _tamper_active_digest(review):
+    review["active"] = {**review["active"], "sha256": "e" * 64}
+
+
+@pytest.mark.parametrize("tamper", [_tamper_current_hashes, _tamper_active_digest],
+                          ids=["current_hashes", "active_digest"])
+def test_apply_consumes_the_approval_stale_when_the_recomputed_bindings_drift(
+    approval_client, nvram_runtime, monkeypatch, tamper
+):
+    """The stored active/current bindings are enforced, not just recorded: a
+    recomputed review that drifted consumes the approval before the engine's
+    restore ever runs."""
+    point_a = _capture_point(approval_client, nvram_runtime, "bind-a")
+    point_b = _capture_point(approval_client, nvram_runtime, "bind-b")
+    approval = _request_and_approve(approval_client, nvram_runtime, point_a)
+
+    real_review = NodeRuntimeService.review_nvram_recovery_restore
+    real_restore = NodeRuntimeService.restore_nvram_recovery_point
+    reached = {"review": 0, "restore": 0}
+
+    def tampered_review(service, lab_data, node_id, name, acknowledge_mismatch=False):
+        reached["review"] += 1
+        review = real_review(service, lab_data, node_id, name, acknowledge_mismatch)
+        review = json.loads(json.dumps(review))
+        tamper(review)
+        return review
+
+    def track_restore(service, lab_data, node_id, name, review_digest, acknowledge_mismatch=False):
+        reached["restore"] += 1
+        return real_restore(service, lab_data, node_id, name, review_digest, acknowledge_mismatch)
+
+    monkeypatch.setattr(NodeRuntimeService, "review_nvram_recovery_restore", tampered_review)
+    monkeypatch.setattr(NodeRuntimeService, "restore_nvram_recovery_point", track_restore)
+
+    applied = _token_apply(approval_client, point_a, approval["id"])
+
+    assert applied.status_code == 409
+    assert applied.json()["reason"] == "approval_stale"
+    assert applied.json()["data"]["reason"] == "stale_review"
+    assert reached["review"] == 1
+    assert reached["restore"] == 0
+    record = restore_approvals.store.get(approval["id"])
+    assert record.approval.state == "stale"
+    assert _active_points(approval_client) == [point_b]
+
+    replayed = _token_apply(approval_client, point_a, approval["id"])
+    assert (replayed.status_code, replayed.json()["reason"]) == (409, "approval_stale")
+    assert reached["restore"] == 0

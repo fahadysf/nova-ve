@@ -121,6 +121,29 @@ _NVRAM_STALE_REASONS = frozenset({
 })
 
 
+class _ReviewDrift(Exception):
+    """The recomputed review drifted from the approval's stored bindings."""
+
+
+def _nvram_binding_drift(record: _Record, review: dict) -> str | None:
+    """Why the recomputed review breaks the approval's stored bindings, or ``None``.
+
+    Compares the active selection's digest and the current component hashes
+    against what the request recorded; any difference means the lab is no
+    longer what was approved. The engine's full projection digest remains
+    the authoritative second guard inside the restore itself.
+    """
+    active = review.get("active")
+    active_digest = str(active.get("sha256") or "") if isinstance(active, dict) else ""
+    if active_digest != record.active_digest:
+        return "stale_review"
+    current = {str(item.get("component")): str(item.get("sha256") or "")
+               for item in review.get("current_files") or []}
+    if current != (record.current_hashes or {}):
+        return "stale_review"
+    return None
+
+
 class ApprovalsFull(Exception):
     """The store holds only live approvals; nothing could be evicted."""
 
@@ -155,8 +178,9 @@ class _Record:
     review_digest: str = ""
     acknowledged: bool = False
     observed: str = "stopped"
-    #: NVRAM binding: the active selection's digest and the current
-    #: component hashes the review projected, keyed by component.
+    #: NVRAM enforcement binding: the active selection's digest and the
+    #: current component hashes the apply re-checks against a recomputed
+    #: review before the engine's restore runs.
     active_digest: str = ""
     current_hashes: dict | None = None
     expires_at: float = 0.0
@@ -750,13 +774,17 @@ async def _apply_nvram_under_lock(record: _Record, principal: Any, db: AsyncSess
                                   actor: str) -> tuple[JSONResponse, str | None, list]:
     """Validate the binding and select the point, holding the lab's file lock.
 
-    The runtime service recomputes the engine's review under the node's
-    lifecycle lock and refuses any drift — active selection, current
-    component hashes, the selected archive, identity, revision or
-    acknowledgement — as ``stale_review`` (or a more specific typed reason)
-    before the active pointer moves. Refusals in :data:`_NVRAM_STALE_REASONS`
-    consume the approval; every other refusal is a deterministic outcome the
-    approval records and replays.
+    The runtime first recomputes the engine's review under the node's
+    lifecycle lock; the approval's stored active-selection digest and
+    current component hashes are compared against it, so a moved active
+    pointer or rewritten native state consumes the approval before the
+    engine runs. The restore then recomputes the full projection digest
+    under the same lock and refuses any remaining drift — the selected
+    archive, identity, revision or acknowledgement — as ``stale_review``
+    (or a more specific typed reason) before the active pointer moves.
+    Refusals in :data:`_NVRAM_STALE_REASONS` consume the approval; every
+    other refusal is a deterministic outcome the approval records and
+    replays.
     """
     audits: list = []
     try:
@@ -777,12 +805,28 @@ async def _apply_nvram_under_lock(record: _Record, principal: Any, db: AsyncSess
                 response = await _stale(record, problem, actor, _lab_revision(lab.data))
                 return response, "stale", audits
             data = lab.data
+
+            def review_then_restore() -> dict:
+                # The runtime recomputes the review under the node's lifecycle
+                # lock; the stored active/current bindings are enforced here
+                # before the engine runs, and the engine's full projection
+                # digest stays the authoritative second guard in restore.
+                service = NodeRuntimeService()
+                review = service.review_nvram_recovery_restore(
+                    data, record.approval.node_id, record.approval.archive.name,
+                    record.acknowledged)
+                drift = _nvram_binding_drift(record, review)
+                if drift is not None:
+                    raise _ReviewDrift(drift)
+                return service.restore_nvram_recovery_point(
+                    data, record.approval.node_id, record.approval.archive.name,
+                    record.review_digest, record.acknowledged)
+
             try:
-                result, _ = await labs.run_mutation(
-                    lambda: NodeRuntimeService().restore_nvram_recovery_point(
-                        data, record.approval.node_id, record.approval.archive.name,
-                        record.review_digest, record.acknowledged)
-                )
+                result, _ = await labs.run_mutation(review_then_restore)
+            except _ReviewDrift as drift:
+                response = await _stale(record, str(drift), actor)
+                return response, "stale", audits
             except NvramRecoveryError as e:
                 if e.code in _NVRAM_STALE_REASONS:
                     response = await _stale(record, e.code, actor, detail=str(e))
