@@ -3,8 +3,11 @@ import hmac
 import io
 import json
 import os
+import stat
 import tarfile
 from datetime import UTC, datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -19,7 +22,7 @@ from app.services.runtime.dynamips_snapshot import (
     DynamipsSource,
 )
 from app.services.runtime.dynamips_nvram_adapter import DynamipsNvramAdapter
-from app.services.runtime.iol import IolLauncher, IolSource
+from app.services.runtime.iol import IolError, IolLauncher, IolSource
 from app.services.runtime.iol_nvram_adapter import IolNvramAdapter
 from app.services.runtime.nvram_recovery import (
     MAX_ARCHIVE_BYTES,
@@ -29,6 +32,7 @@ from app.services.runtime.nvram_recovery import (
     NvramRecoveryError,
     NvramRecoveryStore,
 )
+from tests.iol_fakes import console_reports, image_command
 
 
 def test_iol_adapter_reads_native_and_legacy_without_writing_source(tmp_path):
@@ -1694,3 +1698,318 @@ def test_review_list_compare_responses_contain_no_capture_payload(tmp_path):
             assert "data" not in entry
     for entry in review["current_files"] + review["components"] + comparison["components"]:
         assert "data" not in entry
+
+
+@pytest.fixture
+def saved_runtime(tmp_path):
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    source = IolSource()
+    node = {"id": 1, "name": "R1", "type": "iol", "template": "router", "image": "router.bin"}
+    return work_dir, source, node
+
+
+def _iol_launch_fixture(monkeypatch, tmp_path):
+    image = tmp_path / "iol-fixture.bin"
+    image.write_bytes(b"not an emulator")
+    ubridge = tmp_path / "ubridge-fixture"
+    ubridge.write_bytes(b"not a helper")
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    preferred_id = IolLauncher.application_id("lab-saved-common", 7, set())
+    native_path = work_dir / f"nvram_{preferred_id:05d}"
+    popen_calls = []
+
+    def fake_popen(command, **kwargs):
+        popen_calls.append((list(command), kwargs))
+        process = SimpleNamespace(pid=7000 + len(popen_calls), poll=lambda: None, wait=lambda timeout=None: 0)
+        if "--" in command:  # the console process, which reports the image's PID
+            process.stdout = console_reports({"pid": process.pid + 1000}, {"ready": True})
+        return process
+
+    class FakeUbridgeClient:
+        def __init__(self, port):
+            self.port = port
+
+        def request(self, command):
+            return None
+
+        def close(self):
+            return None
+
+    def unexpected_signal(*args):
+        raise AssertionError(f"unexpected process signal: {args}")
+
+    monkeypatch.setattr("app.services.runtime.iol._UBRIDGE_BINARY", str(ubridge))
+    monkeypatch.setattr("app.services.runtime.iol.subprocess.Popen", fake_popen)
+    monkeypatch.setattr(IolLauncher, "_terminate_pid", staticmethod(lambda pid: None))
+    monkeypatch.setattr("app.services.runtime.iol.os.killpg", unexpected_signal)
+    monkeypatch.setattr("app.services.runtime.iol.os.kill", unexpected_signal)
+    monkeypatch.setattr("app.services.runtime.iol._UbridgeClient", FakeUbridgeClient)
+    monkeypatch.setattr(IolLauncher, "_free_tcp_port", staticmethod(lambda: 18000))
+    monkeypatch.setattr(IolLauncher, "resolve_iourc", staticmethod(lambda image_path: None))
+    monkeypatch.setattr("app.services.runtime.iol.time.sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        "psutil.Process", lambda pid: SimpleNamespace(create_time=lambda: 1000.0 + pid)
+    )
+    monkeypatch.setattr(IolLauncher, "_processes", {})
+    monkeypatch.setattr(IolLauncher, "_console_parents", {})
+
+    def start(active_ids, config=None):
+        extras = {"nvram": 1024}
+        if config is not None:
+            extras["config"] = config
+        return IolLauncher.start_node(
+            lab_id="lab-saved-common",
+            node_id=7,
+            node={
+                "id": 7,
+                "type": "iol",
+                "image": str(image),
+                "ethernet": 4,
+                "ram": 1024,
+                "extras": extras,
+            },
+            images_root=tmp_path,
+            work_dir=work_dir,
+            console_port=15000,
+            attachments=[],
+            tap_factory=lambda *_: pytest.fail("unexpected TAP setup"),
+            active_application_ids=active_ids,
+        )
+
+    return SimpleNamespace(
+        image=image,
+        native_path=native_path,
+        popen_calls=popen_calls,
+        preferred_id=preferred_id,
+        start=start,
+        work_dir=work_dir,
+    )
+
+
+def _capture_iol_point(work_dir, source, node, label):
+    adapter = IolNvramAdapter(work_dir, source)
+    return NvramRecoveryEngine(work_dir, "lab-a", node, adapter).capture(label)
+
+
+def test_iol_saved_start_materializes_selected_common_archive(saved_runtime):
+    work_dir, source, node = saved_runtime
+    (work_dir / "nvram_00001").write_bytes(b"config-a")
+    _capture_iol_point(work_dir, source, node, "a")
+    saved = IolLauncher._read_saved_snapshot(work_dir, set())
+    assert saved.application_id == 1
+    assert saved.nvram == b"config-a"
+    materialized = IolLauncher._materialize_saved_work(work_dir, saved)
+    native = materialized / "nvram_00001"
+    assert native.read_bytes() == b"config-a"
+    assert stat.S_IMODE(native.stat().st_mode) == 0o600
+
+
+def test_iol_saved_start_boots_selected_older_point_after_a_b_captures(saved_runtime):
+    work_dir, source, node = saved_runtime
+    native = work_dir / "nvram_00001"
+    native.write_bytes(b"config-a")
+    point_a = _capture_iol_point(work_dir, source, node, "a")
+    native.write_bytes(b"config-b")
+    _capture_iol_point(work_dir, source, node, "b")
+    NvramRecoveryStore(work_dir).activate(point_a["name"])
+
+    saved = IolLauncher._read_saved_snapshot(work_dir, set())
+
+    assert saved.application_id == 1
+    assert saved.nvram == b"config-a"
+    materialized = IolLauncher._materialize_saved_work(work_dir, saved)
+    assert (materialized / "nvram_00001").read_bytes() == b"config-a"
+    assert native.read_bytes() == b"config-b"
+
+
+def test_iol_saved_start_rejects_active_point_with_wrong_runtime_family(saved_runtime):
+    work_dir, source, node = saved_runtime
+    (work_dir / "nvram_00001").write_bytes(b"legacy")
+    IolLauncher.capture_snapshot(work_dir, source)
+    dynamips_node = {"id": 1, "name": "R1", "type": "dynamips", "template": "c3725", "image": "c3725.bin"}
+    manifest = {
+        "version": 1,
+        "kind": "nvram-recovery-point",
+        "name": "20261224T120000Z-dynamips.tar",
+        "label": "dynamips",
+        "captured_at": "2026-12-24T12:00:00Z",
+        "legacy_source": False,
+        "lab_id": "lab-a",
+        "node": dynamips_node,
+        "runtime": {"platform": "c3725", "application_id": None, "vm_name": "nv_lab_n1", "vm_id": None},
+        "files": [{
+            "name": "c3725_nv_lab_n1_rom",
+            "member": "files/c3725_nv_lab_n1_rom",
+            "component": "rom",
+            "bytes": 1,
+            "sha256": hashlib.sha256(b"r").hexdigest(),
+        }],
+    }
+    store = NvramRecoveryStore(work_dir)
+    store.publish(
+        manifest["name"], manifest, (NativeComponent("c3725_nv_lab_n1_rom", "rom", b"r"),)
+    )
+    store.activate(manifest["name"])
+
+    with pytest.raises(IolError, match="Saved mode"):
+        IolLauncher._read_saved_snapshot(work_dir, set())
+
+
+def test_iol_saved_start_rejects_active_point_with_malformed_iol_identity(saved_runtime):
+    work_dir, source, node = saved_runtime
+    (work_dir / "nvram_00001").write_bytes(b"legacy")
+    IolLauncher.capture_snapshot(work_dir, source)
+    oversized = dict(node, type="iou")
+    manifest = {
+        "version": 1,
+        "kind": "nvram-recovery-point",
+        "name": "20261224T120000Z-iou.tar",
+        "label": "iou",
+        "captured_at": "2026-12-24T12:00:00Z",
+        "legacy_source": False,
+        "lab_id": "lab-a",
+        "node": oversized,
+        "runtime": {"platform": None, "application_id": 99999, "vm_name": None, "vm_id": None},
+        "files": [{
+            "name": "nvram_99999",
+            "member": "files/nvram_99999",
+            "component": "nvram",
+            "bytes": 1,
+            "sha256": hashlib.sha256(b"g").hexdigest(),
+        }],
+    }
+    store = NvramRecoveryStore(work_dir)
+    store.publish(manifest["name"], manifest, (NativeComponent("nvram_99999", "nvram", b"g"),))
+    store.activate(manifest["name"])
+
+    with pytest.raises(IolError, match="Saved mode"):
+        IolLauncher._read_saved_snapshot(work_dir, set())
+
+
+def test_iol_invalid_active_pointer_never_uses_legacy(saved_runtime):
+    work_dir, source, node = saved_runtime
+    (work_dir / "nvram_00001").write_bytes(b"legacy")
+    IolLauncher.capture_snapshot(work_dir, source)
+    store = NvramRecoveryStore(work_dir)
+    store.root.mkdir(parents=True)
+    store.pointer.write_text("{}", encoding="utf-8")
+    with pytest.raises(IolError, match="Saved mode"):
+        IolLauncher._read_saved_snapshot(work_dir, set())
+
+
+def test_iol_invalid_active_archive_never_uses_legacy(saved_runtime):
+    work_dir, source, node = saved_runtime
+    (work_dir / "nvram_00001").write_bytes(b"legacy")
+    IolLauncher.capture_snapshot(work_dir, source)
+    point = _capture_iol_point(work_dir, source, node, "a")
+    store = NvramRecoveryStore(work_dir)
+    (store.points / point["name"]).write_bytes(b"garbage")
+
+    with pytest.raises(IolError, match="Saved mode"):
+        IolLauncher._read_saved_snapshot(work_dir, set())
+
+
+def test_iol_saved_start_active_id_conflict_keeps_specific_error(saved_runtime):
+    work_dir, source, node = saved_runtime
+    (work_dir / "nvram_00007").write_bytes(b"config-a")
+    _capture_iol_point(work_dir, source, node, "a")
+
+    with pytest.raises(IolError, match="application ID 7, which is in use"):
+        IolLauncher._read_saved_snapshot(work_dir, {7})
+
+
+def test_iol_saved_start_read_closes_verified_point_handle(saved_runtime, monkeypatch):
+    work_dir, source, node = saved_runtime
+    (work_dir / "nvram_00001").write_bytes(b"config-a")
+    _capture_iol_point(work_dir, source, node, "a")
+    opened = []
+    original = NvramRecoveryStore.open_active
+
+    def tracking_open_active(self):
+        point = original(self)
+        if point is not None:
+            opened.append(point)
+        return point
+
+    monkeypatch.setattr(NvramRecoveryStore, "open_active", tracking_open_active)
+
+    saved = IolLauncher._read_saved_snapshot(work_dir, set())
+
+    assert saved.nvram == b"config-a"
+    assert opened
+    assert all(point.handle.closed for point in opened)
+
+
+def test_iol_saved_start_materialize_failure_cleans_private_workspace(saved_runtime, monkeypatch):
+    work_dir, source, node = saved_runtime
+    (work_dir / "nvram_00001").write_bytes(b"config-a")
+    _capture_iol_point(work_dir, source, node, "a")
+    saved = IolLauncher._read_saved_snapshot(work_dir, set())
+    real_open = os.open
+
+    def refuse_native_write(path, flags, *args, **kwargs):
+        if Path(path).name.startswith("nvram_") and flags & os.O_WRONLY:
+            raise OSError("native write refused")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", refuse_native_write)
+
+    with pytest.raises(OSError, match="native write refused"):
+        IolLauncher._materialize_saved_work(work_dir, saved)
+    assert list(work_dir.glob(".saved-*")) == []
+
+
+def test_iol_legacy_only_saved_start_keeps_legacy_behavior(saved_runtime):
+    work_dir, source, node = saved_runtime
+    (work_dir / "nvram_00001").write_bytes(b"legacy")
+    IolLauncher.capture_snapshot(work_dir, source)
+
+    saved = IolLauncher._read_saved_snapshot(work_dir, set())
+    materialized = IolLauncher._materialize_saved_work(work_dir, saved)
+
+    assert saved.application_id == 1
+    assert saved.nvram is None
+    assert (materialized / "nvram_00001").read_bytes() == b"legacy"
+    assert not (work_dir / "nvram-recovery").exists()
+
+
+def test_iol_saved_start_boots_selected_common_point_end_to_end(monkeypatch, tmp_path):
+    fixture = _iol_launch_fixture(monkeypatch, tmp_path)
+    selected = fixture.work_dir / "nvram_00007"
+    selected.write_bytes(b"selected-a")
+    node = {"id": 1, "name": "R1", "type": "iol", "template": "router", "image": "router.bin"}
+    _capture_iol_point(fixture.work_dir, IolSource(), node, "a")
+    selected.unlink()
+
+    record = fixture.start(set(), config="Saved")
+
+    assert record.application_id == 7
+    assert record.owned_work
+    assert image_command(fixture.popen_calls[1][0])[-1] == "7"
+    work = Path(record.work_dir)
+    assert work.parent == fixture.work_dir
+    assert work != fixture.work_dir
+    assert (work / "nvram_00007").read_bytes() == b"selected-a"
+    assert not (fixture.work_dir / "iol-snapshot.tar").exists()
+
+
+def test_iol_ordinary_start_never_opens_recovery_store(monkeypatch, tmp_path):
+    fixture = _iol_launch_fixture(monkeypatch, tmp_path)
+    fixture.native_path.write_bytes(b"native-state")
+    instantiations = []
+    real_store = NvramRecoveryStore
+
+    class SpyStore(real_store):
+        def __init__(self, work_dir):
+            instantiations.append(Path(work_dir))
+            super().__init__(work_dir)
+
+    monkeypatch.setattr("app.services.runtime.iol.NvramRecoveryStore", SpyStore)
+
+    record = fixture.start(set())
+
+    assert record.application_id == fixture.preferred_id
+    assert Path(record.work_dir) == fixture.work_dir
+    assert instantiations == []

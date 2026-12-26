@@ -37,6 +37,12 @@ import psutil
 
 from app.services import iourc_service
 
+from .nvram_recovery import (
+    MAX_COMPONENT_BYTES,
+    NvramRecoveryError,
+    NvramRecoveryStore,
+)
+
 
 _logger = logging.getLogger("nova-ve.runtime.iol")
 
@@ -70,6 +76,9 @@ class IolSource:
 @dataclass
 class _SavedSnapshot:
     application_id: int
+    # Verified bytes of the selected common recovery point. ``None`` marks a
+    # legacy snapshot whose bytes stay in ``iol-snapshot.tar`` until extraction.
+    nvram: bytes | None = None
 
 
 @dataclass
@@ -778,20 +787,95 @@ class IolLauncher:
 
     @classmethod
     def _read_saved_snapshot(cls, work_dir: Path, active_ids: set[int]) -> _SavedSnapshot:
+        store = NvramRecoveryStore(work_dir)
+        if store.root.is_dir() or store.root.is_symlink():
+            common = cls._common_saved_snapshot(store, active_ids)
+            if common is not None:
+                return common
         handle, application_id = cls.open_snapshot(work_dir)
         handle.close()
+        cls._check_saved_application_id(application_id, active_ids)
+        return _SavedSnapshot(application_id=application_id)
+
+    @staticmethod
+    def _check_saved_application_id(application_id: int, active_ids: set[int]) -> None:
         if application_id in active_ids:
             raise IolError(
                 f"saved snapshot requires IOL application ID {application_id}, which is in use. "
                 "Retry when that application ID is available"
             )
-        return _SavedSnapshot(application_id=application_id)
+
+    @classmethod
+    def _common_saved_snapshot(
+        cls, store: NvramRecoveryStore, active_ids: set[int]
+    ) -> _SavedSnapshot | None:
+        try:
+            point = store.open_active()
+        except (NvramRecoveryError, OSError) as exc:
+            raise cls._invalid_saved_snapshot() from exc
+        if point is None:
+            return None
+        try:
+            application_id, nvram = cls._read_common_point(point)
+        finally:
+            point.close()
+        cls._check_saved_application_id(application_id, active_ids)
+        return _SavedSnapshot(application_id=application_id, nvram=nvram)
+
+    @classmethod
+    def _read_common_point(cls, point: Any) -> tuple[int, bytes]:
+        try:
+            manifest = point.manifest
+            node = manifest.get("node") if isinstance(manifest, dict) else None
+            runtime = manifest.get("runtime") if isinstance(manifest, dict) else None
+            components = point.components
+            if (
+                not isinstance(node, dict)
+                or node.get("type") not in ("iol", "iou")
+                or not isinstance(runtime, dict)
+                or len(components) != 1
+                or components[0].get("component") != "nvram"
+            ):
+                raise ValueError("the selected recovery point is not an IOL NVRAM capture")
+            component = components[0]
+            application_id = cls.native_application_id(component["name"])
+            if runtime.get("application_id") != application_id:
+                raise ValueError("the selected recovery point application ID is inconsistent")
+            member = component["member"]
+            if not isinstance(member, str):
+                raise ValueError("the selected recovery point member is invalid")
+            point.handle.seek(0)
+            with tarfile.open(fileobj=point.handle, mode="r:") as archive:
+                extracted = archive.extractfile(member)
+                if extracted is None:
+                    raise ValueError("the selected recovery point payload is missing")
+                with extracted:
+                    data = extracted.read(MAX_COMPONENT_BYTES + 1)
+            if len(data) > MAX_COMPONENT_BYTES or len(data) != component["bytes"]:
+                raise ValueError("the selected recovery point payload size is invalid")
+            return application_id, bytes(data)
+        except (KeyError, TypeError, ValueError, OSError, tarfile.TarError) as exc:
+            raise cls._invalid_saved_snapshot() from exc
 
     @classmethod
     def _materialize_saved_work(cls, work_dir: Path, snapshot: _SavedSnapshot) -> Path:
         saved_work = Path(tempfile.mkdtemp(prefix=_SAVED_WORK_PREFIX, dir=work_dir))
         try:
             native_path = saved_work / f"nvram_{snapshot.application_id:05d}"
+            if snapshot.nvram is not None:
+                descriptor = os.open(
+                    native_path,
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                with os.fdopen(descriptor, "wb") as handle:
+                    handle.write(snapshot.nvram)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                return saved_work
             with (work_dir / _SNAPSHOT_NAME).open("rb") as source_handle:
                 with tarfile.open(fileobj=source_handle, mode="r:") as archive:
                     members = archive.getmembers()
