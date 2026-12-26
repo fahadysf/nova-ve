@@ -28,6 +28,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from .nvram_recovery import (
+    MAX_COMPONENT_BYTES,
+    NativeComponent,
+    NvramRecoveryError,
+    NvramRecoveryStore,
+)
+
 
 _logger = logging.getLogger("nova-ve.runtime.dynamips_snapshot")
 
@@ -48,6 +55,14 @@ _MEMBER_RE = re.compile(
 
 class DynamipsSnapshotError(RuntimeError):
     """Raised when a Dynamips snapshot cannot be captured, read or applied."""
+
+
+class DynamipsSnapshotStateError(DynamipsSnapshotError):
+    """Component state failure carrying a stable code for typed error translation."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -212,7 +227,9 @@ class DynamipsSnapshotStore:
             _logger.warning("could not remove superseded Dynamips Saved work %r: %s", path.name, exc)
 
     @staticmethod
-    def _find_artifact(directory: Path, platform: str, vm_name: str, vm_id: int | None, suffix: str) -> Path | None:
+    def _find_artifact(
+        directory: Path, platform: str, vm_name: str, vm_id: int | None, suffix: str
+    ) -> tuple[Path, str] | None:
         names = [f"{platform}_{vm_name}_{suffix}"]
         if vm_id is not None:
             names.append(f"{platform}_i{vm_id}_{suffix}")
@@ -224,12 +241,92 @@ class DynamipsSnapshotStore:
                 continue
             except OSError as exc:
                 raise DynamipsSnapshotError(f"could not inspect Dynamips artifact {name}") from exc
-            if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > MAX_MEMBER_BYTES:
-                raise DynamipsSnapshotError(
-                    f"Dynamips artifact {name} must be a regular nonempty file within the size limit"
-                )
-            return candidate
+            detail = f"Dynamips artifact {name} must be a regular nonempty file within the size limit"
+            if not stat.S_ISREG(info.st_mode):
+                raise DynamipsSnapshotStateError("native_unavailable", detail)
+            if info.st_size <= 0:
+                raise DynamipsSnapshotStateError("native_empty", detail)
+            if info.st_size > MAX_MEMBER_BYTES:
+                raise DynamipsSnapshotStateError("native_too_large", detail)
+            return candidate, suffix
         return None
+
+    @classmethod
+    def read_components(
+        cls, source_dir: Path, platform: str, vm_name: str, vm_id: int | None = None
+    ) -> tuple[NativeComponent, ...]:
+        """Read the native NVRAM component files without modifying them."""
+        if not _valid_platform(platform) or not _valid_vm_name(vm_name):
+            raise DynamipsSnapshotError("invalid Dynamips platform or VM name")
+        rom = cls._find_artifact(source_dir, platform, vm_name, vm_id, "rom")
+        nvram = cls._find_artifact(source_dir, platform, vm_name, vm_id, "nvram")
+        primary = rom or nvram
+        if primary is None:
+            raise DynamipsSnapshotStateError(
+                "nvram_missing",
+                "no Dynamips NVRAM state is available to capture. "
+                "Start and stop the node once so the emulator writes its NVRAM file, then retry.",
+            )
+        primary_suffix = primary[1]
+        artifacts = [primary]
+        for suffix in OPTIONAL_SUFFIXES:
+            if suffix == primary_suffix:
+                continue
+            extra = cls._find_artifact(source_dir, platform, vm_name, vm_id, suffix)
+            if extra is not None:
+                artifacts.append(extra)
+
+        if source_dir.is_symlink():
+            raise DynamipsSnapshotError("Dynamips source directory must not be a symlink")
+        try:
+            directory_fd = _open_dir_no_follow(source_dir)
+        except OSError as exc:
+            raise DynamipsSnapshotError("could not open the Dynamips source directory") from exc
+        components: list[NativeComponent] = []
+        total_bytes = 0
+        try:
+            for artifact, suffix in artifacts:
+                if artifact.parent != source_dir:
+                    raise DynamipsSnapshotError("Dynamips artifact escaped its source directory")
+                try:
+                    fd = os.open(
+                        artifact.name,
+                        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK,
+                        dir_fd=directory_fd,
+                    )
+                except OSError as exc:
+                    raise DynamipsSnapshotError(
+                        f"could not read Dynamips artifact {artifact.name}"
+                    ) from exc
+                with os.fdopen(fd, "rb") as handle:
+                    try:
+                        info = os.fstat(handle.fileno())
+                        if (
+                            not stat.S_ISREG(info.st_mode)
+                            or info.st_size <= 0
+                            or info.st_size > MAX_MEMBER_BYTES
+                        ):
+                            raise DynamipsSnapshotStateError(
+                                "source_changed", "Dynamips artifact changed while capturing"
+                            )
+                        data = handle.read(MAX_MEMBER_BYTES + 1)
+                        if len(data) != info.st_size or not data:
+                            raise DynamipsSnapshotStateError(
+                                "source_changed", "Dynamips artifact changed while capturing"
+                            )
+                    except OSError as exc:
+                        raise DynamipsSnapshotError(
+                            f"could not read Dynamips artifact {artifact.name}"
+                        ) from exc
+                total_bytes += len(data)
+                if total_bytes > MAX_ARCHIVE_BYTES - 64 * 1024:
+                    raise DynamipsSnapshotStateError(
+                        "native_too_large", "Dynamips artifacts exceed the snapshot size limit"
+                    )
+                components.append(NativeComponent(artifact.name, suffix, data))
+        finally:
+            os.close(directory_fd)
+        return tuple(components)
 
     @classmethod
     def capture(
@@ -257,59 +354,14 @@ class DynamipsSnapshotStore:
         else:
             source_dir = vm_root
 
-        rom = cls._find_artifact(source_dir, platform, vm_name, vm_id, "rom")
-        nvram = cls._find_artifact(source_dir, platform, vm_name, vm_id, "nvram")
-        primary = rom or nvram
-        if primary is None:
-            raise DynamipsSnapshotError(
-                "no Dynamips NVRAM state is available to capture. "
-                "Start and stop the node once so the emulator writes its NVRAM file, then retry."
-            )
-        primary_suffix = primary.name.rsplit("_", 1)[1]
-        artifacts = [primary]
-        for suffix in OPTIONAL_SUFFIXES:
-            if suffix == primary_suffix:
-                continue
-            extra = cls._find_artifact(source_dir, platform, vm_name, vm_id, suffix)
-            if extra is not None:
-                artifacts.append(extra)
+        components = cls.read_components(source_dir, platform, vm_name, vm_id)
 
         captured_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
         snapshot_path = work_dir / SNAPSHOT_NAME
         tmp_path: Path | None = None
         try:
             work_dir.mkdir(parents=True, exist_ok=True)
-            if source_dir.is_symlink():
-                raise DynamipsSnapshotError("Dynamips source directory must not be a symlink")
-            directory_fd = _open_dir_no_follow(source_dir)
-            payloads: list[tuple[str, bytes, str]] = []
-            total_bytes = 0
-            try:
-                for artifact in artifacts:
-                    if artifact.parent != source_dir:
-                        raise DynamipsSnapshotError("Dynamips artifact escaped its source directory")
-                    fd = os.open(
-                        artifact.name,
-                        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK,
-                        dir_fd=directory_fd,
-                    )
-                    with os.fdopen(fd, "rb") as handle:
-                        info = os.fstat(handle.fileno())
-                        if (
-                            not stat.S_ISREG(info.st_mode)
-                            or info.st_size <= 0
-                            or info.st_size > MAX_MEMBER_BYTES
-                        ):
-                            raise DynamipsSnapshotError("Dynamips artifact changed while capturing")
-                        data = handle.read(MAX_MEMBER_BYTES + 1)
-                        if len(data) != info.st_size or not data:
-                            raise DynamipsSnapshotError("Dynamips artifact changed while capturing")
-                    total_bytes += len(data)
-                    if total_bytes > MAX_ARCHIVE_BYTES - 64 * 1024:
-                        raise DynamipsSnapshotError("Dynamips artifacts exceed the snapshot size limit")
-                    payloads.append((artifact.name, data, artifact.name.rsplit("_", 1)[1]))
-            finally:
-                os.close(directory_fd)
+            payloads = [(item.name, item.data, item.component) for item in components]
             with tempfile.NamedTemporaryFile(
                 prefix=".dynamips-snapshot-", suffix=".tmp", dir=work_dir, delete=False
             ) as raw_tmp:
@@ -350,7 +402,7 @@ class DynamipsSnapshotStore:
                 "bytes": snapshot_path.stat().st_size,
                 "captured_at": captured_at,
                 "platform": platform,
-                "files": len(artifacts),
+                "files": len(components),
             }
         except DynamipsSnapshotError:
             raise
@@ -479,18 +531,135 @@ class DynamipsSnapshotStore:
         handle.seek(0)
         return handle
 
+    @staticmethod
+    def _saved_mode_requirement() -> DynamipsSnapshotError:
+        return DynamipsSnapshotError(
+            "Saved mode requires a valid explicitly captured Dynamips snapshot. "
+            "Capture a snapshot while the node is stopped, then retry."
+        )
+
+    @classmethod
+    def _read_common_point(
+        cls, store: NvramRecoveryStore, platform: str
+    ) -> list[tuple[str, bytes]] | None:
+        """Resolve the selected common recovery point into Dynamips payloads.
+
+        Returns ``None`` when no point is active; any invalid selection or
+        identity mismatch fails closed. The verified point handle is always
+        closed before returning.
+        """
+        try:
+            point = store.open_active()
+        except (NvramRecoveryError, OSError) as exc:
+            raise cls._saved_mode_requirement() from exc
+        if point is None:
+            return None
+        try:
+            manifest = point.manifest
+            node = manifest.get("node") if isinstance(manifest, dict) else None
+            runtime = manifest.get("runtime") if isinstance(manifest, dict) else None
+            if not isinstance(node, dict) or node.get("type") != "dynamips":
+                raise ValueError("the selected recovery point is not a Dynamips NVRAM capture")
+            if not isinstance(runtime, dict) or runtime.get("application_id") is not None:
+                raise ValueError("the selected recovery point runtime identity is invalid")
+            captured_platform = runtime.get("platform")
+            if captured_platform != platform:
+                raise DynamipsSnapshotError(
+                    f"The selected NVRAM recovery point was captured for platform "
+                    f"{captured_platform}, not {platform}. "
+                    "Select a recovery point for this platform, then retry."
+                )
+            members: list[tuple[str, str, int]] = []
+            seen: set[str] = set()
+            for entry in point.components:
+                if not isinstance(entry, dict):
+                    raise ValueError("the selected recovery point component identity is invalid")
+                component = entry.get("component")
+                member = entry.get("member")
+                size = entry.get("bytes")
+                if (
+                    component not in ("rom", "nvram", "rommon_vars")
+                    or component in seen
+                    or not isinstance(member, str)
+                    or not member.startswith("files/")
+                    or type(size) is not int
+                    or not 0 < size <= MAX_COMPONENT_BYTES
+                ):
+                    raise ValueError("the selected recovery point component identity is invalid")
+                seen.add(component)
+                members.append((component, member, size))
+            if not seen & {"rom", "nvram"}:
+                raise ValueError("the selected recovery point has no NVRAM payload")
+            point.handle.seek(0)
+            with tarfile.open(fileobj=point.handle, mode="r:") as archive:
+                payloads: list[tuple[str, bytes]] = []
+                for component, member, size in members:
+                    extracted = archive.extractfile(member)
+                    if extracted is None:
+                        raise ValueError("the selected recovery point payload is missing")
+                    with extracted:
+                        data = extracted.read(MAX_COMPONENT_BYTES + 1)
+                    if len(data) != size:
+                        raise ValueError("the selected recovery point payload size is invalid")
+                    payloads.append((component, bytes(data)))
+            return payloads
+        except DynamipsSnapshotError:
+            raise
+        except (KeyError, TypeError, ValueError, OSError, tarfile.TarError) as exc:
+            raise cls._saved_mode_requirement() from exc
+        finally:
+            point.close()
+
+    @classmethod
+    def _materialize_common(
+        cls, work_dir: Path, *, platform: str, vm_name: str, payloads: list[tuple[str, bytes]]
+    ) -> Path:
+        saved_work: Path | None = None
+        try:
+            saved_work = Path(tempfile.mkdtemp(prefix=SAVED_WORK_PREFIX, dir=work_dir))
+            os.chmod(saved_work, 0o700)
+            for component, data in payloads:
+                target = saved_work / f"{platform}_{vm_name}_{component}"
+                descriptor = os.open(
+                    target,
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                with os.fdopen(descriptor, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            return saved_work
+        except Exception as exc:
+            if saved_work is not None:
+                cls.discard_work(work_dir, saved_work.name)
+            raise cls._invalid_snapshot() from exc
+
     @classmethod
     def materialize(cls, work_dir: Path, *, platform: str, vm_name: str) -> Path:
         """Extract the snapshot into a fresh private workspace for a Saved start."""
         if not _valid_platform(platform) or not _valid_vm_name(vm_name):
             raise cls._invalid_snapshot()
+        store = NvramRecoveryStore(work_dir)
+        try:
+            root_stat = store.root.lstat()
+        except FileNotFoundError:
+            root_stat = None
+        if root_stat is not None:
+            if not stat.S_ISDIR(root_stat.st_mode):
+                raise cls._saved_mode_requirement()
+            payloads = cls._read_common_point(store, platform)
+            if payloads is not None:
+                return cls._materialize_common(
+                    work_dir, platform=platform, vm_name=vm_name, payloads=payloads
+                )
         try:
             handle, archive, specs, manifest = cls._open_archive(work_dir)
         except DynamipsSnapshotError as exc:
-            raise DynamipsSnapshotError(
-                "Saved mode requires a valid explicitly captured Dynamips snapshot. "
-                "Capture a snapshot while the node is stopped, then retry."
-            ) from exc
+            raise cls._saved_mode_requirement() from exc
         if manifest["platform"] != platform:
             handle.close()
             archive.close()

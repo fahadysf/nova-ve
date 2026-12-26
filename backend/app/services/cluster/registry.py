@@ -242,6 +242,28 @@ class ClusterRegistry:
             lab, entry["node_id"], name
         )
 
+    def nvram_recovery_operation(
+        self, lab: dict[str, Any], entry: dict[str, Any], action: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        """One NVRAM recovery action on the owning host; metadata only.
+
+        The agent's typed refusal (stale_review, node_running, …) propagates
+        unchanged — no remapping to a generic failure.
+        """
+        host_id = self.target(entry)
+        try:
+            return self.agent(host_id).nvram_recovery_operation(lab, entry, action, **kwargs)
+        except HostUnreachable as exc:
+            raise ClusterError(
+                "host_unreachable", f"Host {self.host_name(host_id)} is unreachable.", status=503
+            ) from exc
+
+    def open_nvram_recovery_point(
+        self, lab: dict[str, Any], entry: dict[str, Any], name: str
+    ) -> tuple[BinaryIO, str]:
+        """The verified archive stream of one named point, planned filename included."""
+        return self.agent(self.target(entry)).open_nvram_recovery_point(lab, entry, name)
+
     def console(self, lab: dict[str, Any], entry: dict[str, Any], mode: str) -> dict[str, Any]:
         """Console details of a remote node, as ports on the controller.
 

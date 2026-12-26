@@ -1091,6 +1091,8 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_NODE}/logs",
             f"{_NODE}/iol-snapshot",
             f"{_NODE}/config-snapshot",
+            f"{_NODE}/nvram-recovery-points",
+            f"{_NODE}/nvram-recovery-points/{{point_name}}",
             f"{_LAB}/bundle",
             f"{_NODE}/config-backups",
             f"{_NODE}/config-backups/{{backup_name}}",
@@ -1117,6 +1119,15 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_NODE}/console/close",
             f"{_NODE}/iol-snapshot",
             f"{_NODE}/config-snapshot",
+            # #796: versioned NVRAM recovery points — capture, metadata diff,
+            # digest-bound selection; the download above is a console:config
+            # read. ``apply-restore`` is registered for task 12, which binds
+            # the requesting token's approval to the execution.
+            f"{_NODE}/nvram-recovery-points",
+            f"{_NODE}/nvram-recovery-points/compare",
+            f"{_NODE}/nvram-recovery-points/{{point_name}}/restore-review",
+            f"{_NODE}/nvram-recovery-points/{{point_name}}/restore",
+            f"{_NODE}/nvram-recovery-points/{{point_name}}/apply-restore",
             f"{_NODE}/config-backup",
             f"{_NODE}/config-backups/diff",
             f"{_NODE}/config-backups/{{backup_name}}/restore-review",
@@ -1132,7 +1143,12 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
         ),
         SCOPE_CONSOLE_CONFIG,
     ),
-    **_routes("DELETE", (_RECORDING, _RUN), SCOPE_CONSOLE_CONFIG),
+    **_routes("DELETE", (
+        _RECORDING, _RUN,
+        # #796: only an inactive recovery point is deletable, exactly like a
+        # session's DELETE; the active one moves through restore selection.
+        f"{_NODE}/nvram-recovery-points/{{point_name}}",
+    ), SCOPE_CONSOLE_CONFIG),
     # ---- admin: the account's administrative reach, for administrators ----
     **_routes(
         "GET",

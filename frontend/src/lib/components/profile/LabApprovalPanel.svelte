@@ -56,6 +56,10 @@
     snippet?: { name: string };
     // #767 — config-restore requests: identities, counts and effects only,
     // never configuration payload.
+    // #796 task 12/16 — the same queue decides versioned NVRAM recovery
+    // restore requests (operation `nvram_restore`); labels, counts and the
+    // next-Saved instruction branch on it, the rendering stays generic.
+    operation?: 'config_restore' | 'nvram_restore';
     node_id?: number | null;
     node_name?: string;
     stopped?: boolean;
@@ -69,14 +73,29 @@
     review_digest?: string;
     counts?: Record<string, number>;
     acknowledged?: boolean;
-    files?: Array<{ path: string; action: string }>;
+    files?: Array<{ path: string; action: string; deletes?: boolean }>;
     apply?: {
       status: number;
       outcome: string;
       reason?: string | null;
       counts?: Record<string, number> | null;
     };
+    stale_reason?: string | null;
+    decision?: { approve: boolean; by: string; at: string; note?: string } | null;
     expires_at: string;
+  }
+
+  /** The shared config-restore queue decides QEMU archives and NVRAM points. */
+  function isNvramApproval(approval: Approval): boolean {
+    return approval.operation === 'nvram_restore';
+  }
+
+  function approvalAction(approval: Approval): string {
+    return isNvramApproval(approval) ? 'NVRAM restore' : info.action;
+  }
+
+  function approvalButton(approval: Approval): string {
+    return isNvramApproval(approval) ? 'Approve NVRAM restore' : info.button;
   }
 
   $: info = operationInfo[operation];
@@ -111,8 +130,8 @@
         method: 'POST', body: { approve }, suppressToast: true
       });
       message = approve
-        ? `${info.action} approved. The requesting token can now apply it.`
-        : `${info.action} denied.`;
+        ? `${approvalAction(approval)} approved. The requesting token can now apply it.`
+        : `${approvalAction(approval)} denied.`;
     } catch {
       message = 'The request could not be decided. Check its latest status.';
     } finally {
@@ -171,6 +190,9 @@
             </summary>
             <dl class="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px] text-gray-300">
               <dt>Requested by</dt><dd>{approval.credential_name || approval.credential_id}</dd>
+              {#if isNvramApproval(approval)}
+                <dt>Operation</dt><dd>NVRAM restore</dd>
+              {/if}
               {#if approval.revision !== undefined}
                 <dt>Revision</dt><dd>{approval.revision}</dd>
               {/if}
@@ -192,7 +214,12 @@
                 <dt>Actions</dt>
                 <dd>
                   create {approval.counts.create ?? 0} · replace {approval.counts.replace ?? 0} ·
-                  unchanged {approval.counts.unchanged ?? 0} · disk only {approval.counts.disk_only ?? 0}
+                  unchanged {approval.counts.unchanged ?? 0}
+                  {#if isNvramApproval(approval)}
+                    · delete {approval.counts.delete ?? 0}
+                  {:else}
+                    · disk only {approval.counts.disk_only ?? 0}
+                  {/if}
                 </dd>
               {/if}
               {#if approval.acknowledged}
@@ -200,10 +227,10 @@
               {/if}
             </dl>
             {#if approval.files}
-              <ul class="mt-2 list-inside list-disc text-[12px] text-gray-200">
+              <ul class="mt-2 list-inside list-disc text-[12px] text-gray-200" data-testid="lab-approvals-{operation}-files">
                 {#each approval.files as file (file.path)}
-                  <li>
-                    {file.path} · {file.action}{#if file.action === 'disk_only'}{' '}(left untouched){/if}
+                  <li data-testid="lab-approvals-{operation}-file-{file.path}">
+                    {file.path} · {file.action}{#if file.action === 'disk_only'}{' '}(left untouched){:else if file.deletes}{' '}(deleted — exists only on the node now){/if}
                   </li>
                 {/each}
               </ul>
@@ -244,11 +271,17 @@
                 {approval.effects.summary}
               </p>
             {/if}
+            {#if isNvramApproval(approval)}
+              <p class="mt-1 whitespace-pre-wrap break-words text-[12px] text-gray-300">
+                The selection applies on the node's next Saved boot; until then the running
+                state is untouched.
+              </p>
+            {/if}
             <div class="mt-3 flex flex-wrap gap-2">
               <button type="button" class={actionButton}
                 on:click={() => decide(approval, false)} disabled={active !== null}>Deny request</button>
               <button type="button" class={dangerButton}
-                on:click={() => decide(approval, true)} disabled={active !== null}>{operation === 'wipe' && approval.purge ? 'Approve purge' : info.button}</button>
+                on:click={() => decide(approval, true)} disabled={active !== null}>{operation === 'wipe' && approval.purge ? 'Approve purge' : approvalButton(approval)}</button>
             </div>
           </details>
         </li>

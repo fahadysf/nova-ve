@@ -1,6 +1,8 @@
 import asyncio
+import io
 import json
 import os
+import shutil
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,11 +20,13 @@ from app.services.runtime.iol import IolError, IolLauncher
 from tests.iol_fakes import console_reports
 
 
-def _archive_payload(path: Path) -> bytes:
-    with tarfile.open(path, "r:") as archive:
-        members = archive.getmembers()
-        assert len(members) == 1
-        return archive.extractfile(members[0]).read()
+def _iol_active_payload(service, lab_data, node_id=7) -> bytes:
+    """The NVRAM member payload of the archive ``open_iol_snapshot`` streams."""
+    with service.open_iol_snapshot(lab_data, node_id) as handle:
+        with tarfile.open(fileobj=io.BytesIO(handle.read()), mode="r:") as archive:
+            members = archive.getmembers()
+            assert len(members) == 1
+            return archive.extractfile(members[0]).read()
 
 
 @pytest.fixture
@@ -180,7 +184,8 @@ def test_iol_capture_uses_last_launch_and_saved_restarts_restore_explicit_snapsh
     fixture.lab_data["nodes"]["7"]["extras"]["config"] = "Saved"
     fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
     snapshot = fixture.work_dir / "iol-snapshot.tar"
-    assert _archive_payload(snapshot) == b"legacy-native-state"
+    assert not snapshot.exists()
+    assert _iol_active_payload(fixture.service, fixture.lab_data) == b"legacy-native-state"
     fixture.native_path.write_bytes(b"ordinary-native-after-capture")
 
     first_saved = fixture.service.start_node(fixture.lab_data, 7)
@@ -194,7 +199,7 @@ def test_iol_capture_uses_last_launch_and_saved_restarts_restore_explicit_snapsh
     fixture.lab_data["nodes"]["7"]["extras"]["config"] = "Exported"
     fixture.native_path.write_bytes(b"root-must-not-be-captured")
     fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
-    assert _archive_payload(snapshot) == b"saved-run-state"
+    assert _iol_active_payload(fixture.service, fixture.lab_data) == b"saved-run-state"
     assert fixture.native_path.read_bytes() == b"root-must-not-be-captured"
 
     fixture.lab_data["nodes"]["7"]["extras"]["config"] = "Saved"
@@ -213,7 +218,7 @@ def test_iol_legacy_capture_needs_no_marker_or_process_start(saved_runtime):
 
     fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
 
-    assert _archive_payload(fixture.work_dir / "iol-snapshot.tar") == b"legacy-native-state"
+    assert _iol_active_payload(fixture.service, fixture.lab_data) == b"legacy-native-state"
     assert not (fixture.work_dir / ".iol-source.json").exists()
     assert fixture.popen_calls == []
 
@@ -336,14 +341,13 @@ def test_iol_saved_preflight_failure_never_prepares_attachment_bridges(
 def test_iol_capture_rejects_running_node_without_replacing_snapshot(saved_runtime):
     fixture = saved_runtime
     fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
-    snapshot = fixture.work_dir / "iol-snapshot.tar"
-    previous = snapshot.read_bytes()
+    previous = _iol_active_payload(fixture.service, fixture.lab_data)
     fixture.service.start_node(fixture.lab_data, 7)
 
     with pytest.raises(NodeRuntimeError, match="stopped"):
         fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
 
-    assert snapshot.read_bytes() == previous
+    assert _iol_active_payload(fixture.service, fixture.lab_data) == previous
     assert len(fixture.popen_calls) == 2
 
 
@@ -363,7 +367,7 @@ def test_iol_capture_rejects_orphan_after_normal_stop_swallowed_failure(
     assert record["pid"] in fixture.live_pids
     with pytest.raises(NodeRuntimeError, match="stopped"):
         fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
-    assert not (fixture.work_dir / "iol-snapshot.tar").exists()
+    assert not list((fixture.work_dir / "nvram-recovery" / "points").glob("*"))
 
 
 def test_iol_saved_start_rollback_retains_source_snapshot_and_ordinary_native(
@@ -376,8 +380,7 @@ def test_iol_saved_start_rollback_retains_source_snapshot_and_ordinary_native(
     previous_marker = marker.read_bytes()
     fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
     fixture.lab_data["nodes"]["7"]["extras"]["config"] = "Saved"
-    snapshot = fixture.work_dir / "iol-snapshot.tar"
-    previous_snapshot = snapshot.read_bytes()
+    previous_payload = _iol_active_payload(fixture.service, fixture.lab_data)
     monkeypatch.setattr(
         "app.services.node_runtime_service.runtime_pids.register",
         lambda *args: (_ for _ in ()).throw(OSError("fixture registry failure")),
@@ -387,7 +390,7 @@ def test_iol_saved_start_rollback_retains_source_snapshot_and_ordinary_native(
         fixture.service.start_node(fixture.lab_data, 7)
 
     assert marker.read_bytes() == previous_marker
-    assert snapshot.read_bytes() == previous_snapshot
+    assert _iol_active_payload(fixture.service, fixture.lab_data) == previous_payload
     assert fixture.native_path.read_bytes() == b"legacy-native-state"
     assert list(fixture.work_dir.glob(".saved-*")) == []
 
@@ -397,9 +400,14 @@ def test_iol_saved_archive_failure_never_opens_destination_fd(
 ):
     fixture = saved_runtime
     fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
+    # The tar-extraction failure lane belongs to a legacy (pre-#796) snapshot:
+    # versioned points carry their NVRAM bytes directly.
+    shutil.rmtree(fixture.work_dir / "nvram-recovery")
+    IolLauncher.capture_snapshot(fixture.work_dir)
     snapshot_path = fixture.work_dir / "iol-snapshot.tar"
     previous_snapshot = snapshot_path.read_bytes()
     snapshot = IolLauncher._read_saved_snapshot(fixture.work_dir, set())
+    assert snapshot.nvram is None
     original_open = os.open
     destination_fds = []
 
@@ -750,7 +758,7 @@ def test_iol_capture_reconciles_valid_stopped_runtime_with_old_marker(saved_runt
     fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
 
     assert IolLauncher.read_source(fixture.work_dir).workspace == record.work_dir.name
-    assert _archive_payload(fixture.work_dir / "iol-snapshot.tar") == b"crash-runtime-state"
+    assert _iol_active_payload(fixture.service, fixture.lab_data) == b"crash-runtime-state"
 
 
 def test_iol_stop_reconciles_valid_runtime_before_deleting_metadata(saved_runtime):
@@ -790,8 +798,7 @@ def test_iol_source_marker_shape_errors_are_iol_errors(saved_runtime, marker_dat
 def test_iol_capture_rejects_managed_workspace_directory_symlink(saved_runtime):
     fixture = saved_runtime
     fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
-    snapshot = fixture.work_dir / "iol-snapshot.tar"
-    previous = snapshot.read_bytes()
+    previous = _iol_active_payload(fixture.service, fixture.lab_data)
     outside = fixture.settings.TMP_DIR / "outside"
     outside.mkdir()
     (outside / fixture.native_path.name).write_bytes(b"outside-state")
@@ -810,7 +817,7 @@ def test_iol_capture_rejects_managed_workspace_directory_symlink(saved_runtime):
     with pytest.raises(NodeRuntimeError):
         fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
 
-    assert snapshot.read_bytes() == previous
+    assert _iol_active_payload(fixture.service, fixture.lab_data) == previous
 
 
 def test_iol_selected_native_file_disappearance_fails_safely(saved_runtime, monkeypatch):
@@ -840,8 +847,7 @@ def test_iol_selected_native_file_disappearance_fails_safely(saved_runtime, monk
 def test_iol_capture_anchors_native_read_against_symlink_swap(saved_runtime, monkeypatch):
     fixture = saved_runtime
     fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
-    snapshot = fixture.work_dir / "iol-snapshot.tar"
-    previous = snapshot.read_bytes()
+    previous = _iol_active_payload(fixture.service, fixture.lab_data)
     outside = fixture.settings.TMP_DIR / "outside-native"
     outside.write_bytes(b"swapped-state")
     original_lstat = Path.lstat
@@ -861,7 +867,7 @@ def test_iol_capture_anchors_native_read_against_symlink_swap(saved_runtime, mon
     with pytest.raises(NodeRuntimeError):
         fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
 
-    assert snapshot.read_bytes() == previous
+    assert _iol_active_payload(fixture.service, fixture.lab_data) == previous
 
 
 @pytest.mark.asyncio
@@ -944,7 +950,7 @@ def test_iol_snapshot_download_exact_archive_for_running_node(saved_runtime, sna
     saved_runtime.lab_data["nodes"]["7"]["type"] = node_type
     lab_path.write_text(json.dumps(saved_runtime.lab_data))
     saved_runtime.service.capture_iol_snapshot(saved_runtime.lab_data, 7)
-    expected = (saved_runtime.work_dir / "iol-snapshot.tar").read_bytes()
+    expected = saved_runtime.service.open_iol_snapshot(saved_runtime.lab_data, 7).read()
     saved_runtime.service.start_node(saved_runtime.lab_data, 7)
 
     response = client.get("/api/labs/trainee/nested/sample.json/nodes/7/iol-snapshot")
@@ -978,11 +984,11 @@ def test_iol_snapshot_download_rejects_invalid_archive(saved_runtime, snapshot_c
         path.chmod(0o600)
     elif archive == "symlink":
         target = saved_runtime.work_dir / "other.tar"
-        saved_runtime.service.capture_iol_snapshot(saved_runtime.lab_data, 7)
+        IolLauncher.capture_snapshot(saved_runtime.work_dir)
         path.rename(target)
         path.symlink_to(target)
     elif archive == "public":
-        saved_runtime.service.capture_iol_snapshot(saved_runtime.lab_data, 7)
+        IolLauncher.capture_snapshot(saved_runtime.work_dir)
         path.chmod(0o644)
     elif archive == "directory":
         path.mkdir()
@@ -1012,9 +1018,11 @@ async def test_iol_snapshot_download_pins_archive_and_closes(
     saved_runtime, monkeypatch, interruption
 ):
     fixture = saved_runtime
-    path = fixture.work_dir / "iol-snapshot.tar"
     fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
-    expected = path.read_bytes()
+    with NodeRuntimeService.open_iol_snapshot(
+        fixture.service, fixture.lab_data, 7
+    ) as raw:
+        expected = raw.read()
     opened = []
     headers_sent = Event()
     received = bytearray()
@@ -1041,7 +1049,10 @@ async def test_iol_snapshot_download_pins_archive_and_closes(
             if interruption is None:
                 fixture.native_path.write_bytes(b"new snapshot")
                 fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
-                assert path.read_bytes() != expected
+                with fixture.service._local_nvram_engine(
+                    fixture.lab_data, 7
+                ).open_legacy_active() as refreshed:
+                    assert refreshed.read() != expected
             headers_sent.set()
         else:
             received.extend(message["body"])

@@ -683,6 +683,88 @@ class TestRestAllowlist:
         assert (listed.status_code, auth_reason(listed)) == (403, "session_required")
         assert (decided.status_code, auth_reason(decided)) == (403, "session_required")
 
+    async def test_a_tokens_nvram_restore_is_decided_by_the_account_and_applied_once(
+        self, http, engine, labs, monkeypatch
+    ):
+        """#796 task 12: the token's POST restore computes the review and stores
+        a pending approval; the account's session decides; only the requesting
+        token applies it, once, and a repeat call replays the outcome."""
+        from app.config import get_settings
+        from app.services.runtime.iol import IolLauncher
+
+        settings = get_settings()
+        lab_file = settings.LABS_DIR / "top.json"
+        document = json.loads(lab_file.read_text())
+        lab_id = document["id"]
+        document["nodes"]["1"] = {
+            "id": 1, "name": "iol-1", "type": "iol", "template": "iol",
+            "image": "i86bi-linux-l3", "console": "telnet", "ram": 1024,
+            "ethernet": 4, "interfaces": [], "extras": {"nvram": 1024},
+        }
+        lab_file.write_text(json.dumps(document))
+        work_dir = settings.TMP_DIR / lab_id / "1"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        application_id = IolLauncher.application_id(lab_id, 1, set())
+        (work_dir / f"nvram_{application_id:05d}").write_bytes(b"initial-config")
+
+        async def observed(runtime, lab_id_arg, node_ids):
+            return {node_id: {"state": "stopped"} for node_id in node_ids}
+
+        reached = []
+
+        def fake_restore(
+            self, lab_data, node_id, name, review_digest, acknowledge_mismatch=False
+        ):
+            reached.append((node_id, name, review_digest, acknowledge_mismatch))
+            return {
+                "outcome": "selected",
+                "active": {"name": name, "sha256": "d" * 64, "active": True},
+                "next_boot": "Saved",
+            }
+
+        monkeypatch.setattr("app.routers.lab_operations._snapshot", observed)
+        monkeypatch.setattr(
+            NodeRuntimeService, "restore_nvram_recovery_point", fake_restore
+        )
+        point = NodeRuntimeService().capture_nvram_recovery_point(document, 1, "base")["name"]
+        review = NodeRuntimeService().review_nvram_recovery_restore(document, 1, point)
+        seed(engine, with_session("alice", "user"))
+        token = await mint(engine, scopes=["console:config"], name="nvrambot")
+        url = f"/api/labs/top.json/nodes/1/nvram-recovery-points/{point}"
+
+        requested = await http.post(f"{url}/restore", json={}, headers=bearer(token))
+        with_digest = await http.post(
+            f"{url}/restore", json={"review_digest": "c" * 64}, headers=bearer(token)
+        )
+
+        for response in (requested, with_digest):
+            assert response.status_code == 202, response.text
+            approval = response.json()["data"]
+            assert (approval["state"], approval["operation"]) == ("pending", "nvram_restore")
+            assert approval["review_digest"] == review["review_digest"]
+        assert reached == []
+        listed = await http.get("/api/labs/_/config-restore-approvals", headers=bearer(token))
+        assert (listed.status_code, auth_reason(listed)) == (403, "session_required")
+
+        approval = requested.json()["data"]
+        decided = await http.post(
+            f"/api/labs/_/config-restore-approvals/{approval['id']}/decision",
+            json={"approve": True}, cookies=session_cookies("alice"))
+        applied = await http.post(
+            f"{url}/apply-restore", json={"approval_id": approval["id"]}, headers=bearer(token))
+        replayed = await http.post(
+            f"{url}/apply-restore", json={"approval_id": approval["id"]}, headers=bearer(token))
+        by_session = await http.post(
+            f"{url}/apply-restore", json={"approval_id": approval["id"]},
+            cookies=session_cookies("alice"))
+
+        assert (decided.status_code, decided.json()["data"]["state"]) == (200, "approved")
+        assert (applied.status_code, applied.json()["replayed"]) == (200, False)
+        assert applied.json()["data"]["outcome"] == "selected"
+        assert (replayed.status_code, replayed.json()["replayed"]) == (200, True)
+        assert reached == [(1, point, review["review_digest"], False)]
+        assert (by_session.status_code, by_session.json()["reason"]) == (403, "credential_required")
+
     async def test_a_token_applies_its_approved_restore_end_to_end(self, http, engine, monkeypatch):
         """#767 task 12b: request → approve (the account's session) → apply
         (the requesting token) runs exactly once and replays; a session cannot

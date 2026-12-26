@@ -41,7 +41,7 @@ Stopping a Docker node removes its container, so files written inside it are gon
 
 ## Wiping a node
 
-**Wipe** in a node's right-click menu stops the node and deletes its guest disks and runtime state, so the node starts again from its base image with empty disks. For a Dynamips node, wipe (and node or lab deletion) also deletes its base NVRAM and flash files from the emulator's VM directory, while an ordinary stop/start keeps them so an **Unconfigured** boot reloads the guest's saved configuration. The lab JSON is unchanged; for a Docker node the wipe also deletes the volumes of its persistent paths. **Platform-held configuration backups — an IOL or Dynamips node's saved snapshot and a QEMU node's configuration backup archives — survive wipe**, and the confirmation dialog and wipe response tell you what is kept. To destroy those backups without wiping the guest's disks, choose **Purge backups…** on a stopped node and confirm. Deleting a node or a lab removes its backups along with everything else.
+**Wipe** in a node's right-click menu stops the node and deletes its guest disks and runtime state, so the node starts again from its base image with empty disks. For a Dynamips node, wipe (and node or lab deletion) also deletes its base NVRAM and flash files from the emulator's VM directory, while an ordinary stop/start keeps them so an **Unconfigured** boot reloads the guest's saved configuration. The lab JSON is unchanged; for a Docker node the wipe also deletes the volumes of its persistent paths. **Platform-held configuration backups survive wipe** — a QEMU node's configuration backup archives and an IOL or Dynamips node's full NVRAM recovery history with its active selection, plus any legacy snapshot. The confirmation dialog and wipe response tell you what is kept. To destroy those backups without wiping the guest's disks, choose **Purge backups…** on a stopped node and confirm. Deleting a node or a lab removes its backups along with everything else.
 
 ## Saving
 
@@ -49,11 +49,17 @@ Canvas changes are saved automatically. Every change you make on the canvas — 
 
 ### Saving an IOL, IOU or Dynamips snapshot
 
-Save the device configuration inside the guest (`write memory`) and stop the node. Then choose **Save snapshot** in its right-click menu. This captures the last stopped run's NVRAM state and replaces any snapshot previously saved for that node. Capturing while the node is running is refused.
+Save the device configuration inside the guest (`write memory`) and stop the node. Then choose **Save snapshot** in its right-click menu. This captures the last stopped run's NVRAM state as a new **versioned recovery point** and selects it — earlier points stay in the node's history. Capturing while the node is running is refused.
 
-**Saved** startup mode (the node's **Config** field) boots from a private copy of this snapshot on the next start; writes during that run do not alter the saved snapshot until you capture again. **Unconfigured** uses the node's native NVRAM instead. Older IOL labs with the **Exported** startup setting now use **Unconfigured** behavior.
+**NVRAM recovery…** in the node's right-click menu opens the recovery history: capture a point with an optional label, list points newest first, compare two points by SHA-256 hash, download a point's archive, delete inactive points, and review/select a point for the next **Saved** boot.
 
-Choose **Export snapshot** in the node's right-click menu to download the existing snapshot as a TAR archive. The action is available while the node is running or stopped. For Dynamips nodes the archive holds a `manifest.json` (platform, capture time, per-file SHA-256) plus the VM's ROM/NVRAM file and any ROMMON variables under `files/`. The archive can contain private device configuration, so store and share it accordingly. **Wipe** keeps the saved snapshot so a later **Saved** start can still materialize it; **Purge backups…** (or deleting the node or lab) removes it.
+A typical go-back workflow: configure **A** → save in the guest, stop, capture A ("before change"). Reconfigure to **B** → save in the guest, stop, capture B. To return to A, open **NVRAM recovery…**, **Restore** point A, read the review (per-component create/replace/unchanged with hashes, plus any template/image mismatch to acknowledge) and **Select for next Saved boot** while the node is stopped, then start the node with **Saved** — the guest comes up with configuration A. An ordinary **Unconfigured** start in between would not have applied A: only the explicit **Saved** boot materializes the selection, and any ordinary start keeps booting the node's native NVRAM. If the node's NVRAM changed after the review, the selection refuses as stale — review again and retry.
+
+**Saved** startup mode (the node's **Config** field) boots from a private copy of the selected recovery point; writes during that run do not alter the history until you capture again. **Unconfigured** uses the node's native NVRAM instead. Older IOL labs with the **Exported** startup setting now use **Unconfigured** behavior.
+
+Choose **Export snapshot** in the node's right-click menu to download the active point as a TAR archive — the runtime-native archive a **Saved** boot would materialize (for Dynamips: a `manifest.json` with platform and per-file SHA-256 plus the VM's ROM/NVRAM file and any ROMMON variables under `files/`). The action is available while the node is running or stopped. The archive can contain private device configuration, so store and share it accordingly. **Wipe** keeps the full recovery history, the active selection and any legacy snapshot; **Purge backups…** (or deleting the node or lab) removes them.
+
+See the [node configuration backup reference](../reference/node-config-backup.md#nvram-recovery-points-796) for the storage layout, limits, comparison rules, token-approval flow and API.
 
 ### Backing up node configuration
 
@@ -82,7 +88,7 @@ A restore requested by an API token works differently: the token's request waits
 
 ## Exporting and importing a lab bundle
 
-On the **Labs** page, **Export** on a lab row downloads one `.tar.gz` bundle holding the lab's topology plus its platform-held configuration records: IOL and Dynamips NVRAM snapshots, configuration backup archives, and finished startup-config console read/save records. Live guest disks and running state are never included.
+On the **Labs** page, **Export** on a lab row downloads one `.tar.gz` bundle holding the lab's topology plus its platform-held configuration records: IOL and Dynamips NVRAM snapshots and every versioned recovery point (with the selected one marked), configuration backup archives, and finished startup-config console read/save records. Live guest disks and running state are never included.
 
 **Import bundle** in the Labs toolbar uploads a bundle into the current folder as a **new lab** with a fresh identity, so importing next to the original never overwrites its runtime files. Every archive and manifest checksum is verified before anything is created; corrupt bundles are refused. After import, a summary lists the restored artifacts per node and flags any nodes whose template or image changed since export. Bundles can contain private device configuration, so store and share them accordingly.
 

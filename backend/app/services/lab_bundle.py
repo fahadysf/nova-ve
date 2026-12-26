@@ -8,7 +8,9 @@ platform's own configuration records for each node:
 * IOL/IOU and Dynamips NVRAM snapshots (``iol-snapshot.tar``,
   ``dynamips-snapshot.tar``);
 * every published #428 disk configuration backup (``config-backups/*.tar``);
-* finished #438 startup-config console read/save run records and captures.
+* finished #438 startup-config console read/save run records and captures;
+* every versioned #796 NVRAM recovery point plus its active selection
+  (``nvram-recovery/points/*.tar``, additive kind ``nvram-recovery-point``).
 
 Live guest state (running disks, overlays, RAM) is never captured. Import
 creates a fresh lab identity so re-importing alongside the source lab never
@@ -46,11 +48,17 @@ from app.services.node_config_backup import (
     list_config_backup_archives,
     open_config_backup_archive,
 )
+from app.services.node_nvram_recovery import MAX_RECOVERY_POINTS
 from app.services.runtime.dynamips_snapshot import (
     DynamipsSnapshotError,
     DynamipsSnapshotStore,
 )
 from app.services.runtime.iol import IolError, IolLauncher
+from app.services.runtime.nvram_recovery import (
+    NvramRecoveryError,
+    NvramRecoveryStore,
+    validate_point_name,
+)
 from app.services.snippet_definitions import capture_filename
 from app.services.template_service import TemplateService
 
@@ -188,15 +196,133 @@ def _collect_console_runs(lab_file: Path, lab_id: str, node_id: int) -> list[_Ar
     return artifacts
 
 
+def _local_native_nvram_archive(
+    service: Any, lab_data: dict[str, Any], node_id: int, lab_id: str
+) -> bytes | None:
+    """Runtime-native active archive for a local node without a legacy snapshot.
+
+    Nodes captured after #796 keep versioned recovery history instead of the
+    legacy ``iol-snapshot.tar``/``dynamips-snapshot.tar``; export the active
+    point in the same runtime-native format. Absent history means no artifact.
+    """
+    from app.services.node_runtime_service import NodeRuntimeError
+    from app.services.runtime.nvram_recovery import NvramRecoveryError
+
+    try:
+        with service._node_lifecycle_lock(lab_id, node_id):
+            handle = service._local_nvram_engine(lab_data, node_id).open_legacy_active()
+        with handle:
+            return _read_stream(handle)
+    except (NvramRecoveryError, NodeRuntimeError):
+        return None
+
+
+def _collect_nvram_recovery_artifacts(
+    service: Any,
+    lab_data: dict[str, Any],
+    node_id: int,
+    node: dict[str, Any],
+    entry: dict[str, Any] | None,
+    lab_id: str,
+) -> list[_Artifact]:
+    """Every non-synthetic versioned NVRAM recovery point of one node.
+
+    Points stream through the routed list/open APIs (the cluster agent for
+    remote-placed nodes), preserving the verified archive bytes exactly. The
+    active selection carries ``meta={"active": True}``; the synthetic legacy
+    fallback entry the engine lists without a pointer is never bundled.
+
+    Export fails rather than silently dropping history: an invalid listed
+    point, an unreadable store, or a remote history error all refuse the
+    bundle. Only a node that genuinely has no recovery store (and healthy
+    remote nodes, which list an empty history naturally) falls back to the
+    legacy artifact shape.
+    """
+    from app.services.node_runtime_service import NodeRuntimeError
+
+    if entry is not None:
+        # List errors propagate unchanged: the agent answers 400 only for
+        # genuine refusals, and a healthy node without a store lists [].
+        result = service._cluster().nvram_recovery_operation(lab_data, entry, "list")
+        if not isinstance(result, dict) or not isinstance(result.get("points"), list):
+            raise LabBundleError(f"Node {node_id} returned an invalid NVRAM recovery history.")
+        summaries = result["points"]
+
+        def open_point(name: str) -> BinaryIO:
+            handle, _ = service._cluster().open_nvram_recovery_point(lab_data, entry, name)
+            return handle
+    else:
+        store = NvramRecoveryStore(service._work_dir(lab_id, node_id))
+        # Any existing root (directory, regular file, or symlink) counts as a
+        # store: a junk file must fail loudly, not fall back to legacy-only.
+        if not store.root.exists() and not store.root.is_symlink():
+            return []
+        if not store.root.is_dir():
+            raise LabBundleError(
+                f"Node {node_id}'s NVRAM recovery store is unreadable: the store root is not a directory."
+            )
+        try:
+            summaries = service.list_nvram_recovery_points(lab_data, node_id)
+        except (NvramRecoveryError, NodeRuntimeError) as exc:
+            raise LabBundleError(
+                f"Could not read node {node_id}'s NVRAM recovery history: {exc}"
+            ) from exc
+
+        def open_point(name: str) -> BinaryIO:
+            try:
+                handle, _ = service.open_nvram_recovery_point(lab_data, node_id, name)
+            except (NvramRecoveryError, NodeRuntimeError) as exc:
+                raise LabBundleError(
+                    f"Could not read NVRAM recovery point {name} of node {node_id}: {exc}"
+                ) from exc
+            return handle
+
+    artifacts: list[_Artifact] = []
+    for summary in summaries:
+        if not isinstance(summary, dict) or not isinstance(summary.get("name"), str):
+            raise LabBundleError(f"Node {node_id} returned an invalid NVRAM recovery point summary.")
+        if summary.get("valid") is not True:
+            raise LabBundleError(
+                f"NVRAM recovery point {summary['name']} of node {node_id} is not exportable: "
+                f"{summary.get('error') or 'unreadable archive'}."
+            )
+        if summary.get("legacy") is not False:
+            continue
+        name = summary["name"]
+        with open_point(name) as handle:
+            data = _read_stream(handle)
+        meta: dict[str, Any] = {}
+        platform = (node.get("extras") or {}).get("platform")
+        if node.get("type") == "dynamips" and platform:
+            meta["platform"] = platform
+        if summary.get("active") is True:
+            meta["active"] = True
+        artifacts.append(_Artifact(
+            node_id, "nvram-recovery-point", name,
+            f"artifacts/{node_id}/nvram-recovery/points/{name}", data, meta,
+        ))
+    return artifacts
+
+
 def _collect_node_artifacts(
     lab_data: dict[str, Any], node_id: int, node: dict[str, Any], *, service: Any, lab_file: Path
 ) -> list[_Artifact]:
     lab_id = str(lab_data.get("id") or lab_file.name)
     entry = service._routed(lab_data, node_id)
     artifacts: list[_Artifact] = []
+    recovery_points: list[_Artifact] = []
+    if node.get("type") in ("iol", "iou", "dynamips"):
+        recovery_points = _collect_nvram_recovery_artifacts(
+            service, lab_data, node_id, node, entry, lab_id
+        )
+        artifacts.extend(recovery_points)
+    # Once versioned history exists with an active selection, the ignored
+    # legacy duplicate file is not exported; without a selection the legacy
+    # snapshot stays the fallback next-boot artifact, exactly as before.
+    has_active_selection = any(item.meta.get("active") is True for item in recovery_points)
     if entry is not None:
         # Remote-placed node: stream its validated artifacts through the agent.
-        if node.get("type") in ("iol", "iou"):
+        if node.get("type") in ("iol", "iou") and not has_active_selection:
             from app.services.cluster.protocol import ClusterError
 
             try:
@@ -211,7 +337,7 @@ def _collect_node_artifacts(
                     f"artifacts/{node_id}/iol-snapshot.tar", data,
                     {"method": "native-nvram", "consistency": "stopped"},
                 ))
-        elif node.get("type") == "dynamips":
+        elif node.get("type") == "dynamips" and not has_active_selection:
             try:
                 with service._cluster().open_config_snapshot(lab_data, entry) as handle:
                     data = _read_stream(handle)
@@ -245,25 +371,29 @@ def _collect_node_artifacts(
                 raise
     else:
         work_dir = service._work_dir(lab_id, node_id)
-        if node.get("type") in ("iol", "iou"):
+        if node.get("type") in ("iol", "iou") and not has_active_selection:
             try:
                 iol_handle, _ = IolLauncher.open_snapshot(work_dir)
                 with iol_handle as handle:
                     data = _read_stream(handle)
             except IolError:
                 data = None
+            if data is None:
+                data = _local_native_nvram_archive(service, lab_data, node_id, lab_id)
             if data is not None:
                 artifacts.append(_Artifact(
                     node_id, "iol-snapshot", "iol-snapshot.tar",
                     f"artifacts/{node_id}/iol-snapshot.tar", data,
                     {"method": "native-nvram", "consistency": "stopped"},
                 ))
-        elif node.get("type") == "dynamips":
+        elif node.get("type") == "dynamips" and not has_active_selection:
             try:
                 with DynamipsSnapshotStore.open_snapshot(work_dir) as handle:
                     data = _read_stream(handle)
             except DynamipsSnapshotError:
                 data = None
+            if data is None:
+                data = _local_native_nvram_archive(service, lab_data, node_id, lab_id)
             if data is not None:
                 artifacts.append(_Artifact(
                     node_id, "dynamips-snapshot", "dynamips-snapshot.tar",
@@ -360,6 +490,54 @@ def _validate_member_name(name: str) -> None:
         raise LabBundleError(f"Unsafe bundle member path: {name!r}.")
 
 
+def _validate_recovery_history_manifest(entries: list[Any]) -> None:
+    """Manifest-level checks for ``nvram-recovery-point`` artifacts.
+
+    Runs before any artifact member is extracted: point names, exact member
+    paths, active-marker shape, per-node counts, and marker/point consistency
+    are refused while the bundle has touched nothing but the manifest.
+    """
+    declared: dict[int, set[str]] = {}
+    counts: dict[int, int] = {}
+    active_marks: dict[int, str] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        node_id = entry.get("node_id")
+        name = entry.get("name")
+        if entry.get("kind") == "nvram-recovery-point" and type(node_id) is int and isinstance(name, str):
+            try:
+                validate_point_name(name)
+            except NvramRecoveryError as exc:
+                raise LabBundleError(f"Invalid NVRAM recovery point name in bundle: {name}.") from exc
+            if entry.get("member") != f"artifacts/{node_id}/nvram-recovery/points/{name}":
+                raise LabBundleError(
+                    f"Bundle NVRAM recovery point member does not match its name: {entry.get('member')}."
+                )
+            counts[node_id] = counts.get(node_id, 0) + 1
+            if counts[node_id] > MAX_RECOVERY_POINTS:
+                raise LabBundleError(
+                    f"The bundle declares more than {MAX_RECOVERY_POINTS} NVRAM recovery points for node {node_id}."
+                )
+            declared.setdefault(node_id, set()).add(name)
+        active = entry.get("active", False)
+        if active is False:
+            continue
+        if type(active) is not bool:
+            raise LabBundleError("The bundle's active NVRAM recovery marker must be a boolean.")
+        if type(node_id) is int:
+            if node_id in active_marks:
+                raise LabBundleError(
+                    f"The bundle declares more than one active NVRAM recovery point for node {node_id}."
+                )
+            active_marks[node_id] = name if isinstance(name, str) else ""
+    for node_id, name in active_marks.items():
+        if name not in declared.get(node_id, set()):
+            raise LabBundleError(
+                f"The bundle's active NVRAM recovery marker names an unknown point: {name}."
+            )
+
+
 def _validate_and_stage(
     archive_path: Path, staging: Path
 ) -> tuple[dict[str, Any], dict[str, Any], list[tuple[dict[str, Any], Path]]]:
@@ -410,6 +588,7 @@ def _validate_and_stage(
             lab_meta = manifest.get("lab")
             if not isinstance(lab_meta, dict) or lab_meta.get("sha256") != _sha256(lab_raw):
                 raise LabBundleError("The lab document does not match its bundle manifest hash.")
+            _validate_recovery_history_manifest(manifest["artifacts"])
 
             staged: list[tuple[dict[str, Any], Path]] = []
             seen_targets: set[Path] = set()
@@ -443,6 +622,8 @@ def _validate_and_stage(
                     if not _BACKUP_NAME_RE.fullmatch(name):
                         raise LabBundleError(f"Invalid configuration backup name in bundle: {name}.")
                     target = staging / str(node_id) / "config-backups" / name
+                elif kind == "nvram-recovery-point":
+                    target = staging / str(node_id) / "nvram-recovery" / "points" / name
                 elif kind == "console-run":
                     if not RUN_ID_RE.fullmatch(name):
                         raise LabBundleError(f"Invalid console run id in bundle: {name}.")
@@ -489,6 +670,9 @@ def _validate_inner_artifact(kind: str, path: Path, node_id: int, name: str) -> 
         elif kind == "config-backup":
             with open_config_backup_archive(path.parents[1], name) as handle:
                 handle.read(1)
+        elif kind == "nvram-recovery-point":
+            with NvramRecoveryStore(path.parents[2]).read(name) as point:
+                point.read(1)
         elif kind == "console-run":
             with tarfile.open(path, mode="r:") as inner:
                 inner_members = inner.getmembers()
@@ -520,7 +704,7 @@ def _validate_inner_artifact(kind: str, path: Path, node_id: int, name: str) -> 
                             expected.add(filename)
                 if names != expected:
                     raise ValueError("console run members do not match its manifest")
-    except (IolError, DynamipsSnapshotError, ConfigBackupError, OSError, ValueError, tarfile.TarError) as exc:
+    except (IolError, DynamipsSnapshotError, ConfigBackupError, NvramRecoveryError, OSError, ValueError, tarfile.TarError) as exc:
         raise LabBundleError(f"Bundle artifact {name} is corrupt or invalid: {exc}") from exc
 
 
@@ -551,12 +735,26 @@ def _publish_staged(
                 work_dir = work_dir_for(lab_id, node_id)
                 work_dir.mkdir(parents=True, exist_ok=True)
                 published.append(work_dir)
-                target = work_dir / staged_path.relative_to(staged_path.parents[1] if kind == "config-backup" else staged_path.parent)
-                if kind == "config-backup":
+                if kind == "nvram-recovery-point":
+                    target = work_dir / staged_path.relative_to(staged_path.parents[2])
                     target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                elif kind == "config-backup":
+                    target = work_dir / staged_path.relative_to(staged_path.parents[1])
+                    target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                else:
+                    target = work_dir / staged_path.name
                 # /tmp and TMP_DIR can be separate mounts (e.g. Docker volumes).
                 shutil.move(str(staged_path), str(target))
                 target.chmod(0o600)
+        # Pointers publish only after every staged artifact succeeded; a
+        # failure here rolls back all newly published work dirs below.
+        active_selections = {
+            entry["node_id"]: entry["name"]
+            for entry, _ in staged
+            if entry["kind"] == "nvram-recovery-point" and entry.get("active") is True
+        }
+        for node_id, name in sorted(active_selections.items()):
+            NvramRecoveryStore(work_dir_for(lab_id, node_id)).activate(name)
     except Exception:
         for path in reversed(published):
             if path.is_dir() and not path.is_symlink():
@@ -586,9 +784,9 @@ def _mapping_report(manifest: dict[str, Any], lab_doc: dict[str, Any]) -> list[d
         if entry.get("image") and entry["image"] != node.get("image"):
             warnings.append("image_changed")
         caps = templates.config_capabilities_for_node(node)
-        if entry["kind"] in ("iol-snapshot", "dynamips-snapshot") and caps.snapshot != "nvram":
+        if entry["kind"] in ("iol-snapshot", "dynamips-snapshot", "nvram-recovery-point") and caps.snapshot != "nvram":
             warnings.append("template_does_not_declare_nvram_snapshot")
-        if entry["kind"] == "dynamips-snapshot" and entry.get("platform"):
+        if entry["kind"] in ("dynamips-snapshot", "nvram-recovery-point") and entry.get("platform"):
             current_platform = str((node.get("extras") or {}).get("platform") or "c7200")
             if entry["platform"] != current_platform:
                 warnings.append(f"platform_changed:{entry['platform']}->{current_platform}")

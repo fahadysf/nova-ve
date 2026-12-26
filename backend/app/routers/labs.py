@@ -2997,7 +2997,7 @@ async def capture_iol_snapshot(
     try:
         scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
-        _, cancelled = await run_mutation(
+        summary, cancelled = await run_mutation(
             lambda: NodeRuntimeService().capture_iol_snapshot(data, node_id)
         )
     except LegacyLabSchemaError as exc:
@@ -3029,11 +3029,17 @@ async def capture_iol_snapshot(
         ),
         cancelled,
     )
-    return {
+    response = {
         "code": 200,
         "status": "success",
         "message": "IOL snapshot captured.",
     }
+    # #796: the NVRAM recovery capture underneath may report the published
+    # point; when it does, the response carries the summary next to the
+    # legacy shape. Nothing is added when the runtime reports nothing.
+    if isinstance(summary, dict):
+        response["data"] = summary
+    return response
 
 
 class _IolSnapshotDownload(Response):
@@ -3115,7 +3121,7 @@ async def capture_config_snapshot(
     try:
         scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
-        _, cancelled = await run_mutation(
+        summary, cancelled = await run_mutation(
             lambda: NodeRuntimeService().capture_config_snapshot(data, node_id)
         )
     except LegacyLabSchemaError as exc:
@@ -3149,11 +3155,16 @@ async def capture_config_snapshot(
         ),
         cancelled,
     )
-    return {
+    response = {
         "code": 200,
         "status": "success",
         "message": "Dynamips snapshot captured." if is_dynamips else "IOL snapshot captured.",
     }
+    # #796: as for the IOL route, a runtime-reported recovery point summary is
+    # appended to the legacy shape only when one is returned.
+    if isinstance(summary, dict):
+        response["data"] = summary
+    return response
 
 
 @router.get(

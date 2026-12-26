@@ -7,6 +7,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +29,7 @@ from app.services.runtime.dynamips_snapshot import (
     DynamipsSnapshotStore,
     DynamipsSource,
 )
+from app.services.runtime.nvram_recovery import NvramRecoveryStore
 
 
 class _FakeHypervisorClient:
@@ -167,13 +169,20 @@ def saved_dyn_runtime(monkeypatch, tmp_path):
     NodeRuntimeService.reset_registry()
 
 
-def _manifest(path: Path) -> dict:
-    with tarfile.open(path, "r:") as archive:
+def _download_archive(fx) -> bytes:
+    """The runtime-native archive bytes ``open_config_snapshot`` streams."""
+    handle, _ = fx.service.open_config_snapshot(fx.lab_data, 7)
+    with handle:
+        return handle.read()
+
+
+def _download_manifest(fx) -> dict:
+    with tarfile.open(fileobj=io.BytesIO(_download_archive(fx)), mode="r:") as archive:
         return json.load(archive.extractfile("manifest.json"))
 
 
-def _rom_payload(path: Path) -> bytes:
-    with tarfile.open(path, "r:") as archive:
+def _download_rom(fx) -> bytes:
+    with tarfile.open(fileobj=io.BytesIO(_download_archive(fx)), mode="r:") as archive:
         member = next(m for m in archive.getmembers() if m.name.endswith("_rom"))
         return archive.extractfile(member).read()
 
@@ -183,19 +192,20 @@ def test_dynamips_capture_requires_stopped_node_and_is_idempotent(saved_dyn_runt
     fx.service.start_node(fx.lab_data, 7)
     with pytest.raises(NodeRuntimeError, match="must be stopped"):
         fx.service.capture_config_snapshot(fx.lab_data, 7)
-    assert not (fx.work_dir / SNAPSHOT_NAME).exists()
+    assert not (fx.work_dir / "nvram-recovery").exists()
 
     fx.service.stop_node(fx.lab_data, 7)
     fx.service.capture_config_snapshot(fx.lab_data, 7)
-    first = (fx.work_dir / SNAPSHOT_NAME).read_bytes()
-    manifest = _manifest(fx.work_dir / SNAPSHOT_NAME)
+    manifest = _download_manifest(fx)
     assert manifest["platform"] == "c3725"
     assert manifest["vm_name"] == "nv_lab-saved-dyn_n7"
     assert manifest["files"][0]["sha256"]
-    assert _rom_payload(fx.work_dir / SNAPSHOT_NAME) == b"default-nvram-state"
+    assert _download_rom(fx) == b"default-nvram-state"
 
+    # A repeat capture resolves the same source without re-probing the hypervisor
+    # and keeps a valid, downloadable active point.
     fx.service.capture_config_snapshot(fx.lab_data, 7)
-    assert (fx.work_dir / SNAPSHOT_NAME).read_bytes() == first
+    assert _download_rom(fx) == b"default-nvram-state"
     assert list(fx.work_dir.glob(".dynamips-snapshot-*.tmp")) == []
 
 
@@ -224,11 +234,11 @@ def test_dynamips_saved_start_materializes_snapshot_and_keeps_base_clean(saved_d
     saved_rom.write_bytes(b"saved-run-mutated")
     fx.service.stop_node(fx.lab_data, 7)
     assert fx.rom_path.read_bytes() == b"saved-explicit-state"
-    assert _rom_payload(fx.work_dir / SNAPSHOT_NAME) == b"saved-explicit-state"
+    assert _download_rom(fx) == b"saved-explicit-state"
 
     # Capturing after a Saved run captures the Saved run's own state.
     fx.service.capture_config_snapshot(fx.lab_data, 7)
-    assert _rom_payload(fx.work_dir / SNAPSHOT_NAME) == b"saved-run-mutated"
+    assert _download_rom(fx) == b"saved-run-mutated"
 
     # A subsequent Saved start supersedes and removes the old workspace.
     fx.service.start_node(fx.lab_data, 7)
@@ -279,7 +289,8 @@ def test_dynamips_snapshot_store_rejects_tampered_or_unsafe_archives(saved_dyn_r
     fx.service.start_node(fx.lab_data, 7)
     fx.service.stop_node(fx.lab_data, 7)
     fx.service.capture_config_snapshot(fx.lab_data, 7)
-    good = (fx.work_dir / SNAPSHOT_NAME).read_bytes()
+    good = _download_archive(fx)
+    (fx.work_dir / SNAPSHOT_NAME).write_bytes(good)
 
     # Tampered member payload fails sha256 validation.
     bad = fx.work_dir / "bad.tar"
@@ -321,7 +332,7 @@ def test_dynamips_snapshot_store_rejects_tampered_or_unsafe_archives(saved_dyn_r
 
     # Missing _rom fails capture without clobbering the existing snapshot.
     fx.rom_path.unlink()
-    with pytest.raises(NodeRuntimeError, match="no Dynamips NVRAM state"):
+    with pytest.raises(NodeRuntimeError, match="native Dynamips NVRAM state is missing"):
         fx.service.capture_config_snapshot(fx.lab_data, 7)
     assert (fx.work_dir / SNAPSHOT_NAME).read_bytes() == good
 
@@ -335,8 +346,8 @@ def test_dynamips_wipe_retains_snapshot_and_purge_deletes_only_backups(saved_dyn
     slot0.write_bytes(b"flash-contents")
 
     summary = fx.service.wipe_node(fx.lab_data, 7)
-    assert [item["kind"] for item in summary["retained"]] == ["dynamips-snapshot"]
-    assert (fx.work_dir / SNAPSHOT_NAME).is_file()
+    assert [item["kind"] for item in summary["retained"]] == ["nvram-recovery-point"]
+    assert (fx.work_dir / "nvram-recovery").is_dir()
     assert not (fx.work_dir / SOURCE_NAME).exists()
     assert not list(fx.work_dir.glob(".dynamips-saved-*"))
 
@@ -348,8 +359,8 @@ def test_dynamips_wipe_retains_snapshot_and_purge_deletes_only_backups(saved_dyn
     slot0.write_bytes(b"post-wipe-flash")
     fx.service.capture_config_snapshot(fx.lab_data, 7)
     purged = fx.service.purge_config_backups(fx.lab_data, 7)
-    assert [item["kind"] for item in purged["purged"]] == ["dynamips-snapshot"]
-    assert not (fx.work_dir / SNAPSHOT_NAME).exists()
+    assert {item["kind"] for item in purged["purged"]} == {"nvram-recovery-point"}
+    assert not (fx.work_dir / "nvram-recovery").exists()
     assert fx.rom_path.exists() and slot0.read_bytes() == b"post-wipe-flash"
 
 
@@ -384,9 +395,9 @@ def test_dynamips_config_snapshot_routes_capture_download_and_audit(saved_dyn_ru
     download = client.get(endpoint)
     assert download.status_code == 200
     assert download.headers["content-disposition"] == 'attachment; filename="node-7-dynamips-snapshot.tar"'
-    assert download.content == (fx.work_dir / SNAPSHOT_NAME).read_bytes()
+    assert download.content == _download_archive(fx)
 
-    (fx.work_dir / SNAPSHOT_NAME).unlink()
+    shutil.rmtree(fx.work_dir / "nvram-recovery")
     missing = client.get(endpoint)
     assert missing.status_code == 400
     assert "No valid Dynamips snapshot" in missing.json()["message"]
@@ -444,7 +455,7 @@ def test_dynamips_capture_without_runtime_record_checks_hypervisor_and_sidecar(s
     (fx.work_dir / SOURCE_NAME).unlink()
     monkeypatch.setattr(fx.launcher, "vm_running_state", lambda vm, port, pid=None: False)
     fx.service.capture_config_snapshot(fx.lab_data, 7)
-    assert _rom_payload(fx.work_dir / SNAPSHOT_NAME) == b"orphan-saved-state"
+    assert _download_rom(fx) == b"orphan-saved-state"
     assert DynamipsSnapshotStore.read_source(fx.work_dir).workspace == saved_workspace.name
 
 
@@ -467,7 +478,7 @@ def test_dynamips_legacy_portless_marker_allows_repeat_capture(saved_dyn_runtime
         lambda vm, port, pid=None: (_ for _ in ()).throw(AssertionError("no probe without a recorded port")),
     )
     fx.service.capture_config_snapshot(fx.lab_data, 7)
-    assert (fx.work_dir / SNAPSHOT_NAME).is_file()
+    assert (fx.work_dir / "nvram-recovery" / "points").is_dir()
 
 
 def test_dynamips_materialize_refuses_platform_mismatch(saved_dyn_runtime):
@@ -531,3 +542,24 @@ def test_remote_dynamips_snapshot_download_uses_generic_cluster_opener(saved_dyn
     agent_handle = AgentCore.open_config_snapshot(None, fx.lab_data, 7)
     with agent_handle:
         assert agent_handle.read() == b"agent-tar"
+
+
+def test_dynamips_ordinary_start_never_opens_recovery_store(saved_dyn_runtime, monkeypatch):
+    fx = saved_dyn_runtime
+    instantiations = []
+    real_store = NvramRecoveryStore
+
+    class SpyStore(real_store):
+        def __init__(self, work_dir):
+            instantiations.append(Path(work_dir))
+            super().__init__(work_dir)
+
+    monkeypatch.setattr(
+        "app.services.runtime.dynamips_snapshot.NvramRecoveryStore", SpyStore
+    )
+
+    fx.service.start_node(fx.lab_data, 7)
+    fx.service.stop_node(fx.lab_data, 7)
+
+    assert instantiations == []
+    assert DynamipsSnapshotStore.read_source(fx.work_dir).workspace == "."

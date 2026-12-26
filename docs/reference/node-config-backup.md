@@ -1,8 +1,9 @@
 # Node configuration backup
 
-Reference for the per-node configuration backup (#428): what a template's
+Reference for the per-node configuration backup (#428) and the versioned
+IOL/Dynamips NVRAM recovery points (#796): what a template's
 `config_backup` recipe declares, how the capture runs for each node state,
-the archive format, and the HTTP API. The operator-facing walkthrough lives
+the archive formats, and the HTTP APIs. The operator-facing walkthrough lives
 in [the lab lifecycle guide](../user-guides/lab-lifecycle.md).
 
 ## The recipe
@@ -134,7 +135,8 @@ first.
 Resetting a node and destroying its backups are separate actions:
 
 - **Wipe** stops the node and removes its guest disks and runtime state, but
-  **keeps** published configuration archives and NVRAM snapshots (IOL and
+  **keeps** published configuration archives, the node's full NVRAM recovery
+  history with its active selection, and legacy NVRAM snapshots (IOL and
   Dynamips). The wipe response's `data.retained` lists what was kept, and
   the audit event records the count and total bytes — never file contents.
   Deleting a node (`purge=true` internally) or deleting the lab still
@@ -146,24 +148,245 @@ Resetting a node and destroying its backups are separate actions:
   interactive sessions. API tokens request a wipe with `purge: true`, which
   shows purge-specific effects for signed-in approval before it can run.
 
-## NVRAM snapshots (#695)
+## NVRAM recovery points (#796)
 
-Nodes whose template declares `save: native-nvram` and `snapshot: nvram`
-(IOL/IOU and Dynamips `c7200`) also expose the generic snapshot routes
-below. `/iol-snapshot` remains the IOL-specific alias:
+IOL/IOU and Dynamips nodes (templates declaring `save: native-nvram` and
+`snapshot: nvram`) keep a **versioned history of verified NVRAM recovery
+points** in the node's runtime work directory
+(`/var/lib/nova-ve/tmp/<lab>/<node>/`). Every capture publishes a new,
+immutable point and selects it; earlier points stay in the history. The
+operator-facing walkthrough is in [the lab lifecycle
+guide](../user-guides/lab-lifecycle.md#saving-an-iol-iou-or-dynamips-snapshot).
 
-```text
-POST /api/labs/{lab}/nodes/{node}/config-snapshot  # capture while stopped
-GET  /api/labs/{lab}/nodes/{node}/config-snapshot  # download the TAR
+### Storage layout and limits
+
+- `nvram-recovery/points/<name>.tar` — one archive per point, written
+  atomically (private `0600` temporary, fsynced, hard-linked into place) and
+  never overwritten.
+- `nvram-recovery/active.json` — the atomic **active pointer**: the selected
+  point's name and archive SHA-256. A corrupt, tampered or digest-mismatched
+  pointer refuses `Saved` boots loudly — there is no silent fallback to
+  legacy data.
+
+Archive names are `<UTC stamp>[-<label slug>].tar`, with `-<n>` disambiguating
+collisions (two captures of the same label in the same second). An optional
+label is 1–64 characters of letters, digits, spaces, dots, underscores and
+hyphens; it is stored verbatim in the manifest and slugified into the name.
+
+Bounds, enforced on publish and on every read:
+
+- **64 points per node** — the 65th capture refuses `point_limit` (409) until
+  an inactive point is deleted. There is no auto-prune.
+- **32 MiB per component**, **100 MiB per archive**, **64 KiB manifest**.
+
+### The archive manifest
+
+`manifest.json` plus one `files/<name>` member per component, every digest
+SHA-256:
+
+- Common identity: archive `version`/`kind`, `name`, `label`, `captured_at`,
+  `legacy_source`, `lab_id`, the node (`id`, `name`, `type`, `template`,
+  `image`) and the runtime (`platform`, `application_id`, `vm_name`, `vm_id`).
+- One `files` entry per component: `name`, `member`, `component`, `bytes`,
+  `sha256`. Unknown manifest keys, wrong member order, size or digest
+  mismatches refuse the archive as `invalid_archive` before any use.
+- IOL/IOU points hold exactly one `nvram` component named
+  `nvram_<application-id>`. Dynamips points hold `rom`/`nvram` (plus optional
+  `rommon_vars`) named `<platform>_<vm-name>_<component>`.
+
+### Legacy compatibility (#695)
+
+Existing `iol-snapshot.tar` and `dynamips-snapshot.tar` files remain
+first-class citizens:
+
+- **Read fallback.** While no versioned point is selected, listings include
+  the legacy archive as an active, read-only entry and reviews compare
+  against it. It is never rewritten or moved.
+- **Lazy first-capture import.** The first capture on a node whose history is
+  still legacy-only publishes the legacy archive's contents as a versioned
+  point (label `Legacy snapshot`, `legacy_source: true`) before the new
+  native capture, leaving the original file in place.
+- **Legacy routes.** `POST .../config-snapshot` (and the IOL alias
+  `POST .../iol-snapshot`) capture a new versioned point and select it,
+  keeping their legacy response shape and adding the point summary in `data`
+  when the runtime reports one. `GET` on both routes downloads the
+  **runtime-native archive of the active point** (IOL: the raw
+  `nvram_<application-id>` tar; Dynamips: a `dynamips-nvram-snapshot`
+  manifest plus component files) — exactly what a `Saved` boot would
+  materialize.
+
+### Capture, list, delete
+
+- **Capture** (`POST .../nvram-recovery-points`, `{"label": ...}`) needs the
+  node stopped (a running node is refused). It reads the canonical native
+  NVRAM files, publishes the verified archive and **selects the new point**
+  — capture always moves the active pointer to the newest point. The lazy
+  legacy import runs first when the history is legacy-only.
+- **List** (`GET .../nvram-recovery-points`) is newest first; each entry
+  carries name, label, captured-at, byte count, archive and manifest digests,
+  component metadata, the `active` flag and `legacy`/`legacy_source` markers.
+  A corrupt point appears as `valid: false` with an error — it never breaks
+  the listing or hides the other points.
+- **Delete** (`DELETE .../nvram-recovery-points/{name}`) removes an inactive
+  point after re-verifying it. Deleting the active point refuses
+  `active_point` (409) — select another point first. The read-only legacy
+  entry can only be removed by purge.
+
+### Comparing recovery points
+
+`POST .../nvram-recovery-points/compare` with `{"left", "right"}` diffs two
+points **by verified component metadata only**: each component in either
+point appears once as `added`, `removed`, `changed` (different content
+digest) or `unchanged`. Every entry carries per-side `left` and `right`
+objects — each with the component's `name`, `component` role, byte count and
+SHA-256 on that side. `left`/`right` entries carry `null` when the side does
+not hold the component (`added` = left is `null`, `removed` = right is
+`null`), so a `changed` entry exposes both hashes while the status alone
+identifies the absent side. There is no text diff and **no component payload
+ever leaves the archive** — comparison, like every other read, is
+hash-and-size metadata.
+
+### Restore review and selection
+
+Restoring means **selecting a recovery point for the node's next explicit
+`Saved` boot** — nothing is written to the guest by the selection itself.
+
+- **Review** (`POST .../nvram-recovery-points/{name}/restore-review`)
+  projects the outcome without mutating anything. It binds the lab identity,
+  the node, the selected point, the currently active point, the node's
+  current native NVRAM state (as component hashes), and one
+  `create`/`replace`/`unchanged` action per component, plus
+  `acknowledge_mismatch` and a `next_boot: Saved` note. The response's
+  **`review_digest`** (SHA-256 over the canonical projection) moves with any
+  change to the lab, node, selected/active points, current state or
+  acknowledgement. When the archive's template or image differs from the
+  node's, the review reports the mismatch and stays non-executable until
+  acknowledged (`acknowledge_required: true`).
+- **Selection** (`POST .../nvram-recovery-points/{name}/restore` with
+  `{"review_digest": ...}`) recomputes the review under the node's lifecycle
+  lock and compares the digest in constant time. A digest that no longer
+  matches refuses `stale_review` (409) — review again and retry; an
+  unacknowledged mismatch refuses `mismatch_ack_required` (409); a running
+  node is refused before the pointer moves. The outcome is `selected` (the
+  active pointer moved) or `already_selected` (that point, or its legacy
+  equivalent, is already active).
+- **Runtime checks.** A point captured for another runtime family, or a
+  Dynamips point whose platform differs from the node's, refuses the typed
+  code `incompatible` (422).
+- **Saved boot resolution.** A start with the node's **Config** set to
+  `Saved` resolves `active.json` first, re-verifies the archive and its
+  digest, and materializes the components into a fresh private workspace
+  under the node's current VM name (Dynamips renames components to the
+  current `<platform>_<vm-name>`). An invalid pointer or archive fails the
+  `Saved` boot — the launcher never falls back to legacy data when a pointer
+  exists. An **ordinary `Unconfigured` start never reads the pointer**: it
+  boots the node's native NVRAM regardless of any selection.
+
+### Selections requested by API tokens
+
+A personal access token's POST to the restore route does not select: the
+server computes the review, stores a **pending approval** (`operation:
+nvram_restore`) bound to the exact credential, lab identity and revision,
+node, archive digest, active digest, current component hashes and
+acknowledgement, and answers **HTTP 202 Accepted** — distinct from the
+config-backup approval's 201. A refusal — running node, unacknowledged
+mismatch, missing archive — answers exactly like the signed-in session's
+restore route and creates nothing.
+
+Deciding stays the account's signed-in user's alone, from the profile
+approval panel or
+`POST /api/labs/_/config-restore-approvals/{approval_id}/decision`. The
+requesting token then applies it by opaque id —
+`POST .../nvram-recovery-points/{name}/apply-restore` with
+`{"approval_id": ...}` only — and the runtime re-checks the whole binding
+and recomputes the review under the lock before the pointer moves. A changed
+active selection, current state or started node consumes the approval stale
+(409 `stale_review`). The apply runs as its own task; a repeated apply
+replays the recorded outcome without executing the selection twice.
+Approvals live in the controller process, expire after ten minutes and are
+discarded by a restart.
+
+### Cluster behavior
+
+A node owned by another compute host routes the whole operation — capture,
+list, compare, review, selection, delete and download — to that host, as the
+existing snapshot routes do. A remote refusal keeps its real status and
+typed reason: a remote `stale_review` answers 409, not a flattened 400.
+
+### Wipe, purge and bundles
+
+- **Wipe** keeps the complete recovery history, the active pointer and any
+  legacy snapshot; the wipe response's `data.retained` lists the kept points
+  and the audit event records counts and bytes — never NVRAM contents.
+- **Purge backups** (or deleting the node or the lab) removes the versioned
+  history and the legacy snapshots with it.
+- **Bundles** export every versioned point plus an `active: true` marker on
+  the selected one (`kind: nvram-recovery-point`,
+  `member: artifacts/<node>/nvram-recovery/points/<name>`); legacy-only bundles
+  exported before #796 still import unchanged, with no selection. Import
+  re-verifies every inner archive in staging: a bundle may mark **at most
+  one recovery point per node active**, and duplicate active markers are
+  refused. All points are published before any active pointer is written —
+  a corrupt export is refused before the new lab's runtime directory is
+  created.
+
+### API examples
+
+All routes need lab access; API tokens cover capture, list, download,
+compare, delete, review and the token apply flow under `console:config`.
+
+```bash
+API=http://<host>:8000
+LAB=my-lab.json
+NODE=1
+AUTH="Authorization: Bearer $TOKEN"
+
+# Capture a point (node stopped) and select it:
+curl -X POST "$API/api/labs/$LAB/nodes/$NODE/nvram-recovery-points" \
+  -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"label": "before upgrade"}'
+
+# List, newest first:
+curl -H "$AUTH" "$API/api/labs/$LAB/nodes/$NODE/nvram-recovery-points"
+
+# Compare two points by component hashes:
+curl -X POST "$API/api/labs/$LAB/nodes/$NODE/nvram-recovery-points/compare" \
+  -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"left": "20261224T120000Z-before-upgrade.tar", "right": "20261224T130000Z-after-upgrade.tar"}'
+
+# Download one point's archive:
+curl -OJ -H "$AUTH" "$API/api/labs/$LAB/nodes/$NODE/nvram-recovery-points/20261224T120000Z-before-upgrade.tar"
+
+# Delete an inactive point:
+curl -X DELETE -H "$AUTH" \
+  "$API/api/labs/$LAB/nodes/$NODE/nvram-recovery-points/20261224T120000Z-before-upgrade.tar"
+
+# Review and select a point for the next Saved boot:
+DIGEST=$(curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
+  "$API/api/labs/$LAB/nodes/$NODE/nvram-recovery-points/20261224T120000Z-before-upgrade.tar/restore-review" \
+  -d '{}' | jq -r .data.review_digest)
+curl -X POST -H "$AUTH" -H "Content-Type: application/json" \
+  "$API/api/labs/$LAB/nodes/$NODE/nvram-recovery-points/20261224T120000Z-before-upgrade.tar/restore" \
+  -d "{\"review_digest\": \"$DIGEST\"}"
+# -> {"outcome": "selected", "next_boot": "Saved"}; start the node with Saved to apply it.
+
+# Token flow: request approval, let the signed-in user decide, then apply:
+APPROVAL=$(curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
+  "$API/api/labs/$LAB/nodes/$NODE/nvram-recovery-points/20261224T120000Z-before-upgrade.tar/restore" \
+  -d '{}' | jq -r .data.id)
+curl -X POST -H "$AUTH" -H "Content-Type: application/json" \
+  "$API/api/labs/$LAB/nodes/$NODE/nvram-recovery-points/20261224T120000Z-before-upgrade.tar/apply-restore" \
+  -d "{\"approval_id\": \"$APPROVAL\"}"
 ```
 
-Capture is refused while the node is running and is idempotent when stopped.
-A node with the `Saved` config extra materializes the archive into a private
-per-launch workspace; a clean (`Unconfigured`) start never reads it. For
-Dynamips the archive contains `manifest.json` plus `files/<name>` for the
-VM's NVRAM store (`<platform>_<vm>_rom` on c3725 or `<platform>_<vm>_nvram`
-on c7200, plus optional `_rommon_vars`), verified by SHA-256 before
-materialization.
+Downloaded recovery point archives hold the guest's NVRAM bytes and can
+contain private device configuration — protect them like credentials.
+
+The `node.nvram_recovery_capture`, `node.nvram_recovery_delete` and
+`node.nvram_recovery_restore` audit events record lab/node identity, point
+names and digests, review digests and counts — never NVRAM payload or
+configuration text. The lab assistant can neither list nor download recovery
+points.
 
 ## Comparing backups and the stopped disk (#767)
 
@@ -351,6 +574,14 @@ POST /api/labs/{lab}/nodes/{node}/config-backups/{name}/restore-review          
 POST /api/labs/{lab}/nodes/{node}/config-backups/{name}/restore                   # execute (session, review_digest) or request approval (token)
 GET  /api/labs/{lab}/nodes/{node}/config-backups/{name}/restore/approvals/{id}    # read one approval (its token, or the account's session)
 POST /api/labs/{lab}/nodes/{node}/config-backups/{name}/apply-restore             # apply an approved restore (requesting token only)
+POST /api/labs/{lab}/nodes/{node}/nvram-recovery-points                           # capture an IOL/Dynamips NVRAM recovery point, select it
+GET  /api/labs/{lab}/nodes/{node}/nvram-recovery-points                           # list recovery points, newest first
+POST /api/labs/{lab}/nodes/{node}/nvram-recovery-points/compare                   # compare two points by component hashes
+GET  /api/labs/{lab}/nodes/{node}/nvram-recovery-points/{name}                    # download the point's TAR
+DELETE /api/labs/{lab}/nodes/{node}/nvram-recovery-points/{name}                  # delete an inactive point
+POST /api/labs/{lab}/nodes/{node}/nvram-recovery-points/{name}/restore-review     # preview a selection for the next Saved boot
+POST /api/labs/{lab}/nodes/{node}/nvram-recovery-points/{name}/restore            # select (session, review_digest) or request approval (token)
+POST /api/labs/{lab}/nodes/{node}/nvram-recovery-points/{name}/apply-restore      # apply an approved selection (requesting token only)
 GET  /api/labs/_/config-restore-approvals                                         # the account's restore approvals (interactive session only)
 POST /api/labs/_/config-restore-approvals/{approval_id}/decision                  # approve or deny one (interactive session only)
 ```
@@ -366,22 +597,28 @@ A lab can be exported as one portable `.tar.gz` bundle carrying the lab JSON
 plus its platform-held configuration records — never live guest disks or
 running state:
 
-- IOL/IOU (`iol-snapshot.tar`) and Dynamips (`dynamips-snapshot.tar`) NVRAM
-  snapshots;
+- IOL/IOU (`iol-snapshot.tar`) and Dynamips (`dynamips-snapshot.tar`) legacy
+  NVRAM snapshots, plus every versioned NVRAM recovery point with an
+  `active` marker on the selected one (#796);
 - every published configuration backup under `config-backups/`;
 - finished startup-config console read/save run records and captures (#438).
 
 `bundle.json` records each artifact's node, kind, method/consistency (or run
-status), byte count and SHA-256. Export is available from the **Export**
-button on a lab row (or `GET /api/labs/{lab}/bundle`); API tokens need the
-`console:config` scope.
+status), byte count and SHA-256; versioned recovery points name their archive
+member under `artifacts/<node>/nvram-recovery/points/<name>`. Export is
+available from the **Export** button on a lab row (or `GET
+/api/labs/{lab}/bundle`); API tokens need the `console:config` scope.
+Legacy-only bundles exported before #796 still import unchanged; import
+verifies every inner recovery archive before the new lab is created.
 
 **Import bundle** on the Labs page (or `POST /api/labs/import-bundle`,
 `labs:write` scope) verifies the outer archive, the manifest hashes and every
 inner snapshot/backup archive before creating a **new lab identity** — so
 importing alongside the original lab never overwrites its runtime state.
-Nodes whose template or image changed since export are annotated in the
-per-node mapping report shown after import.
+A bundle may mark at most one NVRAM recovery point per node active, and
+duplicate active markers are refused. Nodes whose template or image changed
+since export are annotated in the per-node mapping report shown after
+import.
 
 ## Host prerequisites
 

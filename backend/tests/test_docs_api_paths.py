@@ -153,3 +153,90 @@ def test_allowlisted_paths_are_still_served(name: str) -> None:
     response = TestClient(app).get(name)
 
     assert response.status_code == 200, f"{name} is allowlisted but no longer served"
+
+
+REFERENCE_DOC = REPO_ROOT / "docs" / "reference" / "node-config-backup.md"
+
+#: Every versioned NVRAM recovery point route (#796) the reference documents.
+NVRAM_RECOVERY_API_PATHS = (
+    "POST /api/labs/{lab}/nodes/{node}/nvram-recovery-points",
+    "GET /api/labs/{lab}/nodes/{node}/nvram-recovery-points",
+    "POST /api/labs/{lab}/nodes/{node}/nvram-recovery-points/compare",
+    "GET /api/labs/{lab}/nodes/{node}/nvram-recovery-points/{name}",
+    "DELETE /api/labs/{lab}/nodes/{node}/nvram-recovery-points/{name}",
+    "POST /api/labs/{lab}/nodes/{node}/nvram-recovery-points/{name}/restore-review",
+    "POST /api/labs/{lab}/nodes/{node}/nvram-recovery-points/{name}/restore",
+    "POST /api/labs/{lab}/nodes/{node}/nvram-recovery-points/{name}/apply-restore",
+)
+
+
+def _section(text: str, heading_fragment: str) -> str:
+    """The body of the top-level (``##``) section whose heading contains the
+    fragment, up to the next top-level heading (or the end of the file),
+    with all whitespace collapsed so wrapped lines match plain phrases."""
+    body: List[str] = []
+    in_section = False
+    for line in text.split("\n"):
+        if line.startswith("## "):
+            if in_section:
+                break
+            in_section = heading_fragment in line
+        elif in_section:
+            body.append(line)
+    return " ".join(" ".join(body).split())
+
+
+def test_nvram_recovery_api_paths_are_documented_and_served() -> None:
+    """Each versioned NVRAM recovery route is quoted in the reference and the
+    API-path checker accepts the literal against the live route table."""
+    routes = [route.path for route in app.routes if isinstance(route, APIRoute)]
+    normalized = " ".join(REFERENCE_DOC.read_text(encoding="utf-8").split())
+    problems: List[str] = []
+    for literal in NVRAM_RECOVERY_API_PATHS:
+        if literal not in normalized:
+            problems.append(f"reference does not quote: {literal}")
+        elif documented_api_paths(literal + "\n", routes):
+            problems.append(f"no route serves: {literal}")
+
+    assert not problems, "\n".join(problems)
+
+
+def test_reference_documents_versioned_recovery_points() -> None:
+    """The reference covers the storage layout, explicit Saved boot
+    semantics, legacy compatibility and metadata-only comparison."""
+    text = REFERENCE_DOC.read_text(encoding="utf-8")
+    nvram = _section(text, "NVRAM recovery")
+
+    assert "nvram-recovery-points" in text
+    assert "nvram-recovery/points/" in nvram
+    assert "active.json" in nvram
+    assert "next explicit `Saved` boot" in nvram
+    assert "ordinary" in nvram
+    assert "iol-snapshot.tar" in nvram and "dynamips-snapshot.tar" in nvram
+    assert "hash" in nvram and "payload" in nvram
+
+
+def test_crash_consistent_stays_out_of_nvram_sections() -> None:
+    """`crash-consistent` describes the QEMU disk capture only; the NVRAM
+    recovery sections never borrow it."""
+    text = REFERENCE_DOC.read_text(encoding="utf-8")
+
+    assert "crash-consistent" not in _section(text, "NVRAM recovery")
+    assert "crash-consistent" in _section(text, "How the capture works")
+
+
+def test_nvram_recovery_shapes_match_the_implementation() -> None:
+    """Pin the exact per-side comparison entry shape, the single typed
+    incompatibility code and the bundle member path — the prose mirrors the
+    engine's per-side entries, the one ``incompatible`` 422 code and the
+    bundle writer's member layout."""
+    text = REFERENCE_DOC.read_text(encoding="utf-8")
+    nvram = _section(text, "NVRAM recovery")
+
+    assert "per-side `left` and `right`" in nvram
+    assert "`left`/`right` entries carry `null`" in nvram
+    assert "incompatible` (422)" in nvram
+    assert "incompatible_runtime" not in nvram
+    assert "incompatible_platform" not in nvram
+    assert "artifacts/<node>/nvram-recovery/points/<name>" in nvram
+    assert "artifacts/<node>/nvram-recovery/<name>" not in nvram

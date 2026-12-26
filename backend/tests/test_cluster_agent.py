@@ -9,6 +9,7 @@ import json
 import socket
 import ssl
 import sys
+import tarfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -648,3 +649,326 @@ def test_agent_replugs_a_docker_interface_with_its_mac():
 
     assert result == {"attached": [1], "detached": []}
     assert attached == [(("lab", 1, 2, 1), {"bridge_name": "br", "planned_mac": "aa:bb:cc:00:00:01"})]
+
+
+# ---------------------------------------------------------------------------
+# NVRAM recovery history executes on the compute agent (#796, task 11)
+# ---------------------------------------------------------------------------
+
+
+def test_nvram_recovery_operation_rejects_unknown_keys_and_invalid_fields(cluster_env, monkeypatch):
+    """Request validation happens on the agent, before the runtime is invoked."""
+    core = AgentCore(mirror_labs=True)
+    calls = []
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "capture_nvram_recovery_point",
+        lambda self, lab, node_id, label=None: calls.append(label) or {"name": "p.tar"},
+    )
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "list_nvram_recovery_points",
+        lambda self, lab, node_id: calls.append("list") or [],
+    )
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "restore_nvram_recovery_point",
+        lambda self, lab, node_id, name, digest, acknowledge_mismatch=False: calls.append("restore") or {},
+    )
+
+    def refused(body):
+        with pytest.raises(ClusterError) as caught:
+            core.nvram_recovery_operation(LAB_ID, 1, body)
+        assert caught.value.reason == "invalid_request"
+        assert caught.value.status == 400
+
+    refused({"action": "list", "mystery": 1})                      # unknown key
+    refused({"action": "purge"})                                   # unknown action
+    refused({"action": "review", "name": "a.tar", "left": "b.tar"})  # field not valid for action
+    refused({"action": "review"})                                  # missing name
+    refused({"action": "delete", "name": 7})                       # non-string name
+    refused({"action": "compare", "left": "a.tar"})                # missing right
+    refused({"action": "compare", "left": "a.tar", "right": ""})   # blank right
+    refused({"action": "restore", "name": "a.tar"})                # missing digest
+    refused({"action": "restore", "name": "a.tar", "review_digest": "xyz"})
+    refused({"action": "restore", "name": "a.tar", "review_digest": "A" * 64})
+    refused({
+        "action": "review", "name": "a.tar", "acknowledge_mismatch": "yes",
+    })                                                             # non-boolean ack
+    assert calls == []
+
+
+def test_nvram_recovery_operation_dispatches_with_exact_arguments(cluster_env, monkeypatch):
+    """Each action reaches the runtime with exact fields; results pass through."""
+    core = AgentCore(mirror_labs=True)
+    calls = []
+    review = {"review_digest": "e" * 64, "acknowledge_required": False, "files": []}
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "capture_nvram_recovery_point",
+        lambda self, lab, node_id, label=None: calls.append(("capture", lab["id"], node_id, label))
+        or {"name": "a.tar", "sha256": "d" * 64},
+    )
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "list_nvram_recovery_points",
+        lambda self, lab, node_id: calls.append(("list", lab["id"], node_id)) or [{"name": "a.tar"}],
+    )
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "compare_nvram_recovery_points",
+        lambda self, lab, node_id, left, right: calls.append(("compare", left, right))
+        or {"left": {"name": left}, "right": {"name": right}, "components": []},
+    )
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "delete_nvram_recovery_point",
+        lambda self, lab, node_id, name: calls.append(("delete", name)),
+    )
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "review_nvram_recovery_restore",
+        lambda self, lab, node_id, name, acknowledge_mismatch=False: calls.append(
+            ("review", name, acknowledge_mismatch)
+        ) or review,
+    )
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "restore_nvram_recovery_point",
+        lambda self, lab, node_id, name, digest, acknowledge_mismatch=False: calls.append(
+            ("restore", name, digest, acknowledge_mismatch)
+        ) or {"outcome": "selected", "active": {"name": name}},
+    )
+
+    assert core.nvram_recovery_operation(
+        LAB_ID, 1, {"action": "capture", "label": "before-change"}
+    ) == {"name": "a.tar", "sha256": "d" * 64}
+    assert core.nvram_recovery_operation(LAB_ID, 1, {"action": "list"}) == {
+        "points": [{"name": "a.tar"}]
+    }
+    comparison = core.nvram_recovery_operation(
+        LAB_ID, 1, {"action": "compare", "left": "a.tar", "right": "b.tar"}
+    )
+    assert comparison["left"] == {"name": "a.tar"}
+    assert core.nvram_recovery_operation(LAB_ID, 1, {"action": "delete", "name": "b.tar"}) == {
+        "deleted": "b.tar"
+    }
+    assert core.nvram_recovery_operation(
+        LAB_ID, 1, {"action": "review", "name": "a.tar", "acknowledge_mismatch": True}
+    ) == review
+    assert core.nvram_recovery_operation(
+        LAB_ID, 1,
+        {"action": "restore", "name": "a.tar", "review_digest": "e" * 64,
+         "acknowledge_mismatch": True},
+    ) == {"outcome": "selected", "active": {"name": "a.tar"}}
+
+    assert calls == [
+        ("capture", LAB_ID, 1, "before-change"),
+        ("list", LAB_ID, 1),
+        ("compare", "a.tar", "b.tar"),
+        ("delete", "b.tar"),
+        ("review", "a.tar", True),
+        ("restore", "a.tar", "e" * 64, True),
+    ]
+
+
+def test_nvram_recovery_open_returns_verified_stream_and_planned_filename(
+    cluster_env, monkeypatch
+):
+    from app.services.runtime.nvram_recovery import NvramRecoveryError
+
+    core = AgentCore(mirror_labs=True)
+    calls = []
+
+    def fake_open(self, lab_data, node_id, name):
+        calls.append((lab_data["id"], node_id, name))
+        return io.BytesIO(b"archive-bytes"), f"node-{node_id}-nvram-recovery-{name}"
+
+    monkeypatch.setattr(NodeRuntimeService, "open_nvram_recovery_point", fake_open)
+    handle, filename = core.open_nvram_recovery_point(LAB_ID, 1, "20260101T000000Z-a.tar")
+
+    assert filename == "node-1-nvram-recovery-20260101T000000Z-a.tar"
+    assert calls == [(LAB_ID, 1, "20260101T000000Z-a.tar")]
+    with handle:
+        assert handle.read() == b"archive-bytes"
+    assert handle.closed
+
+    def refused(self, lab_data, node_id, name):
+        raise NvramRecoveryError("point_not_found", "The NVRAM recovery point is unknown.", status=404)
+
+    monkeypatch.setattr(NodeRuntimeService, "open_nvram_recovery_point", refused)
+    with pytest.raises(ClusterError) as caught:
+        core.open_nvram_recovery_point(LAB_ID, 1, "missing.tar")
+    assert caught.value.reason == "point_not_found"
+    assert caught.value.status == 404
+
+
+def test_registry_nvram_recovery_operation_forwards_arguments_and_preserves_refusals():
+    """The registry passes exact arguments to the owning host's agent and
+    keeps the agent's typed refusal — no generic 400 flattening."""
+    from app.services.cluster.registry import ClusterRegistry
+
+    registry = ClusterRegistry()
+    registry.local_id = "host-a"
+    registry.hosts["host-b"] = {"id": "host-b", "name": "b", "is_local": False}
+    entry = {
+        "lab_id": LAB_ID, "node_id": 1, "state": "stopped",
+        "host_id": "host-b", "data_host_id": "host-b", "revision": 3,
+    }
+    registry.placements[(LAB_ID, 1)] = dict(entry)
+    lab = {"id": LAB_ID}
+
+    class RecordingAgent:
+        def __init__(self):
+            self.calls = []
+
+        def nvram_recovery_operation(self, lab, entry, action, **kwargs):
+            self.calls.append((lab, action, kwargs))
+            return {"points": [{"name": "a.tar"}]}
+
+        def open_nvram_recovery_point(self, lab, entry, name):
+            self.calls.append((lab, "open", {"name": name}))
+            return io.BytesIO(b"archive-bytes"), f"node-1-nvram-recovery-{name}"
+
+    agent = RecordingAgent()
+    registry.agent_factory = lambda host: agent
+
+    assert registry.nvram_recovery_operation(lab, dict(entry), "list") == {
+        "points": [{"name": "a.tar"}]
+    }
+    assert registry.nvram_recovery_operation(lab, dict(entry), "capture", label="x") == {
+        "points": [{"name": "a.tar"}]
+    }
+    handle, filename = registry.open_nvram_recovery_point(lab, dict(entry), "a.tar")
+    assert agent.calls == [
+        (lab, "list", {}),
+        (lab, "capture", {"label": "x"}),
+        (lab, "open", {"name": "a.tar"}),
+    ]
+    assert filename == "node-1-nvram-recovery-a.tar"
+    with handle:
+        assert handle.read() == b"archive-bytes"
+
+    class RefusingAgent:
+        def nvram_recovery_operation(self, lab, entry, action, **kwargs):
+            raise ClusterError("node_running", "Stop the node before capturing.", status=409)
+
+    registry.agent_factory = lambda host: RefusingAgent()
+    with pytest.raises(ClusterError) as caught:
+        registry.nvram_recovery_operation(lab, dict(entry), "capture")
+    assert caught.value.reason == "node_running"
+    assert caught.value.status == 409
+
+    class SilentAgent:
+        def nvram_recovery_operation(self, lab, entry, action, **kwargs):
+            raise HostUnreachable("The compute host did not answer.")
+
+    registry.agent_factory = lambda host: SilentAgent()
+    with pytest.raises(ClusterError) as caught:
+        registry.nvram_recovery_operation(lab, dict(entry), "list")
+    assert caught.value.reason == "host_unreachable"
+    assert caught.value.status == 503
+
+
+def test_agent_legacy_snapshot_aliases_produce_versioned_points_and_native_downloads(
+    cluster_env, monkeypatch,
+):
+    """Remote iol-snapshot/config-snapshot keep working: the aliases capture
+    versioned points and stream the native archive of the active point."""
+    from app.services.runtime.iol import IolLauncher
+
+    work_dir = cluster_env.settings.TMP_DIR / LAB_ID / "1"
+    work_dir.mkdir(parents=True)
+    application_id = IolLauncher.application_id(LAB_ID, 1, set())
+    (work_dir / f"nvram_{application_id:05d}").write_bytes(b"native-config")
+    lab = {
+        "id": LAB_ID,
+        "nodes": {"1": node(1, type="iol", template="iol-router", image="i86bi-linux-l3")},
+    }
+    core = AgentCore(mirror_labs=True)
+    record = core.execute(
+        {"operation_id": "op-snap", "revision": 1, "action": "iol_snapshot",
+         "lab": lab, "node_id": 1}
+    )
+
+    assert record["state"] == "succeeded"
+    points = core.nvram_recovery_operation(LAB_ID, 1, {"action": "list"})["points"]
+    assert len(points) == 1
+    assert points[0]["active"] is True
+    assert points[0]["legacy_source"] is False
+
+    with core.open_iol_snapshot(lab, 1) as handle:
+        with tarfile.open(fileobj=handle, mode="r:") as archive:
+            names = [member.name for member in archive.getmembers()]
+            assert names == [f"nvram_{application_id:05d}"]
+            assert archive.extractfile(names[0]).read() == b"native-config"
+
+
+def test_nvram_recovery_agent_routes_stream_and_keep_identity_checks(
+    cluster_env, monkeypatch, tmp_path,
+):
+    """Over mutual TLS: operations forward the exact body, the download is a
+    bounded tar stream with the planned filename, unknown keys refuse with
+    400 before the core, and the wrong host id is a 403."""
+    import httpx
+
+    authority = cluster_registry.pki()
+    directory = tmp_path / "agent"
+    _issue(directory, authority, HOST_ID)
+    operations = []
+    downloads = []
+
+    def operation(self, lab_id, node_id, body):
+        operations.append((lab_id, node_id, dict(body)))
+        return {"points": [{"name": "a.tar"}]}
+
+    def open_point(self, lab_id, node_id, name):
+        downloads.append(name)
+        return io.BytesIO(b"archive-bytes"), f"node-{node_id}-nvram-recovery-{name}"
+
+    monkeypatch.setattr(AgentCore, "nvram_recovery_operation", operation)
+    monkeypatch.setattr(AgentCore, "open_nvram_recovery_point", open_point)
+    monkeypatch.setattr(AgentCore, "status", lambda self: {"ok": True})
+    config = {"host_id": HOST_ID, "listen": "127.0.0.1", "port": _free_port(), "tunnel_port": _free_port()}
+
+    with _Server(lambda ready, stop: cluster_agent.serve(config, directory, ready, stop)):
+        context = authority.client_context()
+        agent = RemoteAgent(HOST_ID, "127.0.0.1", config["port"], context)
+        assert agent.nvram_recovery_operation(
+            {"id": LAB_ID}, {"lab_id": LAB_ID, "node_id": 1},
+            action="review", name="a.tar", acknowledge_mismatch=True,
+        ) == {"points": [{"name": "a.tar"}]}
+        assert operations == [
+            (LAB_ID, 1, {"action": "review", "name": "a.tar", "acknowledge_mismatch": True})
+        ]
+
+        handle, filename = agent.open_nvram_recovery_point(
+            {"id": LAB_ID}, {"lab_id": LAB_ID, "node_id": 1}, "a.tar"
+        )
+        assert filename == "node-1-nvram-recovery-a.tar"
+        with handle:
+            assert handle.read() == b"archive-bytes"
+        assert downloads == ["a.tar"]
+
+        def open_big(self, lab_id, node_id, name):
+            return io.BytesIO(b"x" * 2048), f"node-{node_id}-nvram-recovery-{name}"
+
+        monkeypatch.setattr(AgentCore, "open_nvram_recovery_point", open_big)
+        monkeypatch.setattr("app.services.cluster.agent_client._NVRAM_STREAM_MAX_BYTES", 1024)
+        with pytest.raises(ClusterError) as oversized:
+            agent.open_nvram_recovery_point(
+                {"id": LAB_ID}, {"lab_id": LAB_ID, "node_id": 1}, "a.tar"
+            )
+        assert oversized.value.status == 502
+
+        sni = {"sni_hostname": pki.agent_server_name(HOST_ID)}
+        with httpx.Client(verify=context, trust_env=False) as client:
+            for url in (
+                f"https://127.0.0.1:{config['port']}/v1/nvram-recovery/{LAB_ID}/1",
+                f"https://127.0.0.1:{config['port']}/v1/nvram-recovery/{LAB_ID}/1/download",
+            ):
+                response = client.post(
+                    url, json={"action": "list"},
+                    headers={"X-Nova-Host-Id": "x"}, extensions=sni,
+                )
+                assert response.status_code == 403
