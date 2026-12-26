@@ -358,6 +358,45 @@ def test_the_config_restore_apply_route_is_the_requesting_tokens():
 
 
 # ---------------------------------------------------------------------------
+# NVRAM recovery points (#796, task 10)
+# ---------------------------------------------------------------------------
+
+_NVRAM = "/api/labs/{lab_path:path}/nodes/{node_id}/nvram-recovery-points"
+
+
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("GET", _NVRAM),
+        ("POST", _NVRAM),
+        ("POST", f"{_NVRAM}/compare"),
+        ("GET", f"{_NVRAM}/{{point_name}}"),
+        ("DELETE", f"{_NVRAM}/{{point_name}}"),
+        ("POST", f"{_NVRAM}/{{point_name}}/restore-review"),
+        ("POST", f"{_NVRAM}/{{point_name}}/restore"),
+        ("POST", f"{_NVRAM}/{{point_name}}/apply-restore"),
+    ],
+)
+def test_nvram_recovery_routes_need_the_console_config_scope(method, path):
+    """#796 task 10: history reads and selection changes are console:config,
+    the same lane as the legacy snapshot routes and config-backup restores."""
+    key = (method, path)
+
+    assert api_tokens.required_scope(*key) == (True, api_tokens.SCOPE_CONSOLE_CONFIG)
+    assert key not in api_tokens._INTERACTIVE_PAT_ROUTES
+    assert api_tokens.is_session_only(*key) is False
+
+
+def test_the_nvram_recovery_apply_restore_is_registered_for_task_12():
+    """Task 12 binds the requesting token's approval to the apply route, as
+    for config-backup restores; a scoped token may call it today."""
+    key = ("POST", f"{_NVRAM}/{{point_name}}/apply-restore")
+
+    principal = api_tokens.PatPrincipal(user=None, id=None, scopes=frozenset(api_tokens.SCOPES))
+    assert api_tokens.rest_access_denial(principal, *key) is None
+
+
+# ---------------------------------------------------------------------------
 # Issuance
 # ---------------------------------------------------------------------------
 

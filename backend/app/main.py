@@ -24,6 +24,7 @@ from app.routers import (
     lab_console_commands,
     lab_edits,
     lab_link_runtime,
+    lab_nvram_recovery,
     lab_operations,
     lab_startup_config,
     lab_faults,
@@ -153,6 +154,9 @@ app.include_router(lab_startup_config.router)
 # #564: /tasks suffix routes must precede the labs catch-all.
 app.include_router(lab_tasks.router)
 app.include_router(lab_faults.router)
+# #796: the /nodes/{node_id}/nvram-recovery-points suffix routes must precede
+# the labs catch-all.
+app.include_router(lab_nvram_recovery.router)
 # #701: the /nodes/{node_id}/disks suffix route must precede the labs catch-all.
 app.include_router(node_disks.router)
 app.include_router(labs.router)

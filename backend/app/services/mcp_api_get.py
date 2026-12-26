@@ -57,6 +57,7 @@ DENIED_ROUTE_SUFFIXES: tuple[str, ...] = (
     "/files/{capture}/content",  # the same capture, bulk text
     "/iol-snapshot",  # IOL snapshot, binary tar
     "/config-snapshot",  # node NVRAM snapshot, binary tar (#695)
+    "/nvram-recovery-points/{point_name}",  # versioned NVRAM archive, binary tar (#796)
     "/bundle",  # lab bundle with config artifacts, binary tar.gz (#696)
     "/config-backups",  # node config backup listing: the assistant has no config-backup tooling (#428)
     "/config-backups/{backup_name}",  # node config backup, binary tar with secret-bearing config

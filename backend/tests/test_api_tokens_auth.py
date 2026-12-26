@@ -683,6 +683,39 @@ class TestRestAllowlist:
         assert (listed.status_code, auth_reason(listed)) == (403, "session_required")
         assert (decided.status_code, auth_reason(decided)) == (403, "session_required")
 
+    async def test_a_tokens_nvram_restore_never_executes_before_its_approval_lane(
+        self, http, engine, monkeypatch
+    ):
+        """#796 task 10: until task 12 wires the approval queue, a token's POST
+        restore answers ``approval_required`` and the selection never runs."""
+        reached = []
+
+        def fake_restore(
+            self, lab_data, node_id, name, review_digest, acknowledge_mismatch=False
+        ):
+            reached.append((node_id, name, review_digest))
+            return {"outcome": "selected"}
+
+        monkeypatch.setattr(
+            NodeRuntimeService, "restore_nvram_recovery_point", fake_restore
+        )
+        seed(engine, user_row("alice"))
+        token = await mint(engine, scopes=["console:config"], name="nvrambot")
+        url = (
+            "/api/labs/top.json/nodes/1/nvram-recovery-points/"
+            "20260101T000000Z-base.tar/restore"
+        )
+
+        requested = await http.post(url, json={}, headers=bearer(token))
+        with_digest = await http.post(url, json={"review_digest": "c" * 64}, headers=bearer(token))
+
+        for response in (requested, with_digest):
+            assert response.status_code == 403, response.text
+            body = response.json()
+            assert body["status"] == "fail"
+            assert body["reason"] == "approval_required"
+        assert reached == []
+
     async def test_a_token_applies_its_approved_restore_end_to_end(self, http, engine, monkeypatch):
         """#767 task 12b: request → approve (the account's session) → apply
         (the requesting token) runs exactly once and replays; a session cannot
