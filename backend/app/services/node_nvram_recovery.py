@@ -344,18 +344,18 @@ class NvramRecoveryEngine:
         or acknowledgement fails as ``stale_review`` before mutation.
         """
         projection = self.review(name, acknowledge_mismatch=acknowledge_mismatch)
-        if projection["acknowledge_required"] and not acknowledge_mismatch:
-            raise NvramRecoveryError(
-                "acknowledge_required",
-                "Review the mismatches and restore with acknowledgement.",
-                status=409,
-            )
         if not isinstance(digest, str) or not hmac.compare_digest(
             digest, projection["review_digest"]
         ):
             raise NvramRecoveryError(
                 "stale_review",
                 "The reviewed state is stale; run the review again.",
+                status=409,
+            )
+        if projection["acknowledge_required"] and not acknowledge_mismatch:
+            raise NvramRecoveryError(
+                "mismatch_ack_required",
+                "Review the mismatches and restore with acknowledgement.",
                 status=409,
             )
         active = projection["active"]
@@ -461,15 +461,15 @@ class NvramRecoveryEngine:
         for entry in selected_files:
             current = current_by_component.get(entry["component"])
             if current is None:
-                effect = "create"
+                action = "create"
             elif current["sha256"] == entry["sha256"]:
-                effect = "unchanged"
+                action = "unchanged"
             else:
-                effect = "replace"
-            effects.append({**entry, "effect": effect, "omitted": False})
+                action = "replace"
+            effects.append({**entry, "action": action, "omitted": False})
         for entry in current_files:
             if entry["component"] not in selected_components:
-                effects.append({**entry, "effect": "omit", "omitted": True})
+                effects.append({**entry, "action": "unchanged", "omitted": True})
         return effects
 
     @staticmethod

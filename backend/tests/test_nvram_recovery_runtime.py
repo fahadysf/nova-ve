@@ -1203,7 +1203,7 @@ def test_review_projection_covers_identity_state_and_effects(tmp_path):
         "component": "nvram",
         "bytes": 1,
         "sha256": hashlib.sha256(b"a").hexdigest(),
-        "effect": "unchanged",
+        "action": "unchanged",
         "omitted": False,
     }]
     assert review["mismatches"] == []
@@ -1227,27 +1227,28 @@ def test_review_dynamips_reports_replace_create_and_omit_effects(tmp_path):
     (vm_root / f"c3725_{vm_name}_rommon_vars").unlink()
     review = engine.review(base["name"])
     effects = {item["component"]: item for item in review["components"]}
-    assert effects["rom"]["effect"] == "unchanged"
-    assert effects["rommon_vars"]["effect"] == "create"
+    assert effects["rom"]["action"] == "unchanged"
+    assert effects["rommon_vars"]["action"] == "create"
     assert effects["rommon_vars"]["omitted"] is False
     (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-b")
     review = engine.review(base["name"])
     effects = {item["component"]: item for item in review["components"]}
-    assert effects["rom"]["effect"] == "replace"
+    assert effects["rom"]["action"] == "replace"
     assert effects["rom"]["omitted"] is False
-    assert effects["rommon_vars"]["effect"] == "create"
+    assert effects["rommon_vars"]["action"] == "create"
     rom_only = engine.capture("rom only")
     (vm_root / f"c3725_{vm_name}_rommon_vars").write_bytes(b"vars-b")
     review = engine.review(rom_only["name"])
     effects = {item["component"]: item for item in review["components"]}
-    assert effects["rom"]["effect"] == "unchanged"
-    assert effects["rommon_vars"]["effect"] == "omit"
+    assert effects["rom"]["action"] == "unchanged"
+    assert effects["rommon_vars"]["action"] == "unchanged"
     assert effects["rommon_vars"]["omitted"] is True
     (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-c")
     review = engine.review(rom_only["name"])
     effects = {item["component"]: item for item in review["components"]}
-    assert effects["rom"]["effect"] == "replace"
-    assert effects["rommon_vars"]["effect"] == "omit"
+    assert effects["rom"]["action"] == "replace"
+    assert effects["rommon_vars"]["action"] == "unchanged"
+    assert effects["rommon_vars"]["omitted"] is True
 
 
 def test_restore_rejects_stale_current_state(tmp_path):
@@ -1258,9 +1259,44 @@ def test_restore_rejects_stale_current_state(tmp_path):
     (tmp_path / "nvram_00001").write_bytes(b"b")
     review = engine.review(point["name"])
     (tmp_path / "nvram_00001").write_bytes(b"c")
-    with pytest.raises(NvramRecoveryError, match="stale"):
+    with pytest.raises(NvramRecoveryError) as excinfo:
         engine.restore(point["name"], review["review_digest"])
+    assert excinfo.value.code == "stale_review"
+    assert excinfo.value.status == 409
     assert engine.store.selection()["name"] == point["name"]
+
+
+def test_restore_rejects_identity_drift(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    point = engine.capture("base")
+    review = engine.review(point["name"])
+    renumbered = NvramRecoveryEngine(tmp_path, "lab-a", iol_node(id=2, name="R2"), adapter)
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        renumbered.restore(point["name"], review["review_digest"])
+    assert excinfo.value.code == "stale_review"
+    assert excinfo.value.status == 409
+    assert engine.store.selection()["name"] == point["name"]
+
+
+def test_restore_rejects_acknowledgement_drift(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    point = engine.capture("base")
+    (tmp_path / "nvram_00001").write_bytes(b"b")
+    newer = engine.capture("newer")
+    drifted = NvramRecoveryEngine(
+        tmp_path, "lab-a", iol_node(template="switch", image="switch.bin"), adapter
+    )
+    review = drifted.review(point["name"], acknowledge_mismatch=True)
+    assert review["acknowledged"] is True
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        drifted.restore(point["name"], review["review_digest"])
+    assert excinfo.value.code == "stale_review"
+    assert excinfo.value.status == 409
+    assert engine.store.selection()["name"] == newer["name"]
 
 
 def test_restore_rejects_stale_after_active_selection_change(tmp_path):
@@ -1386,7 +1422,7 @@ def test_template_image_drift_requires_acknowledgement(tmp_path):
     assert {item["kind"] for item in review["mismatches"]} == {"template", "image"}
     with pytest.raises(NvramRecoveryError) as excinfo:
         drifted.restore(point["name"], review["review_digest"])
-    assert excinfo.value.code == "acknowledge_required"
+    assert excinfo.value.code == "mismatch_ack_required"
     assert excinfo.value.status == 409
     review = drifted.review(point["name"], acknowledge_mismatch=True)
     assert review["acknowledged"] is True
