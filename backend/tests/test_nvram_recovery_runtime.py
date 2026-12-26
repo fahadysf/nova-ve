@@ -2444,9 +2444,11 @@ def test_local_service_iol_capture_list_compare_review_restore_open_delete(iol_s
     assert restored["active"]["name"] == first["name"]
 
     handle, filename = fx.service.open_nvram_recovery_point(fx.lab_data, 7, first["name"])
-    assert filename == first["name"]
+    assert filename == f"node-7-nvram-recovery-{first['name']}"
+    assert not handle.closed
     with handle:
         assert _service_tar_single_payload(handle) == b"config-a"
+    assert handle.closed
 
     fx.service.delete_nvram_recovery_point(fx.lab_data, 7, second["name"])
     assert [
@@ -2665,9 +2667,11 @@ def test_local_service_dynamips_capture_review_restore_open_delete(saved_dyn_run
     assert restored["outcome"] == "selected"
 
     handle, filename = fx.service.open_nvram_recovery_point(fx.lab_data, 7, first["name"])
-    assert filename == first["name"]
+    assert filename == f"node-7-nvram-recovery-{first['name']}"
+    assert not handle.closed
     with handle:
         assert _service_dyn_rom_payload(handle) == b"default-nvram-state"
+    assert handle.closed
 
     fx.service.delete_nvram_recovery_point(fx.lab_data, 7, second["name"])
     assert [
@@ -2727,3 +2731,78 @@ def test_local_service_dynamips_read_operations_never_publish_source(saved_dyn_r
         "platform": "c3725",
         "idlepc": "0x60c09320",
     }
+
+
+def test_local_service_iol_process_verification_errors_propagate_unchanged(
+    iol_service_env, monkeypatch
+):
+    fx = iol_service_env
+
+    def fail_verify(pid, expected=None):
+        raise NodeRuntimeError("Could not verify the node process during cleanup.")
+
+    monkeypatch.setattr(NodeRuntimeService, "_cleanup_process", staticmethod(fail_verify))
+    fx.service._registry[fx.service._key(fx.lab_data["id"], 7)] = {
+        "lab_id": fx.lab_data["id"],
+        "node_id": 7,
+        "kind": "iol",
+        "state": "running",
+        "pid": 4321,
+        "pid_create_time": 5.0,
+    }
+
+    with pytest.raises(NodeRuntimeError, match="Could not verify the node process"):
+        fx.service.capture_nvram_recovery_point(fx.lab_data, 7)
+    with pytest.raises(NodeRuntimeError, match="Could not verify the node process"):
+        fx.service.capture_iol_snapshot(fx.lab_data, 7)
+
+
+def test_local_service_dynamips_read_only_operations_make_zero_hypervisor_probes(
+    saved_dyn_runtime, monkeypatch
+):
+    fx = saved_dyn_runtime
+    fx.service.start_node(fx.lab_data, 7)
+    fx.service.stop_node(fx.lab_data, 7)
+    first = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "base")
+    fx.rom_path.write_bytes(b"changed-state")
+    second = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "changed")
+
+    probes = []
+    monkeypatch.setattr(
+        fx.launcher,
+        "vm_running_state",
+        lambda *args, **kwargs: probes.append(args) or False,
+    )
+
+    points = fx.service.list_nvram_recovery_points(fx.lab_data, 7)
+    handle, _ = fx.service.open_nvram_recovery_point(fx.lab_data, 7, first["name"])
+    with handle:
+        handle.read(1)
+    comparison = fx.service.compare_nvram_recovery_points(
+        fx.lab_data, 7, first["name"], second["name"]
+    )
+    assert any(item["status"] == "changed" for item in comparison["components"])
+    assert [point["name"] for point in points] == [second["name"], first["name"]]
+    assert probes == []
+
+    review = fx.service.review_nvram_recovery_restore(fx.lab_data, 7, first["name"])
+    assert review["lab_revision"] == 0
+    assert probes, "review must still probe the hypervisor liveness"
+
+
+def test_local_service_legacy_open_messages_preserve_pre_796_wording(iol_service_env):
+    fx = iol_service_env
+    with pytest.raises(
+        NodeRuntimeError,
+        match="No valid IOL snapshot is available. Capture a snapshot while the node is stopped",
+    ):
+        fx.service.open_iol_snapshot(fx.lab_data, 7)
+
+
+def test_local_service_legacy_dynamips_open_message_preserved(saved_dyn_runtime):
+    fx = saved_dyn_runtime
+    with pytest.raises(
+        NodeRuntimeError,
+        match="No valid Dynamips snapshot is available. Capture a snapshot while the node is stopped",
+    ):
+        fx.service.open_config_snapshot(fx.lab_data, 7)

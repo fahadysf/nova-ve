@@ -2235,6 +2235,10 @@ class NodeRuntimeService:
             with self._node_lifecycle_lock(lab_id, node_id):
                 handle = self._local_nvram_engine(lab_data, node_id).open_legacy_active()
         except NvramRecoveryError as exc:
+            if exc.code in ("point_not_found", "invalid_archive"):
+                raise NodeRuntimeError(
+                    "No valid Dynamips snapshot is available. Capture a snapshot while the node is stopped."
+                ) from exc
             raise NodeRuntimeError(str(exc)) from exc
         return handle, f"node-{node_id}-dynamips-snapshot.tar"
 
@@ -2283,8 +2287,9 @@ class NodeRuntimeService:
         self._remote_nvram_history_refused(lab_data, node_id)
         with self._node_lifecycle_lock(lab_id, node_id):
             opened = self._local_nvram_engine(lab_data, node_id).open(name)
-        # Engine opens return the verified point wrapper; stream the raw archive.
-        return getattr(opened, "handle", opened), name
+        # Engine opens return the verified point wrapper; hand the caller the
+        # raw archive stream they own and close.
+        return getattr(opened, "handle", opened), f"node-{node_id}-nvram-recovery-{name}"
 
     def delete_nvram_recovery_point(self, lab_data: dict[str, Any], node_id: int, name: str) -> None:
         lab_id = self._lab_id(lab_data)
@@ -2428,14 +2433,9 @@ class NodeRuntimeService:
     def _iol_pid_running(self, pid: int | None, pid_create_time: float | None) -> bool:
         if not pid:
             return False
-        try:
-            return self._cleanup_process(pid, pid_create_time) is not None
-        except NodeRuntimeError:
-            raise NvramRecoveryError(
-                "node_running",
-                "The IOL node must be stopped before capturing a snapshot.",
-                status=409,
-            )
+        # Verification failures (NodeRuntimeError/psutil.Error) propagate
+        # unchanged; only a confirmed live process means "running".
+        return self._cleanup_process(pid, pid_create_time) is not None
 
     def _dynamips_nvram_adapter(
         self,
@@ -2474,9 +2474,9 @@ class NodeRuntimeService:
                 port = anchor.get("hypervisor_port")
                 pid = anchor.get("hypervisor_pid")
                 if (
-                    port is not None
+                    require_stopped
+                    and port is not None
                     and launcher.vm_running_state(vm_name, port, pid) is not False
-                    and require_stopped
                 ):
                     raise NvramRecoveryError(
                         "node_running",
@@ -2487,12 +2487,12 @@ class NodeRuntimeService:
                 platform, vm_name, vm_id = source.platform, source.vm_name, source.vm_id
                 workspace = source.workspace
                 if (
-                    source.hypervisor_port is not None
+                    require_stopped
+                    and source.hypervisor_port is not None
                     and launcher.vm_running_state(
                         vm_name, source.hypervisor_port, source.hypervisor_pid
                     )
                     is not False
-                    and require_stopped
                 ):
                     raise NvramRecoveryError(
                         "node_running",
@@ -2501,9 +2501,9 @@ class NodeRuntimeService:
                     )
             else:
                 if (
-                    runtime
+                    require_stopped
+                    and runtime
                     and launcher.quota_liveness(runtime) is not False
-                    and require_stopped
                 ):
                     raise NvramRecoveryError(
                         "node_running",

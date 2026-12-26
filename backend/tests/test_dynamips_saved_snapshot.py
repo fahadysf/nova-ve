@@ -400,7 +400,7 @@ def test_dynamips_config_snapshot_routes_capture_download_and_audit(saved_dyn_ru
     shutil.rmtree(fx.work_dir / "nvram-recovery")
     missing = client.get(endpoint)
     assert missing.status_code == 400
-    assert "No active NVRAM recovery point" in missing.json()["message"]
+    assert "No valid Dynamips snapshot" in missing.json()["message"]
 
 
 def test_dynamips_template_schema_exposes_saved_config_mode():
