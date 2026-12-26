@@ -597,8 +597,16 @@ class NvramRecoveryStore:
         }
 
     def list(self) -> list[dict[str, Any]]:
-        if not self.points.is_dir():
+        try:
+            points_info = self.points.lstat()
+        except FileNotFoundError:
             return []
+        except OSError as exc:
+            raise NvramRecoveryError(
+                "store_unavailable", "The NVRAM recovery store is unavailable.", status=409
+            ) from exc
+        if not stat.S_ISDIR(points_info.st_mode):
+            raise _invalid("The NVRAM recovery points path is not a directory.")
         selected = self.selection()
         active_name = selected["name"] if selected else None
         summaries = []

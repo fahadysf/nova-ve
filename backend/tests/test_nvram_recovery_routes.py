@@ -2312,3 +2312,13 @@ def test_bundle_export_fails_on_regular_file_store_root(nvram_runtime):
 
     with pytest.raises(LabBundleError, match="recovery store is unreadable"):
         _export_sample_bundle(fx.service, fx.lab_data, fx.settings.LABS_DIR)
+
+
+def test_bundle_export_fails_on_regular_file_points_dir(nvram_runtime):
+    fx = nvram_runtime
+    points = fx.work_dir / "nvram-recovery" / "points"
+    points.parent.mkdir(mode=0o700)
+    points.write_bytes(b"junk-not-a-directory")
+
+    with pytest.raises(LabBundleError, match="Could not read node 7"):
+        _export_sample_bundle(fx.service, fx.lab_data, fx.settings.LABS_DIR)

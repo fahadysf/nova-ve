@@ -1088,3 +1088,37 @@ def test_remove_temporary_files_without_store_is_a_noop(tmp_path):
     assert store.remove_temporary_files() == []
     (tmp_path / "nvram-recovery").write_bytes(b"junk")
     assert store.remove_temporary_files() == []
+
+
+def test_list_returns_empty_only_when_points_is_absent(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    assert store.list() == []
+
+
+def test_list_refuses_regular_file_points_path(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    (tmp_path / "nvram-recovery").mkdir(mode=0o700)
+    store.points.write_bytes(b"junk-not-a-directory")
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        store.list()
+    assert excinfo.value.code in ("invalid_archive", "store_unavailable")
+
+
+def test_list_refuses_symlinked_points_path(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    real_points = tmp_path / "real-points"
+    real_points.mkdir()
+    (tmp_path / "nvram-recovery").mkdir(mode=0o700)
+    store.points.symlink_to(real_points)
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        store.list()
+    assert excinfo.value.code in ("invalid_archive", "store_unavailable")
+
+
+def test_list_refuses_dangling_symlink_points_path(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    (tmp_path / "nvram-recovery").mkdir(mode=0o700)
+    store.points.symlink_to(tmp_path / "missing-target")
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        store.list()
+    assert excinfo.value.code in ("invalid_archive", "store_unavailable")
