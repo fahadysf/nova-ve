@@ -931,3 +931,145 @@ def test_remote_refusals_keep_the_original_cluster_error_as_cause(
     with pytest.raises(NodeRuntimeError) as caught:
         fx.service.open_nvram_recovery_point(fx.lab_data, 7, "20260101T000000Z.tar")
     assert caught.value.__cause__ is stale
+
+
+# ---------------------------------------------------------------------------
+# Remote refusals keep the agent's typed status and reason at the HTTP layer
+# (#796, task 11): a NodeRuntimeError caused by the host's ClusterError is
+# answered with that refusal, not a flattened 400.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def remote_refusing_cluster(monkeypatch):
+    """The node is placed on another host whose agent refuses every call."""
+    from app.services.cluster.protocol import ClusterError
+
+    class RefusingCluster:
+        def __init__(self):
+            self.refusal = ClusterError(
+                "stale_review", "The reviewed state is stale; run the review again.", status=409
+            )
+
+        def nvram_recovery_operation(self, lab_data, entry, action, **kwargs):
+            raise self.refusal
+
+        def open_nvram_recovery_point(self, lab_data, entry, name):
+            raise self.refusal
+
+    cluster = RefusingCluster()
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "_routed",
+        lambda self, lab_data, node_id: {
+            "lab_id": lab_data["id"], "node_id": node_id, "state": "stopped",
+            "host_id": "host-b", "data_host_id": "host-b", "revision": 0,
+        },
+    )
+    monkeypatch.setattr(NodeRuntimeService, "_cluster", lambda self: cluster)
+    return cluster
+
+
+def test_remote_stale_review_maps_to_409_with_reason(
+    client, nvram_runtime, remote_refusing_cluster
+):
+    test_client, _ = client
+    expected = {
+        "code": 409,
+        "status": "fail",
+        "message": "The reviewed state is stale; run the review again.",
+        "reason": "stale_review",
+    }
+
+    capture = test_client.post(BASE, json={"label": "remote"})
+    assert capture.status_code == 409
+    assert capture.json() == expected
+
+    review = test_client.post(f"{BASE}/20260101T000000Z-a.tar/restore-review", json={})
+    assert review.status_code == 409
+    assert review.json() == expected
+
+    restore = test_client.post(
+        f"{BASE}/20260101T000000Z-a.tar/restore", json={"review_digest": "a" * 64}
+    )
+    assert restore.status_code == 409
+    assert restore.json() == expected
+
+
+def test_remote_point_not_found_maps_to_404_with_reason(
+    client, nvram_runtime, remote_refusing_cluster
+):
+    from app.services.cluster.protocol import ClusterError
+
+    test_client, _ = client
+    remote_refusing_cluster.refusal = ClusterError(
+        "point_not_found", "The NVRAM recovery point is unknown.", status=404
+    )
+
+    responses = [
+        test_client.get(BASE),
+        test_client.post(
+            f"{BASE}/compare", json={"left": "a.tar", "right": "b.tar"}
+        ),
+        test_client.delete(f"{BASE}/a.tar"),
+    ]
+    for response in responses:
+        assert response.status_code == 404
+        assert response.json() == {
+            "code": 404,
+            "status": "fail",
+            "message": "The NVRAM recovery point is unknown.",
+            "reason": "point_not_found",
+        }
+
+
+def test_remote_download_preserves_the_typed_status_and_reason(
+    client, nvram_runtime, remote_refusing_cluster
+):
+    from app.services.cluster.protocol import ClusterError
+
+    test_client, _ = client
+
+    remote_refusing_cluster.refusal = ClusterError(
+        "point_not_found", "The NVRAM recovery point is unknown.", status=404
+    )
+    missing = test_client.get(f"{BASE}/20260101T000000Z-missing.tar")
+    assert missing.status_code == 404
+    assert missing.json() == {
+        "code": 404,
+        "status": "fail",
+        "message": "The NVRAM recovery point is unknown.",
+        "reason": "point_not_found",
+    }
+
+    remote_refusing_cluster.refusal = ClusterError(
+        "node_running", "Stop the node before downloading.", status=409
+    )
+    running = test_client.get(f"{BASE}/20260101T000000Z-a.tar")
+    assert running.status_code == 409
+    assert running.json() == {
+        "code": 409,
+        "status": "fail",
+        "message": "Stop the node before downloading.",
+        "reason": "node_running",
+    }
+
+
+def test_runtime_error_without_cluster_cause_stays_a_flat_400(
+    client, nvram_runtime, monkeypatch
+):
+    """Local runtime failures keep the historical 400 with no reason code."""
+    test_client, _ = client
+
+    def not_loaded(self, lab_data, node_id):
+        raise NodeRuntimeError("Cluster state is not loaded yet. Retry the request.")
+
+    monkeypatch.setattr(NodeRuntimeService, "_routed", not_loaded)
+
+    response = test_client.post(BASE, json={"label": "local"})
+    assert response.status_code == 400
+    assert response.json() == {
+        "code": 400,
+        "status": "fail",
+        "message": "Cluster state is not loaded yet. Retry the request.",
+    }

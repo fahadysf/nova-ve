@@ -14,7 +14,7 @@ from functools import partial
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.dependencies import get_current_user
@@ -36,10 +36,31 @@ from app.schemas.nvram_recovery import (
 from app.schemas.user import UserRead
 from app.services import audit_service
 from app.services.async_utils import notify_after_mutation, run_mutation
+from app.services.cluster.protocol import ClusterError
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 from app.services.runtime.nvram_recovery import NvramRecoveryError
 
 router = APIRouter(prefix="/api/labs", tags=["labs"], responses=COMMON_RESPONSES)
+
+
+def _runtime_error_response(exc: NodeRuntimeError) -> JSONResponse:
+    """A runtime failure as an HTTP response.
+
+    A cluster-routed failure arrives as a :class:`NodeRuntimeError` whose
+    cause is the owning host's ``ClusterError``: the client gets that
+    refusal's real status, reason and message, so a remote ``stale_review``
+    answers 409 rather than a flattened 400. Failures without a cluster
+    cause keep the historical flat 400.
+    """
+    cause = exc.__cause__
+    if isinstance(cause, ClusterError):
+        return _json_error(cause.status, {
+            "code": cause.status,
+            "status": "fail",
+            "message": cause.message,
+            "reason": cause.reason,
+        })
+    return _json_error(400, {"code": 400, "status": "fail", "message": str(exc)})
 
 
 def _recovery_error_payload(exc: NvramRecoveryError) -> dict:
@@ -86,7 +107,7 @@ async def capture_nvram_recovery_point(
     except NvramRecoveryError as exc:
         return _json_error(exc.status, _recovery_error_payload(exc))
     except NodeRuntimeError as exc:
-        return _json_error(400, {"code": 400, "status": "fail", "message": str(exc)})
+        return _runtime_error_response(exc)
     except PermissionError as exc:
         return _json_error(403, {"code": 403, "status": "fail", "message": str(exc)})
 
@@ -138,7 +159,7 @@ async def list_nvram_recovery_points(
     except NvramRecoveryError as exc:
         return _json_error(exc.status, _recovery_error_payload(exc))
     except NodeRuntimeError as exc:
-        return _json_error(400, {"code": 400, "status": "fail", "message": str(exc)})
+        return _runtime_error_response(exc)
     if cancelled:
         raise asyncio.CancelledError
     return {
@@ -175,7 +196,7 @@ async def compare_nvram_recovery_points(
     except NvramRecoveryError as exc:
         return _json_error(exc.status, _recovery_error_payload(exc))
     except NodeRuntimeError as exc:
-        return _json_error(400, {"code": 400, "status": "fail", "message": str(exc)})
+        return _runtime_error_response(exc)
     except PermissionError as exc:
         return _json_error(403, {"code": 403, "status": "fail", "message": str(exc)})
     if cancelled:
@@ -211,7 +232,7 @@ class _NvramRecoveryDownload(Response):
             await error(scope, receive, send)
             return
         except NodeRuntimeError as exc:
-            error = _json_error(400, {"code": 400, "status": "fail", "message": str(exc)})
+            error = _runtime_error_response(exc)
             await error(scope, receive, send)
             return
         except PermissionError as exc:
@@ -283,7 +304,7 @@ async def delete_nvram_recovery_point(
     except NvramRecoveryError as exc:
         return _json_error(exc.status, _recovery_error_payload(exc))
     except NodeRuntimeError as exc:
-        return _json_error(400, {"code": 400, "status": "fail", "message": str(exc)})
+        return _runtime_error_response(exc)
     except PermissionError as exc:
         return _json_error(403, {"code": 403, "status": "fail", "message": str(exc)})
 
@@ -331,7 +352,7 @@ async def review_nvram_recovery_restore(
     except NvramRecoveryError as exc:
         return _json_error(exc.status, _recovery_error_payload(exc))
     except NodeRuntimeError as exc:
-        return _json_error(400, {"code": 400, "status": "fail", "message": str(exc)})
+        return _runtime_error_response(exc)
     except PermissionError as exc:
         return _json_error(403, {"code": 403, "status": "fail", "message": str(exc)})
     if cancelled:
@@ -407,7 +428,7 @@ async def restore_nvram_recovery_point(
     except NvramRecoveryError as exc:
         return _json_error(exc.status, _recovery_error_payload(exc))
     except NodeRuntimeError as exc:
-        return _json_error(400, {"code": 400, "status": "fail", "message": str(exc)})
+        return _runtime_error_response(exc)
     except PermissionError as exc:
         return _json_error(403, {"code": 403, "status": "fail", "message": str(exc)})
 
