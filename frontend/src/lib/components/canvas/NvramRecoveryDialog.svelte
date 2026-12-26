@@ -74,16 +74,19 @@
 
   $: canCapture = nodeStopped && !capturing && !deletingName;
   $: canCompare = compareSelection.length === 2 && !comparing;
-  // The restore submits only the 64-hex digest of the latest review, and only
-  // once a required mismatch acknowledgement is ticked (which re-fetched the
-  // review, so the digest already binds the acknowledgement).
+  // The restore submits only the 64-hex digest of the latest review, only
+  // while the node stays stopped, and only with the acknowledgement the
+  // loaded review actually binds (ticking the box re-fetches the review, so
+  // a digest computed for a different acknowledgement can never be sent).
   $: digestExecutable =
     Boolean(review?.review_digest) && /^[0-9a-fA-F]{64}$/.test(review?.review_digest ?? '');
   $: canRestore =
+    nodeStopped &&
     reviewName !== null &&
     review !== null &&
     !reviewLoading &&
     digestExecutable &&
+    review.acknowledged === ackChecked &&
     (!review.acknowledge_required || ackChecked) &&
     !restoring;
 
@@ -101,6 +104,17 @@
       const result = await listNvramRecoveryPoints(labId, nodeId);
       if (closed || generation !== listGeneration) return;
       points = result;
+      // A reload (capture, delete, restore) must not leave selections pointing
+      // at vanished or invalid archives: prune to names still present+valid.
+      const pruned = compareSelection.filter((name) =>
+        result.some((item) => item.name === name && item.valid)
+      );
+      if (pruned.length !== compareSelection.length) {
+        compareSelection = pruned;
+        compareGeneration += 1;
+        comparison = null;
+        compareError = '';
+      }
     } catch (error) {
       if (closed || generation !== listGeneration) return;
       points = [];
@@ -205,6 +219,9 @@
 
   async function requestReview(name: string, acknowledgeMismatch: boolean) {
     const generation = ++reviewGeneration;
+    // An acknowledgement re-fetch failure keeps the previously loaded review;
+    // only a failed initial load leaves the review empty.
+    const hadReview = review !== null;
     reviewLoading = true;
     reviewError = '';
     try {
@@ -213,7 +230,7 @@
       review = result;
     } catch (error) {
       if (closed || generation !== reviewGeneration || reviewName !== name) return;
-      review = null;
+      if (!hadReview) review = null;
       reviewError =
         error instanceof Error ? error.message : 'The restore review failed.';
     } finally {
@@ -224,7 +241,7 @@
   }
 
   function openReview(name: string) {
-    if (capturing || deletingName !== '' || restoring) return;
+    if (!nodeStopped || capturing || deletingName !== '' || restoring) return;
     reviewName = name;
     review = null;
     reviewError = '';
@@ -399,6 +416,13 @@
         {#if reviewError}
           <p class="text-sm text-amber-300" role="alert" data-testid="nvram-restore-review-error">
             {reviewError}
+            <button
+              type="button"
+              class="ml-1 underline"
+              on:click={() => reviewName && void requestReview(reviewName, ackChecked)}
+            >
+              Retry
+            </button>
           </p>
         {:else if reviewLoading}
           <p class="text-sm text-gray-400" role="status">Loading restore review…</p>
@@ -530,6 +554,12 @@
       {:else if points.length === 0}
         <p class="text-sm text-gray-400">No NVRAM recovery points for this node yet.</p>
       {:else}
+        {#if !nodeStopped}
+          <p class="text-[11px] text-amber-300" data-testid="nvram-restore-running-note">
+            Stop the node before reviewing or selecting a recovery point; the review binds to the
+            stopped node's state, and the selected point applies on the next Saved boot.
+          </p>
+        {/if}
         <ul class="space-y-2">
           {#each points as point (point.name)}
             <li
@@ -587,6 +617,7 @@
                         type="checkbox"
                         class="h-3 w-3 accent-blue-500"
                         data-testid="nvram-compare-select"
+                        aria-label="Compare {point.label || point.name}"
                         checked={compareSelection.includes(point.name)}
                         disabled={comparing}
                         on:change={() => toggleCompare(point.name)}
@@ -596,8 +627,11 @@
                     <button
                       type="button"
                       class="rounded-full border border-gray-700 px-2.5 py-1 text-[10px] uppercase tracking-[0.05em] text-gray-300 transition hover:border-blue-500 hover:text-white disabled:opacity-40"
-                      disabled={capturing || deletingName !== '' || restoring}
-                      title="Review what selecting this point changes"
+                      disabled={!nodeStopped || capturing || deletingName !== '' || restoring}
+                      aria-label="Review {point.label || point.name}"
+                      title={nodeStopped
+                        ? 'Review what selecting this point changes'
+                        : 'Stop the node before reviewing a recovery point'}
                       on:click={() => openReview(point.name)}
                     >
                       Review

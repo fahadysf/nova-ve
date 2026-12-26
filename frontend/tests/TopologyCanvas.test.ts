@@ -1295,7 +1295,7 @@ describe('TopologyCanvas lab controls', () => {
       await fireEvent.click(within(screen.getByRole('menu')).getByTestId('node-menu-nvram-recovery'));
       const dialog = await screen.findByRole('dialog', { name: 'NVRAM recovery points for edge-a' });
 
-      await fireEvent.click(within(dialog).getByRole('button', { name: 'Review' }));
+      await fireEvent.click(within(dialog).getByRole('button', { name: 'Review pre-change' }));
       await screen.findByTestId('nvram-restore-review');
       await fireEvent.click(within(dialog).getByRole('button', { name: 'Select for next Saved boot' }));
 
@@ -1305,6 +1305,48 @@ describe('TopologyCanvas lab controls', () => {
     } finally {
       toast.mockRestore();
     }
+  });
+
+  it('re-reads the node when the NVRAM recovery dialog captures a point (#796)', async () => {
+    const node = {
+      ...makeNode(1, 'edge-a', 0, capabilities),
+      type: 'iol' as const,
+      config_capabilities: { save: 'native-nvram' as const, snapshot: 'nvram' as const, checkpoint: 'none' as const },
+    };
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    const captured = {
+      name: '20261226T100000Z-before upgrade.tar',
+      label: 'before upgrade',
+      valid: true,
+      active: false,
+    };
+    // Dialog mount list, capture POST, the canvas's node re-read, then the
+    // dialog's own history reload falls back to the default empty response.
+    apiMock
+      .mockResolvedValueOnce({ data: { points: [] } } as never)
+      .mockResolvedValueOnce({ data: captured } as never)
+      .mockResolvedValueOnce({ data: { ...node, status: 0 } } as never);
+
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: { type: 'nodecontextmenu', detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') } },
+    }));
+    await fireEvent.click(within(screen.getByRole('menu')).getByTestId('node-menu-nvram-recovery'));
+    const dialog = await screen.findByRole('dialog', { name: 'NVRAM recovery points for edge-a' });
+
+    await fireEvent.input(within(dialog).getByTestId('nvram-capture-label'), {
+      target: { value: 'before upgrade' },
+    });
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Capture recovery point' }));
+
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(
+      `${nodesPath}/1/nvram-recovery-points`,
+      expect.objectContaining({ method: 'POST', body: { label: 'before upgrade' } })
+    ));
+    // The canvas adopts the server's re-read node, exactly like a restore.
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(`${nodesPath}/1`, { suppressToast: true }));
+    expect(get(labState).nodes['1'].status).toBe(0);
   });
 
   it.each([

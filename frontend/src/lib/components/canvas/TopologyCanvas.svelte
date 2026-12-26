@@ -2270,6 +2270,23 @@
     }
   }
 
+  // #796 — a captured NVRAM recovery point can reconcile the node's runtime
+  // record; adopt the server's re-read node exactly like a restore.
+  async function handleNvramCaptured(event: CustomEvent<{ nodeId: number; name: string }>) {
+    const { nodeId } = event.detail;
+    try {
+      const response = await apiRequest<NodeData>(`/labs/${labId}/nodes/${nodeId}`, {
+        suppressToast: true
+      });
+      if (canvasDestroyed || !response.data) return;
+      labState.upsertNode(response.data.id, response.data);
+      publishFlowState();
+      dispatchCanvasChange('nvram-capture', { nodeId, node: deepClone(response.data) });
+    } catch {
+      // Best-effort refresh; the next lab load reconciles the node's state.
+    }
+  }
+
   function handleNetworkInfo(targetId: string) {
     closeMenu();
     const decoded = decodeId(targetId);
@@ -4125,6 +4142,7 @@
       nodeName={nvramRecoveryNode.name || `node ${nvramRecoveryNode.id}`}
       nodeStopped={nvramRecoveryNode.status === 0 && !nvramRecoveryNode.transientStatus}
       on:close={() => (nvramRecoveryNode = null)}
+      on:captured={handleNvramCaptured}
       on:restored={handleNvramRestored}
     />
   {/if}

@@ -475,7 +475,7 @@ describe('NvramRecoveryDialog compare and restore (#796 task 16)', () => {
     renderDialog();
     const rows = await screen.findAllByTestId('nvram-recovery-row');
 
-    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review' }));
+    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review pre-change' }));
     await waitFor(() =>
       expect(reviewNvramRecoveryRestoreMock).toHaveBeenCalledWith(LAB, 3, POINT_B, false)
     );
@@ -512,7 +512,7 @@ describe('NvramRecoveryDialog compare and restore (#796 task 16)', () => {
       .mockResolvedValueOnce(review({ acknowledged: true, review_digest: '22'.repeat(32) }));
     renderDialog();
     const rows = await screen.findAllByTestId('nvram-recovery-row');
-    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review' }));
+    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review pre-change' }));
     await screen.findByTestId('nvram-restore-review');
 
     // A required acknowledgement keeps the restore disabled…
@@ -552,7 +552,7 @@ describe('NvramRecoveryDialog compare and restore (#796 task 16)', () => {
       );
       render(NvramRecoveryDialogHarness, { props: NODE });
       const rows = await screen.findAllByTestId('nvram-recovery-row');
-      await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review' }));
+      await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review pre-change' }));
       await screen.findByTestId('nvram-restore-review');
 
       restoreNvramRecoveryPointMock.mockResolvedValue({
@@ -571,20 +571,147 @@ describe('NvramRecoveryDialog compare and restore (#796 task 16)', () => {
     }
   );
 
-  it('a running node cannot restore: the review refusal keeps the history', async () => {
+  it('blocks review and restore while the node runs, with a stop-the-node note', async () => {
     listNvramRecoveryPointsMock.mockResolvedValue(history());
-    reviewNvramRecoveryRestoreMock.mockRejectedValue(new Error('The node is running.'));
-    renderDialog({ nodeStopped: false });
+    reviewNvramRecoveryRestoreMock.mockResolvedValue(
+      review({ mismatches: [], acknowledge_required: false, acknowledged: false })
+    );
+    const view = renderDialog({ nodeStopped: false });
     const rows = await screen.findAllByTestId('nvram-recovery-row');
 
-    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review' }));
+    // The note explains why, and the review action cannot be opened at all.
+    expect(screen.getByTestId('nvram-restore-running-note').textContent).toContain('Stop the node');
+    const reviewButton = within(rows[1]).getByRole('button', {
+      name: 'Review pre-change'
+    }) as HTMLButtonElement;
+    expect(reviewButton.disabled).toBe(true);
+    await fireEvent.click(reviewButton);
+    expect(reviewNvramRecoveryRestoreMock).not.toHaveBeenCalled();
+
+    // Production-like path: stopped, the review loads and restores fine…
+    await view.rerender({ ...NODE, nodeStopped: true });
+    const stoppedRows = screen.getAllByTestId('nvram-recovery-row');
+    await fireEvent.click(
+      within(stoppedRows[1]).getByRole('button', { name: 'Review pre-change' })
+    );
+    await screen.findByTestId('nvram-restore-review');
+    expect(
+      (screen.getByRole('button', { name: 'Select for next Saved boot' }) as HTMLButtonElement)
+        .disabled
+    ).toBe(false);
+
+    // …and the moment the node runs again, the loaded review cannot submit.
+    await view.rerender({ ...NODE, nodeStopped: false });
+    const restoreButton = screen.getByRole('button', {
+      name: 'Select for next Saved boot'
+    }) as HTMLButtonElement;
+    expect(restoreButton.disabled).toBe(true);
+    await fireEvent.click(restoreButton);
+    expect(restoreNvramRecoveryPointMock).not.toHaveBeenCalled();
+  });
+
+  it('surfaces a server refusal when the review cannot load, keeping the history', async () => {
+    listNvramRecoveryPointsMock.mockResolvedValue(history());
+    reviewNvramRecoveryRestoreMock.mockRejectedValue(new Error('The review store exploded.'));
+    renderDialog();
+    const rows = await screen.findAllByTestId('nvram-recovery-row');
+
+    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review pre-change' }));
     const alert = await screen.findByTestId('nvram-restore-review-error');
-    expect(alert.textContent).toContain('The node is running.');
+    expect(alert.textContent).toContain('The review store exploded.');
     expect(restoreNvramRecoveryPointMock).not.toHaveBeenCalled();
     // The history data is preserved: going back shows the untouched list.
     await fireEvent.click(screen.getByTestId('nvram-review-back'));
     expect(screen.getAllByTestId('nvram-recovery-row')).toHaveLength(3);
     expect(listNvramRecoveryPointsMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('an acknowledgement re-fetch failure keeps the loaded review and offers a retry', async () => {
+    listNvramRecoveryPointsMock.mockResolvedValue(history());
+    reviewNvramRecoveryRestoreMock.mockResolvedValueOnce(review({ review_digest: '11'.repeat(32) }));
+    renderDialog();
+    const rows = await screen.findAllByTestId('nvram-recovery-row');
+    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review pre-change' }));
+    await screen.findByTestId('nvram-restore-review');
+
+    // The re-fetch for the ticked acknowledgement fails…
+    reviewNvramRecoveryRestoreMock.mockRejectedValueOnce(new Error('review store exploded'));
+    await fireEvent.click(screen.getByTestId('nvram-restore-acknowledge'));
+    const alert = await screen.findByTestId('nvram-restore-review-error');
+    expect(alert.textContent).toContain('review store exploded');
+    expect(within(alert).getByRole('button', { name: 'Retry' })).toBeTruthy();
+
+    // …the previously loaded review survives, but its digest does not bind
+    // the ticked acknowledgement, so the restore stays disabled.
+    expect(screen.getByTestId('nvram-review-digest').textContent).toContain('11'.repeat(32));
+    expect(
+      (screen.getByRole('button', { name: 'Select for next Saved boot' }) as HTMLButtonElement)
+        .disabled
+    ).toBe(true);
+
+    // Retrying lands the acknowledged review; the new digest unlocks restore.
+    reviewNvramRecoveryRestoreMock.mockResolvedValueOnce(
+      review({ acknowledged: true, review_digest: '22'.repeat(32) })
+    );
+    await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+    await waitFor(() =>
+      expect(screen.getByTestId('nvram-review-digest').textContent).toContain('22'.repeat(32))
+    );
+    expect(
+      (screen.getByRole('button', { name: 'Select for next Saved boot' }) as HTMLButtonElement)
+        .disabled
+    ).toBe(false);
+  });
+
+  it('prunes comparison selections to points still present and valid after a reload', async () => {
+    listNvramRecoveryPointsMock.mockResolvedValueOnce(history());
+    const remaining = [
+      point({ name: POINT_C, label: 'current', active: true }),
+      point({ name: POINT_B, label: 'pre-change', valid: false })
+    ];
+    listNvramRecoveryPointsMock.mockResolvedValue(remaining);
+    deleteNvramRecoveryPointMock.mockResolvedValue(undefined);
+    renderDialog();
+    const rows = await screen.findAllByTestId('nvram-recovery-row');
+
+    // Select A (oldest) and B, then delete A: the reload must drop A.
+    await fireEvent.click(screen.getAllByRole('checkbox')[2]);
+    await fireEvent.click(screen.getAllByRole('checkbox')[1]);
+    await fireEvent.click(within(rows[2]).getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(within(rows[2]).getByRole('button', { name: 'Delete permanently' }));
+    await waitFor(() => expect(listNvramRecoveryPointsMock).toHaveBeenCalledTimes(2));
+
+    // B came back invalid and A is gone: nothing stale can be compared.
+    const boxes = screen.getAllByRole('checkbox') as HTMLInputElement[];
+    expect(boxes).toHaveLength(1);
+    expect(boxes.filter((box) => box.checked)).toHaveLength(0);
+    expect(
+      (screen.getByRole('button', { name: 'Compare' }) as HTMLButtonElement).disabled
+    ).toBe(true);
+    expect(screen.queryByTestId('nvram-compare-result')).toBeNull();
+    expect(compareNvramRecoveryPointsMock).not.toHaveBeenCalled();
+  });
+
+  it('names each compare checkbox and review button for its point', async () => {
+    listNvramRecoveryPointsMock.mockResolvedValue([
+      ...history(),
+      point({ name: '20261222T080000Z-unlabeled.tar', label: null })
+    ]);
+    renderDialog();
+    await screen.findAllByTestId('nvram-recovery-row');
+
+    expect(screen.getByRole('checkbox', { name: 'Compare current' })).toBeTruthy();
+    expect(screen.getByRole('checkbox', { name: 'Compare pre-change' })).toBeTruthy();
+    expect(screen.getByRole('checkbox', { name: 'Compare oldest' })).toBeTruthy();
+    // No label: the point's own name is the accessible name.
+    expect(
+      screen.getByRole('checkbox', { name: 'Compare 20261222T080000Z-unlabeled.tar' })
+    ).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Review current' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Review pre-change' })).toBeTruthy();
+    expect(
+      screen.getByRole('button', { name: 'Review 20261222T080000Z-unlabeled.tar' })
+    ).toBeTruthy();
   });
 
   it('stale or unacknowledged refusals surface the server reason without touching the history', async () => {
@@ -594,7 +721,7 @@ describe('NvramRecoveryDialog compare and restore (#796 task 16)', () => {
     );
     renderDialog();
     const rows = await screen.findAllByTestId('nvram-recovery-row');
-    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review' }));
+    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review pre-change' }));
     await screen.findByTestId('nvram-restore-review');
 
     const stale = Object.assign(new Error('The reviewed state is stale; run the review again.'), {
@@ -618,7 +745,7 @@ describe('NvramRecoveryDialog compare and restore (#796 task 16)', () => {
     );
     render(NvramRecoveryDialogHarness, { props: NODE });
     const rows = await screen.findAllByTestId('nvram-recovery-row');
-    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review' }));
+    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review pre-change' }));
     await screen.findByTestId('nvram-restore-review');
 
     restoreNvramRecoveryPointMock.mockResolvedValue({
