@@ -2615,31 +2615,65 @@ def test_local_service_unsupported_node_types_fail_clearly(iol_service_env, node
         fx.service.capture_iol_snapshot(fx.lab_data, 7)
 
 
-def test_local_service_remote_history_fails_explicitly(iol_service_env, monkeypatch):
+def test_local_service_remote_history_routes_through_the_cluster(iol_service_env, monkeypatch):
+    """A placed node's history executes on its host; the service forwards the
+    exact arguments and returns the remote results untouched."""
     fx = iol_service_env
     first = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "a")
+    calls = []
+
+    class FakeCluster:
+        def nvram_recovery_operation(self, lab_data, entry, action, **kwargs):
+            calls.append((action, dict(kwargs)))
+            if action == "list":
+                return {"points": [{"name": "remote.tar"}]}
+            if action == "capture":
+                return {"name": "remote.tar"}
+            if action == "compare":
+                return {"components": []}
+            if action == "review":
+                return {"review_digest": "f" * 64}
+            if action == "restore":
+                return {"outcome": "selected"}
+            return {"deleted": kwargs["name"]}
+
+        def open_nvram_recovery_point(self, lab_data, entry, name):
+            calls.append(("open", {"name": name}))
+            return io.BytesIO(b"remote-archive"), f"node-7-nvram-recovery-{name}"
+
     monkeypatch.setattr(
         NodeRuntimeService,
         "_routed",
         lambda self, lab_data, node_id: {"host_id": "host-1"},
     )
+    monkeypatch.setattr(fx.service, "_cluster", lambda: FakeCluster())
 
-    calls = [
-        lambda: fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "b"),
-        lambda: fx.service.list_nvram_recovery_points(fx.lab_data, 7),
-        lambda: fx.service.open_nvram_recovery_point(fx.lab_data, 7, first["name"]),
-        lambda: fx.service.delete_nvram_recovery_point(fx.lab_data, 7, first["name"]),
-        lambda: fx.service.compare_nvram_recovery_points(
-            fx.lab_data, 7, first["name"], first["name"]
-        ),
-        lambda: fx.service.review_nvram_recovery_restore(fx.lab_data, 7, first["name"]),
-        lambda: fx.service.restore_nvram_recovery_point(
-            fx.lab_data, 7, first["name"], "digest"
-        ),
+    assert fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "b") == {"name": "remote.tar"}
+    assert fx.service.list_nvram_recovery_points(fx.lab_data, 7) == [{"name": "remote.tar"}]
+    handle, filename = fx.service.open_nvram_recovery_point(fx.lab_data, 7, first["name"])
+    with handle:
+        assert handle.read() == b"remote-archive"
+    assert filename == f"node-7-nvram-recovery-{first['name']}"
+    assert fx.service.delete_nvram_recovery_point(fx.lab_data, 7, first["name"]) is None
+    assert fx.service.compare_nvram_recovery_points(fx.lab_data, 7, "l", "r") == {"components": []}
+    assert fx.service.review_nvram_recovery_restore(fx.lab_data, 7, first["name"]) == {
+        "review_digest": "f" * 64
+    }
+    assert fx.service.restore_nvram_recovery_point(fx.lab_data, 7, first["name"], "f" * 64) == {
+        "outcome": "selected"
+    }
+
+    assert calls == [
+        ("capture", {"label": "b"}),
+        ("list", {}),
+        ("open", {"name": first["name"]}),
+        ("delete", {"name": first["name"]}),
+        ("compare", {"left": "l", "right": "r"}),
+        ("review", {"name": first["name"], "acknowledge_mismatch": False}),
+        ("restore", {
+            "name": first["name"], "review_digest": "f" * 64, "acknowledge_mismatch": False,
+        }),
     ]
-    for call in calls:
-        with pytest.raises(NvramRecoveryError, match="remote"):
-            call()
 
 
 def test_local_service_dynamips_capture_review_restore_open_delete(saved_dyn_runtime):

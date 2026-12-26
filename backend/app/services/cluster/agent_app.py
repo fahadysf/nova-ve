@@ -80,13 +80,31 @@ def create_agent_app(core: AgentCore, host_id: str) -> FastAPI:
         handle = core.open_config_backup(body["lab"], int(body["node_id"]), str(body["name"]))
         return _tar_stream(handle)
 
-    def _tar_stream(handle) -> StreamingResponse:
+    @router.post("/nvram-recovery/{lab_id}/{node_id}")
+    def nvram_recovery_operation(lab_id: str, node_id: int, body: dict[str, Any]):
+        # Metadata only: the archive bytes move exclusively over the
+        # download route, never inside an operation response.
+        return core.nvram_recovery_operation(lab_id, int(node_id), body)
+
+    @router.post("/nvram-recovery/{lab_id}/{node_id}/download")
+    def nvram_recovery_download(lab_id: str, node_id: int, body: dict[str, Any]):
+        if set(body) - {"name"}:
+            raise ClusterError("invalid_request", "Unknown field.", status=400)
+        handle, filename = core.open_nvram_recovery_point(
+            lab_id, int(node_id), str(body.get("name") or "")
+        )
+        return _tar_stream(handle, filename)
+
+    def _tar_stream(handle, filename: str | None = None) -> StreamingResponse:
         def stream() -> Iterator[bytes]:
             with handle:
                 while chunk := handle.read(1 << 20):
                     yield chunk
 
-        return StreamingResponse(stream(), media_type="application/x-tar")
+        headers = (
+            {"Content-Disposition": f'attachment; filename="{filename}"'} if filename else None
+        )
+        return StreamingResponse(stream(), media_type="application/x-tar", headers=headers)
 
     @router.post("/capture")
     async def capture(body: dict[str, Any], request: Request):

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import ssl
 import tempfile
 import time
@@ -26,8 +27,35 @@ CAPTURE_MAX_BYTES = 16 * 1024 * 1024
 _CAPTURE_DEFAULT_BYTES = 8 * 1024 * 1024
 _CAPTURE_MAX_DURATION_S = 60
 _MAX_ERROR_BYTES = 64 * 1024
+# A recovery archive is verified on the host at MAX_ARCHIVE_BYTES; the stream
+# answers with a small slack so a tampered or broken host cannot make the
+# controller spool an unbounded download.
+_NVRAM_STREAM_MAX_BYTES = 100 * 1024 * 1024 + (1 << 20)
 
 Progress = Callable[[int, int], None]
+
+
+def _nvram_operation_body(
+    action: str,
+    *,
+    name: str | None = None,
+    label: str | None = None,
+    left: str | None = None,
+    right: str | None = None,
+    review_digest: str | None = None,
+    acknowledge_mismatch: bool = False,
+) -> dict[str, Any]:
+    """Exactly the fields the agent accepts; unset options stay absent."""
+    body: dict[str, Any] = {"action": action}
+    for key, value in (
+        ("name", name), ("label", label), ("left", left),
+        ("right", right), ("review_digest", review_digest),
+    ):
+        if value is not None:
+            body[key] = value
+    if acknowledge_mismatch:
+        body["acknowledge_mismatch"] = True
+    return body
 
 
 def _counted(handle: BinaryIO, report: Callable[[int], None]):
@@ -51,6 +79,19 @@ class LocalAgent:
         self.open_config_snapshot = core.open_config_snapshot
         self.resolve_image = core.resolve_image
         self.capture = core.capture
+
+    def nvram_recovery_operation(
+        self, lab: dict[str, Any], entry: dict[str, Any], action: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        body = _nvram_operation_body(action, **kwargs)
+        return self.core.nvram_recovery_operation(entry["lab_id"], int(entry["node_id"]), body)
+
+    def open_nvram_recovery_point(
+        self, lab: dict[str, Any], entry: dict[str, Any], name: str
+    ) -> tuple[BinaryIO, str]:
+        return self.core.open_nvram_recovery_point(
+            entry["lab_id"], int(entry["node_id"]), name
+        )
 
     def sync_artifacts(self, entries: list[dict[str, Any]], progress: Progress | None = None) -> int:
         return 0
@@ -118,9 +159,35 @@ class RemoteAgent:
             "/config-backup", {"lab": lab, "node_id": node_id, "name": name}
         )
 
-    def _stream_binary(self, path: str, body: dict[str, Any]) -> BinaryIO:
+    def nvram_recovery_operation(
+        self, lab: dict[str, Any], entry: dict[str, Any], action: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        body = _nvram_operation_body(action, **kwargs)
+        return self._request(
+            "POST", f"/nvram-recovery/{entry['lab_id']}/{int(entry['node_id'])}",
+            json=body, timeout=120,
+        ).json()
+
+    def open_nvram_recovery_point(
+        self, lab: dict[str, Any], entry: dict[str, Any], name: str
+    ) -> tuple[BinaryIO, str]:
+        handle, headers = self._stream_binary(
+            f"/nvram-recovery/{entry['lab_id']}/{int(entry['node_id'])}/download",
+            {"name": name}, with_headers=True, limit=_NVRAM_STREAM_MAX_BYTES,
+        )
+        filename = _filename_from_disposition(
+            headers.get("content-disposition"),
+            f"node-{int(entry['node_id'])}-nvram-recovery-{name}",
+        )
+        return handle, filename
+
+    def _stream_binary(
+        self, path: str, body: dict[str, Any], *, with_headers: bool = False,
+        limit: int | None = None,
+    ) -> BinaryIO | tuple[BinaryIO, dict[str, str]]:
         # Spooled to disk as it arrives, never held in memory.
         handle = tempfile.TemporaryFile()
+        received = 0
         try:
             with httpx.Client(verify=self.context, timeout=httpx.Timeout(600, connect=5),
                               trust_env=False) as client, client.stream(
@@ -135,7 +202,14 @@ class RemoteAgent:
                         if len(error_body) > _MAX_ERROR_BYTES:
                             break
                     raise self._refusal(response.status_code, error_body)
+                headers = dict(response.headers)
                 for chunk in response.iter_bytes():
+                    received += len(chunk)
+                    if limit is not None and received > limit:
+                        raise ClusterError(
+                            "stream_too_large", "The compute host sent more data than allowed.",
+                            status=502,
+                        )
                     handle.write(chunk)
         except (httpx.HTTPError, OSError) as exc:
             handle.close()
@@ -144,6 +218,8 @@ class RemoteAgent:
             handle.close()
             raise
         handle.seek(0)
+        if with_headers:
+            return handle, headers
         return handle
 
     @staticmethod
@@ -241,3 +317,12 @@ class RemoteAgent:
     def network(self, action: str, intent: dict[str, Any], *, release: bool = False) -> dict[str, Any]:
         body = {"intent": intent, "release": release}
         return self._request("POST", f"/networks/{action}", json=body, timeout=120).json()
+
+
+def _filename_from_disposition(disposition: str | None, planned: str) -> str:
+    """The filename the host planned, else the caller's planned name."""
+    if disposition:
+        match = re.search(r'filename="([^"]+)"', disposition)
+        if match:
+            return match.group(1)
+    return planned

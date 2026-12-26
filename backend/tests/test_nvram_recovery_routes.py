@@ -10,6 +10,7 @@ dependency overridden — no appliance, hypervisor or host tool is required.
 
 import asyncio
 import json
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,7 +21,7 @@ from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 
 from app.routers import lab_nvram_recovery, labs
-from app.services.node_runtime_service import NodeRuntimeService
+from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 from app.services.runtime.iol import IolLauncher
 
 
@@ -729,3 +730,204 @@ async def test_token_restore_with_digest_is_still_refused_without_executing(
     assert response.json()["reason"] == "approval_required"
     listed = nvram_runtime.service.list_nvram_recovery_points(nvram_runtime.lab_data, 7)
     assert listed[0]["name"] == point
+
+
+# ---------------------------------------------------------------------------
+# Cluster execution: recovery history runs on the placed compute host (#796,
+# task 11). The remote host is a real AgentCore over its own data tree behind
+# the service's cluster hooks — hermetic, no HTTP.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def remote_nvram_host(nvram_runtime, tmp_path, monkeypatch):
+    """The node's placed compute host, plus the recorded controller-side calls."""
+    from contextlib import contextmanager
+
+    from app.services.cluster.agent_core import AgentCore
+
+    agent_settings = SimpleNamespace(
+        LABS_DIR=tmp_path / "agent-labs",
+        IMAGES_DIR=tmp_path / "agent-images",
+        TMP_DIR=tmp_path / "agent-runtime",
+        DOCKER_HOST="unix:///unused",
+    )
+    for directory in (agent_settings.LABS_DIR, agent_settings.IMAGES_DIR, agent_settings.TMP_DIR):
+        directory.mkdir()
+    lab_id = nvram_runtime.lab_data["id"]
+    (agent_settings.LABS_DIR / f"{lab_id}.json").write_text(
+        json.dumps(nvram_runtime.lab_data), encoding="utf-8"
+    )
+    agent_work = agent_settings.TMP_DIR / lab_id / "7"
+    agent_work.mkdir(parents=True)
+    agent_native = agent_work / nvram_runtime.native_path.name
+    agent_native.write_bytes(b"initial-config")
+
+    core = AgentCore(mirror_labs=True)
+    entry = {
+        "lab_id": lab_id, "node_id": 7, "state": "stopped",
+        "host_id": "host-b", "data_host_id": "host-b", "revision": 0,
+    }
+    calls = []
+    # The node lock is a re-entrant RLock, so observe the controller service's
+    # own lifecycle-lock entries instead of probing the lock.
+    lock_depth = {"value": 0}
+    real_lifecycle_lock = NodeRuntimeService._node_lifecycle_lock
+
+    @contextmanager
+    def tracked_lifecycle_lock(lab, node):
+        with real_lifecycle_lock(lab, node):
+            lock_depth["value"] += 1
+            try:
+                yield
+            finally:
+                lock_depth["value"] -= 1
+
+    monkeypatch.setattr(
+        nvram_runtime.service, "_node_lifecycle_lock", tracked_lifecycle_lock
+    )
+
+    def lock_held():
+        return lock_depth["value"] > 0
+
+    def swap(settings):
+        monkeypatch.setattr("app.services.node_runtime_service.get_settings", lambda: settings)
+        monkeypatch.setattr("app.services.cluster.agent_core.get_settings", lambda: settings)
+
+    class FakeCluster:
+        """The registry boundary: what the service expects cluster_registry to be."""
+
+        def nvram_recovery_operation(self, lab_data, entry, action, **kwargs):
+            calls.append({"action": action, "kwargs": dict(kwargs), "lock_held": lock_held()})
+            swap(agent_settings)
+            try:
+                body = {"action": action}
+                body.update({k: v for k, v in kwargs.items() if v is not None and v is not False})
+                return core.nvram_recovery_operation(lab_id, 7, body)
+            finally:
+                swap(nvram_runtime.settings)
+
+        def open_nvram_recovery_point(self, lab_data, entry, name):
+            calls.append({"action": "open", "kwargs": {"name": name}, "lock_held": lock_held()})
+            swap(agent_settings)
+            try:
+                return core.open_nvram_recovery_point(lab_id, 7, name)
+            finally:
+                swap(nvram_runtime.settings)
+
+    monkeypatch.setattr(nvram_runtime.service, "_routed", lambda lab_data, node_id: dict(entry))
+    monkeypatch.setattr(nvram_runtime.service, "_cluster", lambda: FakeCluster())
+    yield SimpleNamespace(
+        agent_native=agent_native,
+        agent_work=agent_work,
+        calls=calls,
+        lab_data=nvram_runtime.lab_data,
+        lock_held=lock_held,
+        service=nvram_runtime.service,
+        work_dir=nvram_runtime.work_dir,
+    )
+
+
+def _tar_payload(handle) -> bytes:
+    with tarfile.open(fileobj=handle, mode="r:") as archive:
+        member = next(m for m in archive.getmembers() if m.name != "manifest.json")
+        return archive.extractfile(member).read()
+
+
+def test_remote_capture_list_compare_review_restore_open_delete_round_trip(remote_nvram_host):
+    fx = remote_nvram_host
+    service, lab_data = fx.service, fx.lab_data
+
+    captured = service.capture_nvram_recovery_point(lab_data, 7, "remote")
+    points = service.list_nvram_recovery_points(lab_data, 7)
+    assert points[0]["name"] == captured["name"]
+
+    review = service.review_nvram_recovery_restore(lab_data, 7, captured["name"])
+    result = service.restore_nvram_recovery_point(
+        lab_data, 7, captured["name"], review["review_digest"]
+    )
+    assert result["outcome"] == "already_selected"
+
+    fx.agent_native.write_bytes(b"other-config")
+    other = service.capture_nvram_recovery_point(lab_data, 7, "other")
+    comparison = service.compare_nvram_recovery_points(
+        lab_data, 7, captured["name"], other["name"]
+    )
+    assert any(item["status"] == "changed" for item in comparison["components"])
+
+    handle, filename = service.open_nvram_recovery_point(lab_data, 7, captured["name"])
+    assert filename == f"node-7-nvram-recovery-{captured['name']}"
+    assert not handle.closed
+    with handle:
+        assert _tar_payload(handle) == b"initial-config"
+    assert handle.closed
+
+    service.delete_nvram_recovery_point(lab_data, 7, captured["name"])
+    assert [point["name"] for point in service.list_nvram_recovery_points(lab_data, 7)] == [
+        other["name"]
+    ]
+
+    assert [(call["action"], call["lock_held"]) for call in fx.calls] == [
+        ("capture", True), ("list", True), ("review", True), ("restore", True),
+        ("capture", True), ("compare", True), ("open", True), ("delete", True), ("list", True),
+    ]
+    assert [call["kwargs"].get("label") for call in fx.calls if call["action"] == "capture"] == [
+        "remote", "other"
+    ]
+    restore = next(call for call in fx.calls if call["action"] == "restore")
+    assert restore["kwargs"] == {
+        "name": captured["name"], "review_digest": review["review_digest"],
+        "acknowledge_mismatch": False,
+    }
+    review_call = next(call for call in fx.calls if call["action"] == "review")
+    assert review_call["kwargs"] == {
+        "name": captured["name"], "acknowledge_mismatch": False,
+    }
+    compare = next(call for call in fx.calls if call["action"] == "compare")
+    assert compare["kwargs"] == {"left": captured["name"], "right": other["name"]}
+
+    # The controller's own work dir was never touched: everything ran on the
+    # placed host, which published versioned points (no legacy tar).
+    assert not (fx.work_dir / "nvram-recovery").exists()
+    assert not (fx.agent_work / "iol-snapshot.tar").exists()
+    assert (fx.agent_work / "nvram-recovery").is_dir()
+
+
+def test_remote_open_releases_the_controller_lock_before_reading(remote_nvram_host):
+    fx = remote_nvram_host
+    captured = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "remote")
+
+    handle, _ = fx.service.open_nvram_recovery_point(fx.lab_data, 7, captured["name"])
+    assert not fx.lock_held(), "the controller lifecycle lock is held while the caller streams"
+    with handle:
+        assert _tar_payload(handle) == b"initial-config"
+
+
+def test_remote_refusals_keep_the_original_cluster_error_as_cause(
+    remote_nvram_host, monkeypatch
+):
+    from app.services.cluster.protocol import ClusterError
+
+    fx = remote_nvram_host
+    stale = ClusterError(
+        "stale_review", "The reviewed state is stale; run the review again.", status=409
+    )
+
+    class RefusingCluster:
+        def nvram_recovery_operation(self, lab_data, entry, action, **kwargs):
+            raise stale
+
+        def open_nvram_recovery_point(self, lab_data, entry, name):
+            raise stale
+
+    monkeypatch.setattr(fx.service, "_cluster", lambda: RefusingCluster())
+
+    with pytest.raises(NodeRuntimeError) as caught:
+        fx.service.restore_nvram_recovery_point(fx.lab_data, 7, "a" * 20, "ab" * 32)
+    assert caught.value.__cause__ is stale
+    assert caught.value.__cause__.reason == "stale_review"
+    assert caught.value.__cause__.status == 409
+
+    with pytest.raises(NodeRuntimeError) as caught:
+        fx.service.open_nvram_recovery_point(fx.lab_data, 7, "20260101T000000Z.tar")
+    assert caught.value.__cause__ is stale

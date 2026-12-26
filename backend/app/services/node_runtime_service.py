@@ -2255,19 +2255,16 @@ class NodeRuntimeService:
         except (TypeError, ValueError):
             return 0
 
-    def _remote_nvram_history_refused(self, lab_data: dict[str, Any], node_id: int) -> None:
-        if self._routed(lab_data, node_id) is not None:
-            raise NvramRecoveryError(
-                "remote_unsupported",
-                "NVRAM recovery history for remotely hosted nodes is not available yet.",
-                status=409,
-            )
-
     def capture_nvram_recovery_point(
         self, lab_data: dict[str, Any], node_id: int, label: str | None = None
     ) -> dict[str, Any]:
         lab_id = self._lab_id(lab_data)
-        self._remote_nvram_history_refused(lab_data, node_id)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                return self._cluster().nvram_recovery_operation(
+                    lab_data, entry, "capture", label=label
+                )
         with self._node_lifecycle_lock(lab_id, node_id):
             engine = self._local_nvram_engine(
                 lab_data, node_id, require_stopped=True, write_source=True
@@ -2276,7 +2273,11 @@ class NodeRuntimeService:
 
     def list_nvram_recovery_points(self, lab_data: dict[str, Any], node_id: int) -> list[dict[str, Any]]:
         lab_id = self._lab_id(lab_data)
-        self._remote_nvram_history_refused(lab_data, node_id)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                result = self._cluster().nvram_recovery_operation(lab_data, entry, "list")
+            return result["points"]
         with self._node_lifecycle_lock(lab_id, node_id):
             return self._local_nvram_engine(lab_data, node_id).list()
 
@@ -2284,7 +2285,12 @@ class NodeRuntimeService:
         self, lab_data: dict[str, Any], node_id: int, name: str
     ) -> tuple[BinaryIO, str]:
         lab_id = self._lab_id(lab_data)
-        self._remote_nvram_history_refused(lab_data, node_id)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            # The agent spools the bounded stream before answering, so the
+            # lock is released before the caller reads a single byte.
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                return self._cluster().open_nvram_recovery_point(lab_data, entry, name)
         with self._node_lifecycle_lock(lab_id, node_id):
             opened = self._local_nvram_engine(lab_data, node_id).open(name)
         # Engine opens return the verified point wrapper; hand the caller the
@@ -2293,7 +2299,11 @@ class NodeRuntimeService:
 
     def delete_nvram_recovery_point(self, lab_data: dict[str, Any], node_id: int, name: str) -> None:
         lab_id = self._lab_id(lab_data)
-        self._remote_nvram_history_refused(lab_data, node_id)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                self._cluster().nvram_recovery_operation(lab_data, entry, "delete", name=name)
+            return
         with self._node_lifecycle_lock(lab_id, node_id):
             self._local_nvram_engine(lab_data, node_id).delete(name)
 
@@ -2301,7 +2311,12 @@ class NodeRuntimeService:
         self, lab_data: dict[str, Any], node_id: int, left: str, right: str
     ) -> dict[str, Any]:
         lab_id = self._lab_id(lab_data)
-        self._remote_nvram_history_refused(lab_data, node_id)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                return self._cluster().nvram_recovery_operation(
+                    lab_data, entry, "compare", left=left, right=right
+                )
         with self._node_lifecycle_lock(lab_id, node_id):
             return self._local_nvram_engine(lab_data, node_id).compare(left, right)
 
@@ -2309,7 +2324,13 @@ class NodeRuntimeService:
         self, lab_data: dict[str, Any], node_id: int, name: str, acknowledge_mismatch: bool = False
     ) -> dict[str, Any]:
         lab_id = self._lab_id(lab_data)
-        self._remote_nvram_history_refused(lab_data, node_id)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                return self._cluster().nvram_recovery_operation(
+                    lab_data, entry, "review", name=name,
+                    acknowledge_mismatch=acknowledge_mismatch,
+                )
         with self._node_lifecycle_lock(lab_id, node_id):
             engine = self._local_nvram_engine(lab_data, node_id, require_stopped=True)
             return engine.review(name, acknowledge_mismatch=acknowledge_mismatch)
@@ -2323,7 +2344,13 @@ class NodeRuntimeService:
         acknowledge_mismatch: bool = False,
     ) -> dict[str, Any]:
         lab_id = self._lab_id(lab_data)
-        self._remote_nvram_history_refused(lab_data, node_id)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                return self._cluster().nvram_recovery_operation(
+                    lab_data, entry, "restore", name=name, review_digest=review_digest,
+                    acknowledge_mismatch=acknowledge_mismatch,
+                )
         with self._node_lifecycle_lock(lab_id, node_id):
             engine = self._local_nvram_engine(lab_data, node_id, require_stopped=True)
             return engine.restore(
