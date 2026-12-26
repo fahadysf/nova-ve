@@ -438,10 +438,7 @@ def test_remote_iol_without_snapshot_exports_and_agent_errors_propagate(bundle_e
 
     class FakeRegistry:
         def nvram_recovery_operation(self, lab_data, entry, action, **kwargs):
-            raise ClusterError("runtime_error", "No recovery history", status=400)
-
-        def open_nvram_recovery_point(self, lab_data, entry, name):
-            raise ClusterError("runtime_error", "No recovery history", status=400)
+            return {"points": []}  # healthy node without a recovery store
 
         def open_iol_snapshot(self, lab_data, entry):
             raise ClusterError("runtime_error", "No valid IOL snapshot", status=400)

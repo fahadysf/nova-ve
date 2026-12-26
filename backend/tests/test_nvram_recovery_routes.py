@@ -25,7 +25,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app.routers import lab_config_restore_approvals as restore_approvals
 from app.routers import lab_nvram_recovery, labs
-from app.services.lab_bundle import export_lab_bundle
+from app.services.lab_bundle import LabBundleError, export_lab_bundle
 from app.services.node_nvram_recovery import NvramRecoveryEngine
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 from app.services.runtime.iol import IolLauncher
@@ -2227,3 +2227,88 @@ def test_bundle_export_remote_node_streams_full_history_through_agent(remote_nvr
         assert actions.count("open") == 2
     finally:
         archive_path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Export refuses to drop history: invalid points and unreadable stores (#796)
+# ---------------------------------------------------------------------------
+
+
+def test_bundle_export_fails_when_a_listed_point_is_invalid(nvram_runtime):
+    fx = nvram_runtime
+    fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "one")
+    fx.native_path.write_bytes(b"changed-config")
+    fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "two")
+    store = NvramRecoveryStore(fx.work_dir)
+    summaries = store.list()
+    corrupt = next(item["name"] for item in summaries if not item["active"])
+    (store.points / corrupt).write_bytes(b"garbage")
+
+    with pytest.raises(LabBundleError) as excinfo:
+        _export_sample_bundle(fx.service, fx.lab_data, fx.settings.LABS_DIR)
+    assert corrupt in str(excinfo.value)
+    assert "not exportable" in str(excinfo.value)
+
+
+def test_bundle_export_fails_on_corrupt_active_pointer(nvram_runtime):
+    fx = nvram_runtime
+    fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "one")
+    (fx.work_dir / "nvram-recovery" / "active.json").write_bytes(b"{broken")
+
+    with pytest.raises(LabBundleError, match="Could not read node 7's NVRAM recovery history"):
+        _export_sample_bundle(fx.service, fx.lab_data, fx.settings.LABS_DIR)
+
+
+def test_bundle_export_healthy_no_store_keeps_legacy_only_shape(nvram_runtime):
+    fx = nvram_runtime
+    assert not (fx.work_dir / "nvram-recovery").exists()
+    _write_legacy_iol_snapshot(fx)
+
+    archive_path, manifest = _export_sample_bundle(fx.service, fx.lab_data, fx.settings.LABS_DIR)
+    try:
+        kinds = sorted(item["kind"] for item in manifest["artifacts"])
+        assert kinds == ["iol-snapshot"]
+        entry = manifest["artifacts"][0]
+        assert entry["member"] == "artifacts/7/iol-snapshot.tar"
+    finally:
+        archive_path.unlink(missing_ok=True)
+
+
+def test_bundle_export_remote_history_failure_propagates(remote_nvram_host, monkeypatch):
+    from app.services.cluster.protocol import ClusterError
+
+    fx = remote_nvram_host
+
+    def refusing_list(lab_data, entry, action, **kwargs):
+        raise ClusterError(
+            "invalid_selection", "The active NVRAM recovery selection is invalid.", status=400
+        )
+
+    monkeypatch.setattr(fx.cluster, "nvram_recovery_operation", refusing_list)
+    with pytest.raises(ClusterError, match="invalid"):
+        _export_sample_bundle(fx.service, fx.lab_data, fx.settings.LABS_DIR)
+
+
+def test_bundle_export_remote_invalid_point_summary_fails(remote_nvram_host, monkeypatch):
+    fx = remote_nvram_host
+
+    def invalid_list(lab_data, entry, action, **kwargs):
+        return {"points": [{
+            "name": "20260101T000000Z-broken.tar",
+            "valid": False,
+            "active": False,
+            "error": "unreadable archive",
+        }]}
+
+    monkeypatch.setattr(fx.cluster, "nvram_recovery_operation", invalid_list)
+    with pytest.raises(LabBundleError) as excinfo:
+        _export_sample_bundle(fx.service, fx.lab_data, fx.settings.LABS_DIR)
+    assert "20260101T000000Z-broken.tar" in str(excinfo.value)
+
+
+def test_bundle_export_fails_on_regular_file_store_root(nvram_runtime):
+    fx = nvram_runtime
+    (fx.work_dir / "nvram-recovery").write_bytes(b"junk-not-a-store")
+
+    with pytest.raises(LabBundleError, match="recovery store is unreadable"):
+        _export_sample_bundle(fx.service, fx.lab_data, fx.settings.LABS_DIR)

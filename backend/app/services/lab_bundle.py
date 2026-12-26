@@ -223,6 +223,7 @@ def _collect_nvram_recovery_artifacts(
     node_id: int,
     node: dict[str, Any],
     entry: dict[str, Any] | None,
+    lab_id: str,
 ) -> list[_Artifact]:
     """Every non-synthetic versioned NVRAM recovery point of one node.
 
@@ -230,43 +231,62 @@ def _collect_nvram_recovery_artifacts(
     remote-placed nodes), preserving the verified archive bytes exactly. The
     active selection carries ``meta={"active": True}``; the synthetic legacy
     fallback entry the engine lists without a pointer is never bundled.
+
+    Export fails rather than silently dropping history: an invalid listed
+    point, an unreadable store, or a remote history error all refuse the
+    bundle. Only a node that genuinely has no recovery store (and healthy
+    remote nodes, which list an empty history naturally) falls back to the
+    legacy artifact shape.
     """
     from app.services.node_runtime_service import NodeRuntimeError
 
     if entry is not None:
-        from app.services.cluster.protocol import ClusterError
-
-        try:
-            result = service._cluster().nvram_recovery_operation(lab_data, entry, "list")
-        except ClusterError as exc:
-            if exc.status != 400:
-                raise
-            return []
-        summaries = result.get("points") if isinstance(result, dict) else None
-        if not isinstance(summaries, list):
-            return []
+        # List errors propagate unchanged: the agent answers 400 only for
+        # genuine refusals, and a healthy node without a store lists [].
+        result = service._cluster().nvram_recovery_operation(lab_data, entry, "list")
+        if not isinstance(result, dict) or not isinstance(result.get("points"), list):
+            raise LabBundleError(f"Node {node_id} returned an invalid NVRAM recovery history.")
+        summaries = result["points"]
 
         def open_point(name: str) -> BinaryIO:
             handle, _ = service._cluster().open_nvram_recovery_point(lab_data, entry, name)
             return handle
     else:
+        store = NvramRecoveryStore(service._work_dir(lab_id, node_id))
+        # Any existing root (directory, regular file, or symlink) counts as a
+        # store: a junk file must fail loudly, not fall back to legacy-only.
+        if not store.root.exists() and not store.root.is_symlink():
+            return []
+        if not store.root.is_dir():
+            raise LabBundleError(
+                f"Node {node_id}'s NVRAM recovery store is unreadable: the store root is not a directory."
+            )
         try:
             summaries = service.list_nvram_recovery_points(lab_data, node_id)
-        except (NvramRecoveryError, NodeRuntimeError):
-            return []
+        except (NvramRecoveryError, NodeRuntimeError) as exc:
+            raise LabBundleError(
+                f"Could not read node {node_id}'s NVRAM recovery history: {exc}"
+            ) from exc
 
         def open_point(name: str) -> BinaryIO:
-            handle, _ = service.open_nvram_recovery_point(lab_data, node_id, name)
+            try:
+                handle, _ = service.open_nvram_recovery_point(lab_data, node_id, name)
+            except (NvramRecoveryError, NodeRuntimeError) as exc:
+                raise LabBundleError(
+                    f"Could not read NVRAM recovery point {name} of node {node_id}: {exc}"
+                ) from exc
             return handle
 
     artifacts: list[_Artifact] = []
     for summary in summaries:
-        if (
-            not isinstance(summary, dict)
-            or summary.get("legacy") is not False
-            or summary.get("valid") is not True
-            or not isinstance(summary.get("name"), str)
-        ):
+        if not isinstance(summary, dict) or not isinstance(summary.get("name"), str):
+            raise LabBundleError(f"Node {node_id} returned an invalid NVRAM recovery point summary.")
+        if summary.get("valid") is not True:
+            raise LabBundleError(
+                f"NVRAM recovery point {summary['name']} of node {node_id} is not exportable: "
+                f"{summary.get('error') or 'unreadable archive'}."
+            )
+        if summary.get("legacy") is not False:
             continue
         name = summary["name"]
         with open_point(name) as handle:
@@ -293,7 +313,7 @@ def _collect_node_artifacts(
     recovery_points: list[_Artifact] = []
     if node.get("type") in ("iol", "iou", "dynamips"):
         recovery_points = _collect_nvram_recovery_artifacts(
-            service, lab_data, node_id, node, entry
+            service, lab_data, node_id, node, entry, lab_id
         )
         artifacts.extend(recovery_points)
     # Once versioned history exists with an active selection, the ignored
