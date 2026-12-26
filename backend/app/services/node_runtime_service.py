@@ -75,6 +75,7 @@ from app.services.node_config_diff import (
     verified_backup_source,
 )
 from app.services.console_recording import RECORDINGS_FOLDER
+from app.services.runtime.nvram_recovery import NvramRecoveryError
 from app.services.runtime_mutex import RuntimeMutexContention, runtime_mutex
 from app.services.mac_address import is_unicast_mac
 from app.services.cloud_inventory_service import bridge_dhcp_enabled
@@ -2162,79 +2163,41 @@ class NodeRuntimeService:
         self._delete_runtime(lab_id, node_id)
 
     def capture_iol_snapshot(self, lab_data: dict[str, Any], node_id: int) -> None:
-        from app.services.runtime.iol import IolError, IolLauncher
-
         lab_id = self._lab_id(lab_data)
         entry = self._routed(lab_data, node_id)
         if entry is not None:
             with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
                 self._cluster().run_operation("iol_snapshot", lab_data, entry)
             return
-        with self._node_lifecycle_lock(lab_id, node_id):
-            node = self._node_data(lab_data, node_id)
-            if node.get("type") not in ("iol", "iou"):
-                raise NodeRuntimeError("IOL snapshots are available only for IOL/IOU nodes.")
-            runtime = self._runtime_record(
-                lab_id, node_id, include_stopped=True, require_valid=True
-            )
-            if runtime and runtime.get("lab_cleanup_pending"):
-                raise NodeRuntimeError("Retry the pending lab deletion before capturing this node.")
-            if runtime and runtime.get("iol_start_incomplete"):
-                raise NodeRuntimeError(
-                    "A previous IOL launch did not complete. Stop the node to confirm "
-                    "cleanup before capturing a snapshot."
-                )
-            if runtime:
-                self._ensure_iol_capture_stopped(
-                    runtime.get("pid"), runtime.get("pid_create_time")
-                )
-            work_dir = self._work_dir(lab_id, node_id)
-            try:
-                if (
-                    runtime
-                    and runtime.get("kind") == "iol"
-                    and runtime.get("work_dir") is not None
-                ):
-                    source = self._reconcile_iol_runtime_source(work_dir, runtime)
-                else:
-                    source = IolLauncher.read_source(work_dir)
-                self._ensure_iol_capture_stopped(source.pid, source.pid_create_time)
-                IolLauncher.capture_snapshot(work_dir, source)
-            except IolError as exc:
-                raise NodeRuntimeError(str(exc)) from exc
+        node = self._node_data(lab_data, node_id)
+        if node.get("type") not in ("iol", "iou"):
+            raise NodeRuntimeError("IOL snapshots are available only for IOL/IOU nodes.")
+        try:
+            self.capture_nvram_recovery_point(lab_data, node_id)
+        except NvramRecoveryError as exc:
+            raise NodeRuntimeError(str(exc)) from exc
 
     def open_iol_snapshot(self, lab_data: dict[str, Any], node_id: int) -> BinaryIO:
-        from app.services.runtime.iol import IolError, IolLauncher
-
         lab_id = self._lab_id(lab_data)
         entry = self._routed(lab_data, node_id)
         if entry is not None:
             with self._cluster_errors():
                 return self._cluster().open_iol_snapshot(lab_data, entry)
-        with self._node_lifecycle_lock(lab_id, node_id):
-            node = self._node_data(lab_data, node_id)
-            if node.get("type") not in ("iol", "iou"):
-                raise NodeRuntimeError("IOL snapshots are available only for IOL/IOU nodes.")
-            try:
-                handle, _ = IolLauncher.open_snapshot(self._work_dir(lab_id, node_id))
-                return handle
-            except IolError as exc:
-                raise NodeRuntimeError(
-                    "No valid IOL snapshot is available. Capture a snapshot while the node is stopped."
-                ) from exc
+        node = self._node_data(lab_data, node_id)
+        if node.get("type") not in ("iol", "iou"):
+            raise NodeRuntimeError("IOL snapshots are available only for IOL/IOU nodes.")
+        try:
+            with self._node_lifecycle_lock(lab_id, node_id):
+                return self._local_nvram_engine(lab_data, node_id).open_legacy_active()
+        except NvramRecoveryError as exc:
+            raise NodeRuntimeError(
+                "No valid IOL snapshot is available. Capture a snapshot while the node is stopped."
+            ) from exc
 
     # -- node configuration snapshots (#695) ----------------------------
 
     def capture_config_snapshot(self, lab_data: dict[str, Any], node_id: int) -> None:
         """Capture a stopped node's NVRAM snapshot (IOL/IOU or Dynamips)."""
-        from app.services.runtime import dynamips as dynamips_mod
-        from app.services.runtime.dynamips import DynamipsError, DynamipsLauncher
-        from app.services.runtime.dynamips_snapshot import (
-            DynamipsSnapshotError,
-            DynamipsSnapshotStore,
-            DynamipsSource,
-        )
-
         node = self._node_data(lab_data, node_id)
         node_type = node.get("type")
         if node_type in ("iol", "iou"):
@@ -2249,71 +2212,13 @@ class NodeRuntimeService:
             with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
                 self._cluster().run_operation("nvram_snapshot", lab_data, entry)
             return
-        with self._node_lifecycle_lock(lab_id, node_id):
-            runtime = self._runtime_record(lab_id, node_id, include_stopped=True, require_valid=True)
-            if runtime and runtime.get("lab_cleanup_pending"):
-                raise NodeRuntimeError("Retry the pending lab deletion before capturing this node.")
-            work_dir = self._work_dir(lab_id, node_id)
-            launcher = DynamipsLauncher.instance()
-            try:
-                source = DynamipsSnapshotStore.read_source(work_dir)
-                if runtime and runtime.get("vm_name"):
-                    anchor = runtime
-                else:
-                    anchor = self._dynamips_sidecar(
-                        lab_id, node_id, source.vm_name if source else None
-                    )
-                if anchor and anchor.get("vm_name"):
-                    platform = str(anchor["platform"])
-                    vm_name = str(anchor["vm_name"])
-                    vm_id = int(anchor["vm_id"]) if anchor.get("vm_id") is not None else None
-                    workspace = str(anchor.get("workspace") or (source.workspace if source else "."))
-                    port = anchor.get("hypervisor_port")
-                    pid = anchor.get("hypervisor_pid")
-                    if port is not None and launcher.vm_running_state(vm_name, port, pid) is not False:
-                        raise DynamipsSnapshotError("The Dynamips node must be stopped before capturing a snapshot.")
-                elif source is not None:
-                    platform, vm_name, vm_id = source.platform, source.vm_name, source.vm_id
-                    workspace = source.workspace
-                    if (
-                        source.hypervisor_port is not None
-                        and launcher.vm_running_state(vm_name, source.hypervisor_port, source.hypervisor_pid) is not False
-                    ):
-                        raise DynamipsSnapshotError("The Dynamips node must be stopped before capturing a snapshot.")
-                else:
-                    if runtime and launcher.quota_liveness(runtime) is not False:
-                        raise DynamipsSnapshotError("The Dynamips node must be stopped before capturing a snapshot.")
-                    platform = DynamipsLauncher._resolve_platform(self._dynamips_template_for_node(node))
-                    vm_name = DynamipsLauncher._vm_name(lab_id, node_id)
-                    vm_id = None
-                    workspace = "."
-                reconciled = DynamipsSource(
-                    workspace=workspace,
-                    platform=platform,
-                    vm_name=vm_name,
-                    vm_id=vm_id,
-                    hypervisor_port=int(anchor.get("hypervisor_port")) if anchor and anchor.get("hypervisor_port") else source.hypervisor_port if source else None,
-                    hypervisor_pid=int(anchor.get("hypervisor_pid")) if anchor and anchor.get("hypervisor_pid") else source.hypervisor_pid if source else None,
-                )
-                if source != reconciled:
-                    DynamipsSnapshotStore.publish_source(work_dir, reconciled)
-                DynamipsSnapshotStore.capture(
-                    work_dir,
-                    vm_root=dynamips_mod._DYNAMIPS_VM_ROOT,
-                    platform=platform,
-                    vm_name=vm_name,
-                    vm_id=vm_id,
-                )
-            except (DynamipsError, DynamipsSnapshotError) as exc:
-                raise NodeRuntimeError(str(exc)) from exc
+        try:
+            self.capture_nvram_recovery_point(lab_data, node_id)
+        except NvramRecoveryError as exc:
+            raise NodeRuntimeError(str(exc)) from exc
 
     def open_config_snapshot(self, lab_data: dict[str, Any], node_id: int) -> tuple[BinaryIO, str]:
         """Open a node's NVRAM snapshot for streaming; returns (handle, filename)."""
-        from app.services.runtime.dynamips_snapshot import (
-            DynamipsSnapshotError,
-            DynamipsSnapshotStore,
-        )
-
         node = self._node_data(lab_data, node_id)
         node_type = node.get("type")
         if node_type in ("iol", "iou"):
@@ -2326,12 +2231,306 @@ class NodeRuntimeService:
             with self._cluster_errors():
                 handle = self._cluster().open_config_snapshot(lab_data, entry)
             return handle, f"node-{node_id}-dynamips-snapshot.tar"
+        try:
+            with self._node_lifecycle_lock(lab_id, node_id):
+                handle = self._local_nvram_engine(lab_data, node_id).open_legacy_active()
+        except NvramRecoveryError as exc:
+            raise NodeRuntimeError(str(exc)) from exc
+        return handle, f"node-{node_id}-dynamips-snapshot.tar"
+
+    # -- NVRAM recovery point history (#796) ----------------------------
+
+    @staticmethod
+    def _lab_revision(lab_data: dict[str, Any]) -> int:
+        """Machine-owned optimistic-concurrency revision (``meta.revision``, #245)."""
+        meta = lab_data.get("meta")
+        if not isinstance(meta, dict):
+            return 0
+        try:
+            return int(meta.get("revision") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _remote_nvram_history_refused(self, lab_data: dict[str, Any], node_id: int) -> None:
+        if self._routed(lab_data, node_id) is not None:
+            raise NvramRecoveryError(
+                "remote_unsupported",
+                "NVRAM recovery history for remotely hosted nodes is not available yet.",
+                status=409,
+            )
+
+    def capture_nvram_recovery_point(
+        self, lab_data: dict[str, Any], node_id: int, label: str | None = None
+    ) -> dict[str, Any]:
+        lab_id = self._lab_id(lab_data)
+        self._remote_nvram_history_refused(lab_data, node_id)
         with self._node_lifecycle_lock(lab_id, node_id):
-            try:
-                handle = DynamipsSnapshotStore.open_snapshot(self._work_dir(lab_id, node_id))
-            except DynamipsSnapshotError as exc:
-                raise NodeRuntimeError(str(exc)) from exc
-            return handle, f"node-{node_id}-dynamips-snapshot.tar"
+            engine = self._local_nvram_engine(
+                lab_data, node_id, require_stopped=True, write_source=True
+            )
+            return engine.capture(label)
+
+    def list_nvram_recovery_points(self, lab_data: dict[str, Any], node_id: int) -> list[dict[str, Any]]:
+        lab_id = self._lab_id(lab_data)
+        self._remote_nvram_history_refused(lab_data, node_id)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            return self._local_nvram_engine(lab_data, node_id).list()
+
+    def open_nvram_recovery_point(
+        self, lab_data: dict[str, Any], node_id: int, name: str
+    ) -> tuple[BinaryIO, str]:
+        lab_id = self._lab_id(lab_data)
+        self._remote_nvram_history_refused(lab_data, node_id)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            opened = self._local_nvram_engine(lab_data, node_id).open(name)
+        # Engine opens return the verified point wrapper; stream the raw archive.
+        return getattr(opened, "handle", opened), name
+
+    def delete_nvram_recovery_point(self, lab_data: dict[str, Any], node_id: int, name: str) -> None:
+        lab_id = self._lab_id(lab_data)
+        self._remote_nvram_history_refused(lab_data, node_id)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            self._local_nvram_engine(lab_data, node_id).delete(name)
+
+    def compare_nvram_recovery_points(
+        self, lab_data: dict[str, Any], node_id: int, left: str, right: str
+    ) -> dict[str, Any]:
+        lab_id = self._lab_id(lab_data)
+        self._remote_nvram_history_refused(lab_data, node_id)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            return self._local_nvram_engine(lab_data, node_id).compare(left, right)
+
+    def review_nvram_recovery_restore(
+        self, lab_data: dict[str, Any], node_id: int, name: str, acknowledge_mismatch: bool = False
+    ) -> dict[str, Any]:
+        lab_id = self._lab_id(lab_data)
+        self._remote_nvram_history_refused(lab_data, node_id)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            engine = self._local_nvram_engine(lab_data, node_id, require_stopped=True)
+            return engine.review(name, acknowledge_mismatch=acknowledge_mismatch)
+
+    def restore_nvram_recovery_point(
+        self,
+        lab_data: dict[str, Any],
+        node_id: int,
+        name: str,
+        review_digest: str,
+        acknowledge_mismatch: bool = False,
+    ) -> dict[str, Any]:
+        lab_id = self._lab_id(lab_data)
+        self._remote_nvram_history_refused(lab_data, node_id)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            engine = self._local_nvram_engine(lab_data, node_id, require_stopped=True)
+            return engine.restore(
+                name, review_digest, acknowledge_mismatch=acknowledge_mismatch
+            )
+
+    def _local_nvram_engine(
+        self,
+        lab_data: dict[str, Any],
+        node_id: int,
+        require_stopped: bool = False,
+        write_source: bool = False,
+    ) -> "NvramRecoveryEngine":
+        """Build the local NVRAM recovery engine for one node.
+
+        Resolves the runtime record and reconciles the launch source,
+        refusing running/incomplete state before any mutation when
+        ``require_stopped``. ``write_source`` publishes the reconciled
+        source marker (capture only); every other operation reconciles
+        read-only.
+        """
+        from app.services.node_nvram_recovery import NvramRecoveryEngine
+
+        lab_id = self._lab_id(lab_data)
+        node = {**self._node_data(lab_data, node_id), "id": node_id}
+        # Raw nodes may predate templates; the node type is the stable fallback identity.
+        if not str(node.get("template") or "").strip():
+            node["template"] = str(node.get("type") or "").strip() or "default"
+        work_dir = self._work_dir(lab_id, node_id)
+        runtime = self._runtime_record(
+            lab_id, node_id, include_stopped=True, require_valid=True
+        )
+        node_type = node.get("type")
+        if node_type in ("iol", "iou"):
+            adapter = self._iol_nvram_adapter(work_dir, runtime, require_stopped, write_source)
+        elif node_type == "dynamips":
+            adapter = self._dynamips_nvram_adapter(
+                lab_id, node_id, work_dir, node, runtime, require_stopped, write_source
+            )
+        else:
+            raise NvramRecoveryError(
+                "unsupported",
+                "NVRAM recovery points are available only for IOL/IOU or Dynamips nodes.",
+                status=422,
+            )
+        return NvramRecoveryEngine(
+            work_dir,
+            lab_id,
+            node,
+            adapter,
+            lab_revision=self._lab_revision(lab_data),
+        )
+
+    def _iol_nvram_adapter(
+        self,
+        work_dir: Path,
+        runtime: dict[str, Any] | None,
+        require_stopped: bool,
+        write_source: bool,
+    ) -> "IolNvramAdapter":
+        from app.services.runtime.iol import IolError, IolLauncher
+        from app.services.runtime.iol_nvram_adapter import IolNvramAdapter
+
+        if require_stopped and runtime and runtime.get("lab_cleanup_pending"):
+            raise NvramRecoveryError(
+                "lab_cleanup_pending",
+                "Retry the pending lab deletion before capturing this node.",
+                status=409,
+            )
+        if require_stopped and runtime and runtime.get("iol_start_incomplete"):
+            raise NvramRecoveryError(
+                "iol_start_incomplete",
+                "A previous IOL launch did not complete. Stop the node to confirm "
+                "cleanup before capturing a snapshot.",
+                status=409,
+            )
+        if require_stopped and runtime and self._iol_pid_running(
+            runtime.get("pid"), runtime.get("pid_create_time")
+        ):
+            raise NvramRecoveryError(
+                "node_running",
+                "The IOL node must be stopped before capturing a snapshot.",
+                status=409,
+            )
+        try:
+            if (
+                runtime
+                and runtime.get("kind") == "iol"
+                and runtime.get("work_dir") is not None
+            ):
+                if write_source:
+                    source, _ = IolLauncher.publish_runtime_source(work_dir, runtime)
+                else:
+                    source = IolLauncher.runtime_source(work_dir, runtime)
+            else:
+                source = IolLauncher.read_source(work_dir)
+        except IolError as exc:
+            raise NvramRecoveryError("source_unavailable", str(exc)) from exc
+        if require_stopped and self._iol_pid_running(source.pid, source.pid_create_time):
+            raise NvramRecoveryError(
+                "node_running",
+                "The IOL node must be stopped before capturing a snapshot.",
+                status=409,
+            )
+        return IolNvramAdapter(work_dir, source)
+
+    def _iol_pid_running(self, pid: int | None, pid_create_time: float | None) -> bool:
+        if not pid:
+            return False
+        try:
+            return self._cleanup_process(pid, pid_create_time) is not None
+        except NodeRuntimeError:
+            raise NvramRecoveryError(
+                "node_running",
+                "The IOL node must be stopped before capturing a snapshot.",
+                status=409,
+            )
+
+    def _dynamips_nvram_adapter(
+        self,
+        lab_id: str,
+        node_id: int,
+        work_dir: Path,
+        node: dict[str, Any],
+        runtime: dict[str, Any] | None,
+        require_stopped: bool,
+        write_source: bool,
+    ) -> "DynamipsNvramAdapter":
+        """Resolve (and optionally publish) the Dynamips launch source."""
+        from app.services.runtime import dynamips as dynamips_mod
+        from app.services.runtime.dynamips import DynamipsError, DynamipsLauncher
+        from app.services.runtime.dynamips_snapshot import (
+            DynamipsSnapshotError,
+            DynamipsSnapshotStore,
+            DynamipsSource,
+        )
+        from app.services.runtime.dynamips_nvram_adapter import DynamipsNvramAdapter
+
+        launcher = DynamipsLauncher.instance()
+        try:
+            source = DynamipsSnapshotStore.read_source(work_dir)
+            if runtime and runtime.get("vm_name"):
+                anchor = runtime
+            else:
+                anchor = self._dynamips_sidecar(
+                    lab_id, node_id, source.vm_name if source else None
+                )
+            if anchor and anchor.get("vm_name"):
+                platform = str(anchor["platform"])
+                vm_name = str(anchor["vm_name"])
+                vm_id = int(anchor["vm_id"]) if anchor.get("vm_id") is not None else None
+                workspace = str(anchor.get("workspace") or (source.workspace if source else "."))
+                port = anchor.get("hypervisor_port")
+                pid = anchor.get("hypervisor_pid")
+                if (
+                    port is not None
+                    and launcher.vm_running_state(vm_name, port, pid) is not False
+                    and require_stopped
+                ):
+                    raise NvramRecoveryError(
+                        "node_running",
+                        "The Dynamips node must be stopped before capturing a snapshot.",
+                        status=409,
+                    )
+            elif source is not None:
+                platform, vm_name, vm_id = source.platform, source.vm_name, source.vm_id
+                workspace = source.workspace
+                if (
+                    source.hypervisor_port is not None
+                    and launcher.vm_running_state(
+                        vm_name, source.hypervisor_port, source.hypervisor_pid
+                    )
+                    is not False
+                    and require_stopped
+                ):
+                    raise NvramRecoveryError(
+                        "node_running",
+                        "The Dynamips node must be stopped before capturing a snapshot.",
+                        status=409,
+                    )
+            else:
+                if (
+                    runtime
+                    and launcher.quota_liveness(runtime) is not False
+                    and require_stopped
+                ):
+                    raise NvramRecoveryError(
+                        "node_running",
+                        "The Dynamips node must be stopped before capturing a snapshot.",
+                        status=409,
+                    )
+                platform = DynamipsLauncher._resolve_platform(
+                    self._dynamips_template_for_node(node)
+                )
+                vm_name = DynamipsLauncher._vm_name(lab_id, node_id)
+                vm_id = None
+                workspace = "."
+            reconciled = DynamipsSource(
+                workspace=workspace,
+                platform=platform,
+                vm_name=vm_name,
+                vm_id=vm_id,
+                hypervisor_port=int(anchor.get("hypervisor_port")) if anchor and anchor.get("hypervisor_port") else source.hypervisor_port if source else None,
+                hypervisor_pid=int(anchor.get("hypervisor_pid")) if anchor and anchor.get("hypervisor_pid") else source.hypervisor_pid if source else None,
+            )
+            if write_source and source != reconciled:
+                DynamipsSnapshotStore.publish_source(work_dir, reconciled)
+        except (DynamipsError, DynamipsSnapshotError) as exc:
+            raise NvramRecoveryError("source_unavailable", str(exc)) from exc
+        return DynamipsNvramAdapter(
+            work_dir, dynamips_mod._DYNAMIPS_VM_ROOT, reconciled
+        )
 
     # -- node configuration backups (#428) ------------------------------
 
@@ -2779,6 +2978,17 @@ class NodeRuntimeService:
                     })
             except OSError:
                 pass
+        recovery = work_dir / "nvram-recovery"
+        if recovery.is_dir() and not recovery.is_symlink():
+            try:
+                bytes_total = sum(
+                    path.stat().st_size
+                    for path in recovery.rglob("*")
+                    if path.is_file() and not path.is_symlink()
+                )
+            except OSError:
+                bytes_total = 0
+            artifacts.append({"kind": "nvram-recovery", "name": recovery.name, "bytes": bytes_total})
         for summary in list_config_backup_archives(work_dir):
             artifacts.append({"kind": "config-backup", **summary})
         return artifacts
@@ -2796,6 +3006,7 @@ class NodeRuntimeService:
         purged = cls._local_config_artifacts(work_dir)
         cls._remove_work_path(work_dir / "iol-snapshot.tar")
         cls._remove_work_path(work_dir / "dynamips-snapshot.tar")
+        cls._remove_work_path(work_dir / "nvram-recovery")
         cls._remove_work_path(work_dir / "config-backups")
         try:
             work_dir.rmdir()
@@ -2825,9 +3036,12 @@ class NodeRuntimeService:
             for name in ("iol-snapshot.tar", "dynamips-snapshot.tar")
             if (work_dir / name).is_file() and not (work_dir / name).is_symlink()
         }
+        keep_recovery = (work_dir / "nvram-recovery").is_dir() and not (work_dir / "nvram-recovery").is_symlink()
         keep_backups = {item["name"] for item in retained if item["kind"] == "config-backup"}
         for entry in work_dir.iterdir():
             if entry.name in keep_snapshots:
+                continue
+            if keep_recovery and entry.name == "nvram-recovery":
                 continue
             if entry.name == "config-backups" and entry.is_dir() and not entry.is_symlink():
                 for child in entry.iterdir():

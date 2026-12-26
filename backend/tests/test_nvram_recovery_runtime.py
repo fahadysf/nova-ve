@@ -16,6 +16,7 @@ from app.services.node_nvram_recovery import (
     compare_component_sets,
     review_digest,
 )
+from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 from app.services.runtime.dynamips_snapshot import (
     DynamipsSnapshotError,
     DynamipsSnapshotStore,
@@ -33,6 +34,7 @@ from app.services.runtime.nvram_recovery import (
     NvramRecoveryStore,
 )
 from tests.iol_fakes import console_reports, image_command
+from tests.test_dynamips_saved_snapshot import saved_dyn_runtime
 
 
 def test_iol_adapter_reads_native_and_legacy_without_writing_source(tmp_path):
@@ -2341,3 +2343,387 @@ def test_dynamips_materialize_write_failure_removes_partial_workspace(tmp_path, 
     # The current native source is unchanged.
     assert (vm_root / f"c3725_{vm_name}_rom").read_bytes() == b"rom-a"
     assert (vm_root / f"c3725_{vm_name}_nvram").read_bytes() == b"nvram-a"
+
+
+# -- NodeRuntimeService local orchestration (#796 task 9) -------------------
+
+
+@pytest.fixture()
+def iol_service_env(monkeypatch, tmp_path):
+    labs_dir = tmp_path / "labs"
+    images_dir = tmp_path / "images"
+    runtime_dir = tmp_path / "runtime"
+    for directory in (labs_dir, images_dir, runtime_dir):
+        directory.mkdir()
+    settings = SimpleNamespace(
+        LABS_DIR=labs_dir,
+        IMAGES_DIR=images_dir,
+        TMP_DIR=runtime_dir,
+        DOCKER_HOST="unix:///unused",
+    )
+    monkeypatch.setattr("app.services.node_runtime_service.get_settings", lambda: settings)
+    monkeypatch.setattr("app.services.lab_service.get_settings", lambda: settings)
+    monkeypatch.setattr("app.services.html5_service.get_settings", lambda: settings)
+    image = tmp_path / "iol-fixture.bin"
+    image.write_bytes(b"not an emulator")
+    lab_data = {
+        "schema": 2,
+        "id": "lab-nvram-service",
+        "meta": {"name": "svc", "revision": 11},
+        "nodes": {
+            "7": {
+                "id": 7,
+                "name": "iol-7",
+                "type": "iol",
+                "template": "iol-router",
+                "image": str(image),
+                "console": "telnet",
+                "ram": 1024,
+                "ethernet": 4,
+                "interfaces": [],
+                "extras": {"nvram": 1024},
+            }
+        },
+        "networks": {},
+        "links": [],
+    }
+    work_dir = runtime_dir / lab_data["id"] / "7"
+    work_dir.mkdir(parents=True)
+    application_id = IolLauncher.application_id(lab_data["id"], 7, set())
+    native_path = work_dir / f"nvram_{application_id:05d}"
+    native_path.write_bytes(b"config-a")
+    NodeRuntimeService.reset_registry()
+    service = NodeRuntimeService()
+    yield SimpleNamespace(
+        application_id=application_id,
+        lab_data=lab_data,
+        native_path=native_path,
+        service=service,
+        settings=settings,
+        work_dir=work_dir,
+    )
+    NodeRuntimeService.reset_registry()
+
+
+def _service_tar_single_payload(handle) -> bytes:
+    with tarfile.open(fileobj=handle, mode="r:") as archive:
+        member = next(m for m in archive.getmembers() if m.name != "manifest.json")
+        return archive.extractfile(member).read()
+
+
+def _service_dyn_rom_payload(handle) -> bytes:
+    with tarfile.open(fileobj=handle, mode="r:") as archive:
+        member = next(m for m in archive.getmembers() if m.name.endswith("_rom"))
+        return archive.extractfile(member).read()
+
+
+def test_local_service_iol_capture_list_compare_review_restore_open_delete(iol_service_env):
+    fx = iol_service_env
+    first = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "a")
+    fx.native_path.write_bytes(b"config-b")
+    second = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "b")
+
+    points = fx.service.list_nvram_recovery_points(fx.lab_data, 7)
+    assert [point["name"] for point in points] == [second["name"], first["name"]]
+    assert points[0]["active"] is True
+
+    comparison = fx.service.compare_nvram_recovery_points(
+        fx.lab_data, 7, first["name"], second["name"]
+    )
+    assert [(item["component"], item["status"]) for item in comparison["components"]] == [
+        ("nvram", "changed")
+    ]
+
+    review = fx.service.review_nvram_recovery_restore(fx.lab_data, 7, first["name"])
+    assert review["lab_revision"] == 11
+    assert review["acknowledge_required"] is False
+    restored = fx.service.restore_nvram_recovery_point(
+        fx.lab_data, 7, first["name"], review["review_digest"]
+    )
+    assert restored["outcome"] == "selected"
+    assert restored["active"]["name"] == first["name"]
+
+    handle, filename = fx.service.open_nvram_recovery_point(fx.lab_data, 7, first["name"])
+    assert filename == first["name"]
+    with handle:
+        assert _service_tar_single_payload(handle) == b"config-a"
+
+    fx.service.delete_nvram_recovery_point(fx.lab_data, 7, second["name"])
+    assert [
+        point["name"] for point in fx.service.list_nvram_recovery_points(fx.lab_data, 7)
+    ] == [first["name"]]
+
+
+def test_local_service_legacy_capture_creates_versioned_active_point_iol(iol_service_env):
+    fx = iol_service_env
+    assert fx.service.capture_iol_snapshot(fx.lab_data, 7) is None
+    points = fx.service.list_nvram_recovery_points(fx.lab_data, 7)
+    assert len(points) == 1
+    assert points[0]["active"] is True
+    assert points[0]["legacy_source"] is False
+    # The stopped-node capture reconciles nothing and publishes no marker.
+    assert not (fx.work_dir / ".iol-source.json").exists()
+
+    handle = fx.service.open_iol_snapshot(fx.lab_data, 7)
+    with handle:
+        assert _service_tar_single_payload(handle) == b"config-a"
+    assert not (fx.work_dir / "iol-snapshot.tar").exists()
+
+
+def test_local_service_running_iol_capture_review_restore_refused_before_mutation(
+    iol_service_env, monkeypatch
+):
+    fx = iol_service_env
+    first = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "a")
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "_cleanup_process",
+        staticmethod(lambda pid, expected=None: SimpleNamespace(pid=pid) if pid else None),
+    )
+    fx.service._registry[fx.service._key(fx.lab_data["id"], 7)] = {
+        "lab_id": fx.lab_data["id"],
+        "node_id": 7,
+        "kind": "iol",
+        "state": "running",
+        "pid": 4321,
+        "pid_create_time": 5.0,
+    }
+
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "b")
+    assert excinfo.value.code == "node_running"
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        fx.service.review_nvram_recovery_restore(fx.lab_data, 7, first["name"])
+    assert excinfo.value.code == "node_running"
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        fx.service.restore_nvram_recovery_point(fx.lab_data, 7, first["name"], "digest")
+    assert excinfo.value.code == "node_running"
+
+    points = fx.service.list_nvram_recovery_points(fx.lab_data, 7)
+    assert [point["name"] for point in points] == [first["name"]]
+    assert points[0]["active"] is True
+
+
+@pytest.mark.parametrize("flag", ["lab_cleanup_pending", "iol_start_incomplete"])
+def test_local_service_iol_pending_cleanup_and_incomplete_start_refused(iol_service_env, flag):
+    fx = iol_service_env
+    first = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "a")
+    fx.service._registry[fx.service._key(fx.lab_data["id"], 7)] = {
+        "lab_id": fx.lab_data["id"],
+        "node_id": 7,
+        "kind": "iol",
+        "state": "stopped",
+        "pid": None,
+        flag: True,
+    }
+
+    with pytest.raises(NvramRecoveryError):
+        fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "b")
+    with pytest.raises(NvramRecoveryError):
+        fx.service.review_nvram_recovery_restore(fx.lab_data, 7, first["name"])
+
+    points = fx.service.list_nvram_recovery_points(fx.lab_data, 7)
+    assert [point["name"] for point in points] == [first["name"]]
+    assert points[0]["active"] is True
+
+
+def test_local_service_iol_capture_publishes_reconciled_source(iol_service_env, monkeypatch):
+    fx = iol_service_env
+    saved = fx.work_dir / ".saved-abc"
+    saved.mkdir()
+    (saved / fx.native_path.name).write_bytes(b"saved-config")
+    monkeypatch.setattr(NodeRuntimeService, "_cleanup_process", staticmethod(lambda *a: None))
+    fx.service._registry[fx.service._key(fx.lab_data["id"], 7)] = {
+        "lab_id": fx.lab_data["id"],
+        "node_id": 7,
+        "kind": "iol",
+        "state": "stopped",
+        "work_dir": str(saved),
+        "application_id": fx.application_id,
+        "pid": 4321,
+        "pid_create_time": 5.0,
+    }
+
+    fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "saved")
+    marker = json.loads((fx.work_dir / ".iol-source.json").read_text(encoding="utf-8"))
+    assert marker["workspace"] == ".saved-abc"
+    assert marker["application_id"] == fx.application_id
+
+
+def test_local_service_iol_read_operations_never_publish_source(iol_service_env, monkeypatch):
+    fx = iol_service_env
+    saved = fx.work_dir / ".saved-abc"
+    saved.mkdir()
+    (saved / fx.native_path.name).write_bytes(b"saved-config")
+    monkeypatch.setattr(NodeRuntimeService, "_cleanup_process", staticmethod(lambda *a: None))
+    fx.service._registry[fx.service._key(fx.lab_data["id"], 7)] = {
+        "lab_id": fx.lab_data["id"],
+        "node_id": 7,
+        "kind": "iol",
+        "state": "stopped",
+        "work_dir": str(saved),
+        "application_id": fx.application_id,
+        "pid": 4321,
+        "pid_create_time": 5.0,
+    }
+
+    fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "saved")
+    marker_before = (fx.work_dir / ".iol-source.json").read_bytes()
+    points = fx.service.list_nvram_recovery_points(fx.lab_data, 7)
+    review = fx.service.review_nvram_recovery_restore(fx.lab_data, 7, points[0]["name"])
+    handle, _ = fx.service.open_nvram_recovery_point(fx.lab_data, 7, points[0]["name"])
+    with handle:
+        handle.read(1)
+
+    assert (fx.work_dir / ".iol-source.json").read_bytes() == marker_before
+    restored = fx.service.restore_nvram_recovery_point(
+        fx.lab_data, 7, points[0]["name"], review["review_digest"]
+    )
+    assert restored["outcome"] == "already_selected"
+    assert (fx.work_dir / ".iol-source.json").read_bytes() == marker_before
+
+
+def test_local_service_restore_selection_does_not_touch_extras_or_markers(iol_service_env):
+    fx = iol_service_env
+    first = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "a")
+    fx.native_path.write_bytes(b"config-b")
+    second = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "b")
+    extras_before = json.loads(json.dumps(fx.lab_data["nodes"]["7"]["extras"]))
+
+    review = fx.service.review_nvram_recovery_restore(fx.lab_data, 7, first["name"])
+    restored = fx.service.restore_nvram_recovery_point(
+        fx.lab_data, 7, first["name"], review["review_digest"]
+    )
+    assert restored["outcome"] == "selected"
+
+    assert fx.lab_data["nodes"]["7"]["extras"] == extras_before
+    assert not (fx.work_dir / ".iol-source.json").exists()
+    handle, _ = fx.service.open_nvram_recovery_point(fx.lab_data, 7, second["name"])
+    with handle:
+        handle.read(1)
+
+
+@pytest.mark.parametrize("node_type", ["qemu", "docker"])
+def test_local_service_unsupported_node_types_fail_clearly(iol_service_env, node_type):
+    fx = iol_service_env
+    fx.lab_data["nodes"]["7"]["type"] = node_type
+    with pytest.raises(NvramRecoveryError, match="only for IOL/IOU or Dynamips"):
+        fx.service.capture_nvram_recovery_point(fx.lab_data, 7)
+    with pytest.raises(NodeRuntimeError, match="only for IOL/IOU nodes"):
+        fx.service.capture_iol_snapshot(fx.lab_data, 7)
+
+
+def test_local_service_remote_history_fails_explicitly(iol_service_env, monkeypatch):
+    fx = iol_service_env
+    first = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "a")
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "_routed",
+        lambda self, lab_data, node_id: {"host_id": "host-1"},
+    )
+
+    calls = [
+        lambda: fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "b"),
+        lambda: fx.service.list_nvram_recovery_points(fx.lab_data, 7),
+        lambda: fx.service.open_nvram_recovery_point(fx.lab_data, 7, first["name"]),
+        lambda: fx.service.delete_nvram_recovery_point(fx.lab_data, 7, first["name"]),
+        lambda: fx.service.compare_nvram_recovery_points(
+            fx.lab_data, 7, first["name"], first["name"]
+        ),
+        lambda: fx.service.review_nvram_recovery_restore(fx.lab_data, 7, first["name"]),
+        lambda: fx.service.restore_nvram_recovery_point(
+            fx.lab_data, 7, first["name"], "digest"
+        ),
+    ]
+    for call in calls:
+        with pytest.raises(NvramRecoveryError, match="remote"):
+            call()
+
+
+def test_local_service_dynamips_capture_review_restore_open_delete(saved_dyn_runtime):
+    fx = saved_dyn_runtime
+    fx.lab_data["meta"]["revision"] = 4
+    fx.service.start_node(fx.lab_data, 7)
+    fx.service.stop_node(fx.lab_data, 7)
+    first = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "base")
+    fx.rom_path.write_bytes(b"changed-state")
+    second = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "changed")
+
+    points = fx.service.list_nvram_recovery_points(fx.lab_data, 7)
+    assert [point["name"] for point in points] == [second["name"], first["name"]]
+
+    comparison = fx.service.compare_nvram_recovery_points(
+        fx.lab_data, 7, first["name"], second["name"]
+    )
+    assert any(item["status"] == "changed" for item in comparison["components"])
+
+    review = fx.service.review_nvram_recovery_restore(fx.lab_data, 7, first["name"])
+    assert review["lab_revision"] == 4
+    restored = fx.service.restore_nvram_recovery_point(
+        fx.lab_data, 7, first["name"], review["review_digest"]
+    )
+    assert restored["outcome"] == "selected"
+
+    handle, filename = fx.service.open_nvram_recovery_point(fx.lab_data, 7, first["name"])
+    assert filename == first["name"]
+    with handle:
+        assert _service_dyn_rom_payload(handle) == b"default-nvram-state"
+
+    fx.service.delete_nvram_recovery_point(fx.lab_data, 7, second["name"])
+    assert [
+        point["name"] for point in fx.service.list_nvram_recovery_points(fx.lab_data, 7)
+    ] == [first["name"]]
+
+
+def test_local_service_legacy_dynamips_capture_creates_versioned_active_point(saved_dyn_runtime):
+    fx = saved_dyn_runtime
+    fx.service.start_node(fx.lab_data, 7)
+    fx.service.stop_node(fx.lab_data, 7)
+    assert fx.service.capture_config_snapshot(fx.lab_data, 7) is None
+
+    points = fx.service.list_nvram_recovery_points(fx.lab_data, 7)
+    assert len(points) == 1
+    assert points[0]["active"] is True
+    assert not (fx.work_dir / "dynamips-snapshot.tar").exists()
+
+    handle, filename = fx.service.open_config_snapshot(fx.lab_data, 7)
+    assert filename == "node-7-dynamips-snapshot.tar"
+    with handle:
+        assert _service_dyn_rom_payload(handle) == b"default-nvram-state"
+
+
+def test_local_service_dynamips_running_capture_refused_before_mutation(saved_dyn_runtime):
+    fx = saved_dyn_runtime
+    fx.service.start_node(fx.lab_data, 7)
+    with pytest.raises(NvramRecoveryError, match="must be stopped"):
+        fx.service.capture_nvram_recovery_point(fx.lab_data, 7)
+    with pytest.raises(NodeRuntimeError, match="must be stopped"):
+        fx.service.capture_config_snapshot(fx.lab_data, 7)
+    assert not (fx.work_dir / "nvram-recovery").exists()
+
+
+def test_local_service_dynamips_read_operations_never_publish_source(saved_dyn_runtime):
+    fx = saved_dyn_runtime
+    fx.service.start_node(fx.lab_data, 7)
+    fx.service.stop_node(fx.lab_data, 7)
+    fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "base")
+    marker = fx.work_dir / ".dynamips-source.json"
+    assert marker.exists()
+    marker_before = marker.read_bytes()
+
+    points = fx.service.list_nvram_recovery_points(fx.lab_data, 7)
+    review = fx.service.review_nvram_recovery_restore(fx.lab_data, 7, points[0]["name"])
+    handle, _ = fx.service.open_nvram_recovery_point(fx.lab_data, 7, points[0]["name"])
+    with handle:
+        handle.read(1)
+
+    assert marker.read_bytes() == marker_before
+    restored = fx.service.restore_nvram_recovery_point(
+        fx.lab_data, 7, points[0]["name"], review["review_digest"]
+    )
+    assert restored["outcome"] == "already_selected"
+    assert marker.read_bytes() == marker_before
+    assert fx.lab_data["nodes"]["7"]["extras"] == {
+        "platform": "c3725",
+        "idlepc": "0x60c09320",
+    }

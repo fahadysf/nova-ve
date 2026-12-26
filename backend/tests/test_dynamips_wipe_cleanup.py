@@ -19,7 +19,6 @@ from app.routers import labs
 from app.services.lab_service import LabService
 from app.services.node_runtime_service import NodeRuntimeError
 from app.services.runtime.dynamips import DynamipsError, DynamipsLauncher
-from app.services.runtime.dynamips_snapshot import SNAPSHOT_NAME
 from tests.test_dynamips_saved_snapshot import (  # noqa: F401
     _FakeHypervisorClient,
     saved_dyn_runtime,
@@ -88,8 +87,8 @@ def test_dynamips_wipe_removes_base_artifacts_and_keeps_snapshot(saved_dyn_runti
 
     summary = fx.service.wipe_node(fx.lab_data, 7)
 
-    assert [item["kind"] for item in summary["retained"]] == ["dynamips-snapshot"]
-    assert (fx.work_dir / SNAPSHOT_NAME).is_file()
+    assert [item["kind"] for item in summary["retained"]] == ["nvram-recovery"]
+    assert (fx.work_dir / "nvram-recovery").is_dir()
     assert _remaining_node_artifacts(fx.vm_root) == []
     assert not (fx.vm_root / "c3725_i1_rommon_vars").exists()
     assert not vm_dir.exists()
@@ -135,7 +134,7 @@ def test_dynamips_saved_run_wipe_cleans_saved_workspace_and_base_artifacts(saved
 
     assert list(fx.work_dir.glob(".dynamips-saved-*")) == []
     assert _remaining_node_artifacts(fx.vm_root) == []
-    assert (fx.work_dir / SNAPSHOT_NAME).is_file()
+    assert (fx.work_dir / "nvram-recovery").is_dir()
 
 
 @pytest.mark.asyncio
@@ -233,7 +232,7 @@ def test_dynamips_wipe_after_hypervisor_restart_uses_contained_fallback(saved_dy
     assert fx.client.commands == []
     assert _remaining_node_artifacts(fx.vm_root) == []
     assert not vm_dir.exists()
-    assert (fx.work_dir / SNAPSHOT_NAME).is_file()
+    assert (fx.work_dir / "nvram-recovery").is_dir()
 
 
 def test_dynamips_cleanup_ignores_mismatched_or_unsafe_records(saved_dyn_runtime, tmp_path):
