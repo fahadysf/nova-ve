@@ -397,13 +397,32 @@ def test_foreign_lab_is_403_before_any_lookup(client, monkeypatch):
     assert response.json()["code"] == 403
 
 
-def test_legacy_schema_lab_is_422(client, nvram_runtime):
+@pytest.mark.parametrize(
+    "method, path, body",
+    [
+        ("GET", BASE, None),
+        ("POST", BASE, {"label": "legacy"}),
+        (
+            "POST",
+            f"{BASE}/compare",
+            {"left": "20260101T000000Z-a.tar", "right": "20260101T000000Z-b.tar"},
+        ),
+        ("GET", f"{BASE}/20260101T000000Z.tar", None),
+        ("DELETE", f"{BASE}/20260101T000000Z.tar", None),
+        ("POST", f"{BASE}/20260101T000000Z.tar/restore-review", {}),
+        ("POST", f"{BASE}/20260101T000000Z.tar/restore", {"review_digest": "a" * 64}),
+    ],
+)
+def test_legacy_schema_lab_is_422_on_every_verb(client, nvram_runtime, method, path, body):
     test_client, lab_path = client
     legacy = dict(nvram_runtime.lab_data)
     legacy["schema"] = 1
     lab_path.write_text(json.dumps(legacy))
-    response = test_client.get(BASE)
+
+    response = test_client.request(method, path, json=body)
+
     assert response.status_code == 422
+    assert response.json()["status"] == "fail"
     assert "legacy" in response.json()["message"].lower()
 
 
@@ -545,6 +564,39 @@ async def test_download_cancellation_before_headers_raises_and_closes(
     assert opened[0].closed
 
 
+@pytest.mark.asyncio
+async def test_download_permission_error_is_a_403_json_response(nvram_runtime, monkeypatch):
+    """A PermissionError from the service open is answered as a 403 JSON
+    envelope — never a bare 500 after response start."""
+
+    def deny_open(service, lab_data, node_id, name):
+        raise PermissionError("Access denied.")
+
+    monkeypatch.setattr(
+        NodeRuntimeService, "open_nvram_recovery_point", deny_open
+    )
+    messages = []
+
+    async def receive():
+        await Event().wait()
+
+    async def send(message):
+        messages.append(message)
+
+    response = lab_nvram_recovery._NvramRecoveryDownload(
+        nvram_runtime.lab_data, 7, "20260101T000000Z.tar"
+    )
+    await response({"type": "http"}, receive, send)
+
+    start = messages[0]
+    assert start["type"] == "http.response.start"
+    assert start["status"] == 403
+    headers = dict(start["headers"])
+    assert headers[b"content-type"].startswith(b"application/json")
+    payload = json.loads(b"".join(message["body"] for message in messages[1:]))
+    assert payload == {"code": 403, "status": "fail", "message": "Access denied."}
+
+
 # ---------------------------------------------------------------------------
 # Legacy snapshot routes keep their shape, with conditional summary data
 # ---------------------------------------------------------------------------
@@ -665,12 +717,14 @@ async def test_token_restore_returns_approval_required_without_executing(
 
 
 @pytest.mark.asyncio
-async def test_session_restore_with_digest_still_executes(nvram_runtime, monkeypatch):
+async def test_token_restore_with_digest_is_still_refused_without_executing(
+    nvram_runtime, monkeypatch
+):
+    """The placeholder is non-success for tokens even with a digest; execution
+    itself was asserted not to run by the token test above."""
     response, point = await _pat_restore_request(
         nvram_runtime, monkeypatch, {"review_digest": "a" * 64}
     )
-    # The placeholder is non-success for tokens even with a digest; execution
-    # itself was asserted not to run by the token test above.
     assert response.status_code == 403
     assert response.json()["reason"] == "approval_required"
     listed = nvram_runtime.service.list_nvram_recovery_points(nvram_runtime.lab_data, 7)

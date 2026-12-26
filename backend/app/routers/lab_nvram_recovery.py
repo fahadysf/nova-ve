@@ -80,7 +80,7 @@ async def capture_nvram_recovery_point(
             )
         )
     except LegacyLabSchemaError as exc:
-        return _legacy_schema_response(exc)
+        return _json_error(422, _legacy_schema_response(exc))
     except FileNotFoundError:
         return _json_error(404, _lab_missing_payload())
     except NvramRecoveryError as exc:
@@ -169,7 +169,7 @@ async def compare_nvram_recovery_points(
             )
         )
     except LegacyLabSchemaError as exc:
-        return _legacy_schema_response(exc)
+        return _json_error(422, _legacy_schema_response(exc))
     except FileNotFoundError:
         return _json_error(404, _lab_missing_payload())
     except NvramRecoveryError as exc:
@@ -212,6 +212,10 @@ class _NvramRecoveryDownload(Response):
             return
         except NodeRuntimeError as exc:
             error = _json_error(400, {"code": 400, "status": "fail", "message": str(exc)})
+            await error(scope, receive, send)
+            return
+        except PermissionError as exc:
+            error = _json_error(403, {"code": 403, "status": "fail", "message": str(exc)})
             await error(scope, receive, send)
             return
         with archive:
@@ -321,7 +325,7 @@ async def review_nvram_recovery_restore(
             )
         )
     except LegacyLabSchemaError as exc:
-        return _legacy_schema_response(exc)
+        return _json_error(422, _legacy_schema_response(exc))
     except FileNotFoundError:
         return _json_error(404, _lab_missing_payload())
     except NvramRecoveryError as exc:
@@ -397,7 +401,7 @@ async def restore_nvram_recovery_point(
             )
         )
     except LegacyLabSchemaError as exc:
-        return _legacy_schema_response(exc)
+        return _json_error(422, _legacy_schema_response(exc))
     except FileNotFoundError:
         return _json_error(404, _lab_missing_payload())
     except NvramRecoveryError as exc:
