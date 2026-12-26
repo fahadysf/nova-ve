@@ -176,7 +176,7 @@ describe('nvramRecoveryPoints client (#796)', () => {
     expect(JSON.parse(String(init?.body))).toEqual({ acknowledge_mismatch: true });
   });
 
-  it('types the restore outcome as exactly the engine\'s two values', async () => {
+  it('types the executed restore outcome as exactly the engine\'s two values', async () => {
     const selected: NvramRestoreResult = {
       outcome: 'selected',
       active: {
@@ -195,10 +195,10 @@ describe('nvramRecoveryPoints client (#796)', () => {
       envelope({ ...selected, outcome: 'already_selected' })
     );
     const replayed = await restoreNvramRecoveryPoint(LAB, NODE_ID, 'a.tar', 'dd'.repeat(32), false);
-    expect(replayed.outcome).toBe('already_selected');
+    expect(replayed).toEqual({ kind: 'executed', ...selected, outcome: 'already_selected' });
     expect(selected.outcome).toBe('selected');
     // Compile-time guard (checked by npm run check): no other outcome value
-    // is assignable; a config-backup style 'restored' must not typecheck.
+    // is assignable; a config-backup 'restored' must not typecheck.
     // @ts-expect-error the engine only returns 'selected' | 'already_selected'
     const bogus: NvramRestoreResult['outcome'] = 'restored';
     expect(bogus).toBe('restored');
@@ -222,7 +222,7 @@ describe('nvramRecoveryPoints client (#796)', () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(envelope(resultPayload));
 
     const result = await restoreNvramRecoveryPoint(LAB, NODE_ID, 'a.tar', 'dd'.repeat(32), true);
-    expect(result).toEqual(resultPayload);
+    expect(result).toEqual({ kind: 'executed', ...resultPayload });
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe(`${BASE}/${encodeURIComponent('a.tar')}/restore`);
     expect(init?.method).toBe('POST');
@@ -230,6 +230,39 @@ describe('nvramRecoveryPoints client (#796)', () => {
       review_digest: 'dd'.repeat(32),
       acknowledge_mismatch: true
     });
+  });
+
+  it('maps a 202 pending approval to the approval_pending selection', async () => {
+    const approval = {
+      id: 'approval-1',
+      operation: 'nvram_restore',
+      state: 'pending',
+      lab: `/${LAB}`,
+      lab_id: 'lab-uuid',
+      lab_name: 'demo',
+      node_id: NODE_ID,
+      node_name: 'core-r1',
+      review_digest: 'ee'.repeat(32),
+      expires_at: '2026-12-26T13:00:00Z'
+    };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({ code: 202, status: 'success', message: 'Approval requested.', data: approval }),
+        { status: 202, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    const result = await restoreNvramRecoveryPoint(LAB, NODE_ID, 'a.tar', 'dd'.repeat(32), false);
+    expect(result).toEqual({ kind: 'approval_pending', approval });
+    // Compile-time guard: the discriminated client union has exactly the two
+    // kinds; a bare restore result must not typecheck as a selection.
+    // @ts-expect-error a bare restore result is not a discriminated selection
+    const bogus: import('$lib/services/nvramRecoveryPoints').NvramRestoreSelection = {
+      outcome: 'selected',
+      active: approval,
+      next_boot: 'Saved'
+    };
+    expect(bogus).toBeTruthy();
   });
 
   it('maps the backend flattened comparison entries exactly, with no per-side fields', async () => {

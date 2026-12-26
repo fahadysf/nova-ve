@@ -132,6 +132,42 @@ describe('LabApprovals (#470)', () => {
     expect(await screen.findByRole('status')).toHaveTextContent('Folder deletion approved.');
   });
 
+  it('lists an NVRAM restore request in the shared configuration restore queue (#796)', async () => {
+    const approval = {
+      id: 'nvram-review-1',
+      operation: 'nvram_restore',
+      state: 'pending',
+      credential_name: 'Training client',
+      credential_id: 'public-prefix',
+      lab: '/Training/lab.json',
+      node_id: 4,
+      node_name: 'Router A',
+      stopped: true,
+      archive: { name: '20261220T120000Z-pre-change.tar', manifest_sha256: 'aa'.repeat(32) },
+      counts: { create: 1, replace: 1, unchanged: 0, delete: 0 },
+      acknowledged: false,
+      review_digest: 'cd'.repeat(32),
+      effects: {
+        requires_stopped: true,
+        downtime: 'Keep the node stopped while the selection changes.',
+        summary: '2 NVRAM component(s) would change on the next Saved boot.'
+      },
+      files: [],
+      expires_at: new Date(Date.now() + 5 * 60_000).toISOString()
+    };
+    request.mockImplementation(async (path: string) =>
+      path === '/labs/_/config-restore-approvals'
+        ? { data: { approvals: [approval] } }
+        : empty
+    );
+    render(LabApprovals);
+
+    expect(await screen.findByTestId('lab-approvals-restore-pending')).toHaveTextContent('1 request');
+    expect(screen.getByText('/Training/lab.json · Router A · node 4 · stopped')).toBeInTheDocument();
+    expect(screen.getByText('NVRAM restore')).toBeInTheDocument();
+    expect(screen.getAllByText('No pending requests.')).toHaveLength(OPERATIONS.length - 1);
+  });
+
   it('says so on the row when a list cannot be read', async () => {
     request.mockRejectedValueOnce(new Error('boom'));
     request.mockResolvedValue(empty);

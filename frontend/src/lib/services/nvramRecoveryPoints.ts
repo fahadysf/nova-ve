@@ -170,6 +170,33 @@ const _RESTORE_OUTCOME_EXACT: ExactUnion<
   'selected' | 'already_selected'
 > = true;
 
+/**
+ * The pending approval a personal access token's restore creates (#796 task
+ * 12): HTTP 202 with the approval the account's signed-in user decides. The
+ * dialog surfaces its metadata; it never dispatches a completed restore.
+ */
+export interface NvramRestoreApproval {
+  id: string;
+  operation: 'nvram_restore';
+  state: 'pending';
+  lab?: string;
+  lab_id?: string;
+  lab_name?: string;
+  node_id?: number;
+  node_name?: string;
+  review_digest?: string;
+  expires_at?: string;
+}
+
+/**
+ * The `restore` answer, discriminated by what the server did (#796 task 16):
+ * a signed-in session executes the selection (`executed`), while a personal
+ * access token stores a pending approval (`approval_pending`, HTTP 202).
+ */
+export type NvramRestoreSelection =
+  | ({ kind: 'executed' } & NvramRestoreResult)
+  | { kind: 'approval_pending'; approval: NvramRestoreApproval };
+
 function pointsPath(labId: string, nodeId: number): string {
   return `/labs/${labId}/nodes/${nodeId}/nvram-recovery-points`;
 }
@@ -269,6 +296,8 @@ export async function reviewNvramRecoveryRestore(
  * recomputes under the node lock, and ``acknowledgeMismatch`` repeats the
  * review's acknowledgement. Drift refuses with the typed reason
  * (``stale_review``, ``mismatch_ack_required``, …) on the thrown ApiError.
+ * A personal access token stores a pending approval instead: the 202 answer
+ * discriminates to ``approval_pending``.
  */
 export async function restoreNvramRecoveryPoint(
   labId: string,
@@ -276,8 +305,8 @@ export async function restoreNvramRecoveryPoint(
   name: string,
   reviewDigest: string,
   acknowledgeMismatch = false
-): Promise<NvramRestoreResult> {
-  const response = await apiRequest<NvramRestoreResult>(
+): Promise<NvramRestoreSelection> {
+  const response = await apiRequest<NvramRestoreResult | NvramRestoreApproval>(
     `${pointsPath(labId, nodeId)}/${encodeURIComponent(name)}/restore`,
     {
       method: 'POST',
@@ -285,5 +314,8 @@ export async function restoreNvramRecoveryPoint(
       suppressToast: true
     }
   );
-  return response.data;
+  if (response.code === 202) {
+    return { kind: 'approval_pending', approval: response.data as NvramRestoreApproval };
+  }
+  return { kind: 'executed', ...(response.data as NvramRestoreResult) };
 }

@@ -57,6 +57,7 @@
   import CustomNode from '$lib/components/canvas/CustomNode.svelte';
   import NodeConfigModal from '$lib/components/canvas/NodeConfigModal.svelte';
   import ConfigBackupsDialog from '$lib/components/canvas/ConfigBackupsDialog.svelte';
+  import NvramRecoveryDialog from '$lib/components/canvas/NvramRecoveryDialog.svelte';
   import NetworkNode from '$lib/components/canvas/NetworkNode.svelte';
   import LinkEdge from '$lib/components/canvas/LinkEdge.svelte';
   import AnnotationLayer from '$lib/components/canvas/AnnotationLayer.svelte';
@@ -478,6 +479,7 @@
   let nodePurgeBusy = false;
   /** Node whose configuration backups the dialog is reviewing (#767). */
   let configBackupsNode: NodeData | null = null;
+  let nvramRecoveryNode: NodeData | null = null;
 
   // #268 — the node the context menu currently targets. The Console entry
   // renders one pill per available console mode from this node's config.
@@ -1997,7 +1999,7 @@
   }
 
   async function handleNodeAction(
-    action: NodeLifecycleAction | 'iol-snapshot' | 'iol-export' | 'purge-backups' | 'delete' | 'console' | 'recordings' | 'snippets' | 'run-snippet',
+    action: NodeLifecycleAction | 'iol-snapshot' | 'iol-export' | 'nvram-recovery' | 'purge-backups' | 'delete' | 'console' | 'recordings' | 'snippets' | 'run-snippet',
     targetId: string,
     consoleMode: 'primary' | 'second' = 'primary'
   ) {
@@ -2059,6 +2061,13 @@
 
     if (action === 'iol-export') {
       await exportIolSnapshot(node);
+      return;
+    }
+
+    if (action === 'nvram-recovery') {
+      // #796 — the versioned NVRAM recovery history dialog, for nodes whose
+      // declared capabilities use NVRAM snapshots (IOL/IOU, Dynamips).
+      if (supportsIolSnapshots(node)) nvramRecoveryNode = node;
       return;
     }
 
@@ -2237,6 +2246,25 @@
       publishFlowState();
       dispatchCanvasChange('config-restore', { nodeId, node: deepClone(response.data) });
       toastStore.push(`Configuration restore ${outcome} on node ${nodeId}.`, 'success');
+    } catch {
+      // Best-effort refresh; the next lab load reconciles the node's state.
+    }
+  }
+
+  // #796 — selecting an NVRAM recovery point moved the node's active NVRAM
+  // pointer behind the dialog. Re-read the node exactly like a config restore
+  // so the canvas adopts the server's current runtime-derived state.
+  async function handleNvramRestored(event: CustomEvent<{ nodeId: number; outcome: string }>) {
+    const { nodeId, outcome } = event.detail;
+    try {
+      const response = await apiRequest<NodeData>(`/labs/${labId}/nodes/${nodeId}`, {
+        suppressToast: true
+      });
+      if (canvasDestroyed || !response.data) return;
+      labState.upsertNode(response.data.id, response.data);
+      publishFlowState();
+      dispatchCanvasChange('nvram-restore', { nodeId, node: deepClone(response.data) });
+      toastStore.push(`NVRAM recovery point ${outcome} on node ${nodeId}.`, 'success');
     } catch {
       // Best-effort refresh; the next lab load reconciles the node's state.
     }
@@ -3732,6 +3760,16 @@
             {/if}
           </button>
         {/if}
+        {#if menuNode && supportsIolSnapshots(menuNode)}
+          <button
+            type="button"
+            class="menu-item"
+            data-testid="node-menu-nvram-recovery"
+            on:click|preventDefault|stopPropagation={() => handleNodeAction('nvram-recovery', menu?.targetId ?? '')}
+          >
+            <span>NVRAM recovery…</span><Archive class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
+          </button>
+        {/if}
         <button type="button" class="menu-item" on:click|preventDefault|stopPropagation={() => handleNodeAction('wipe', menu?.targetId ?? '')}>
           <span>Wipe</span><Eraser class="h-3.5 w-3.5 text-gray-400" />
         </button>
@@ -4078,6 +4116,16 @@
       nodeStopped={configBackupsNode.status === 0 && !configBackupsNode.transientStatus}
       on:close={() => (configBackupsNode = null)}
       on:restored={handleConfigRestored}
+    />
+  {/if}
+  {#if nvramRecoveryNode}
+    <NvramRecoveryDialog
+      labId={labId}
+      nodeId={nvramRecoveryNode.id}
+      nodeName={nvramRecoveryNode.name || `node ${nvramRecoveryNode.id}`}
+      nodeStopped={nvramRecoveryNode.status === 0 && !nvramRecoveryNode.transientStatus}
+      on:close={() => (nvramRecoveryNode = null)}
+      on:restored={handleNvramRestored}
     />
   {/if}
   <div hidden={hideNetworkModal} inert={hideNetworkModal}>

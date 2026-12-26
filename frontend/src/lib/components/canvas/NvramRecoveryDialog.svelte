@@ -2,18 +2,26 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 <!-- #796 — list a stopped IOL/IOU or Dynamips node's NVRAM recovery point
-     history: capture a new versioned point, download versioned archives, and
-     delete inactive points after confirmation. Only metadata is rendered —
+     history: capture a new versioned point, download versioned archives,
+     delete inactive points after confirmation. Compare any two points by
+     verified metadata, review what selecting a point changes (digest-bound),
+     and select it for the next Saved boot. Only metadata is rendered —
      names, labels, timestamps, byte counts, component counts and SHA-256
      digests; NVRAM and component bytes stay server-side. -->
 <script lang="ts">
   import { createEventDispatcher, onDestroy, onMount, tick } from 'svelte';
   import {
     captureNvramRecoveryPoint,
+    compareNvramRecoveryPoints,
     deleteNvramRecoveryPoint,
     listNvramRecoveryPoints,
     nvramRecoveryDownloadUrl,
-    type NvramRecoveryPoint
+    restoreNvramRecoveryPoint,
+    reviewNvramRecoveryRestore,
+    type NvramComparison,
+    type NvramRecoveryPoint,
+    type NvramRestoreApproval,
+    type NvramRestoreReview
   } from '$lib/services/nvramRecoveryPoints';
   import { formatDiskBytes } from '$lib/services/formatBytes';
 
@@ -39,6 +47,25 @@
   let deleteError = '';
   let closed = false;
 
+  // -- compare (#796 task 16): exactly two points, baseline then candidate --
+  let compareSelection: string[] = [];
+  let comparing = false;
+  let comparison: NvramComparison | null = null;
+  let compareError = '';
+  let compareGeneration = 0;
+
+  // -- restore review/selection (#796 task 16), digest-bound ---------------
+  let reviewName: string | null = null;
+  let review: NvramRestoreReview | null = null;
+  let reviewLoading = false;
+  let reviewError = '';
+  let reviewGeneration = 0;
+  let ackChecked = false;
+  let restoring = false;
+  let restoreError = '';
+  let restoreOutcome: string | null = null;
+  let approvalPending: NvramRestoreApproval | null = null;
+
   let listGeneration = 0;
   let actionGeneration = 0;
 
@@ -46,6 +73,19 @@
   let returnFocusEl: HTMLElement | null = null;
 
   $: canCapture = nodeStopped && !capturing && !deletingName;
+  $: canCompare = compareSelection.length === 2 && !comparing;
+  // The restore submits only the 64-hex digest of the latest review, and only
+  // once a required mismatch acknowledgement is ticked (which re-fetched the
+  // review, so the digest already binds the acknowledgement).
+  $: digestExecutable =
+    Boolean(review?.review_digest) && /^[0-9a-fA-F]{64}$/.test(review?.review_digest ?? '');
+  $: canRestore =
+    reviewName !== null &&
+    review !== null &&
+    !reviewLoading &&
+    digestExecutable &&
+    (!review.acknowledge_required || ackChecked) &&
+    !restoring;
 
   function formatCaptured(value: string | null | undefined): string {
     if (!value) return 'unknown time';
@@ -126,12 +166,134 @@
     }
   }
 
+  // -- compare (#796 task 16) -------------------------------------------------
+
+  /**
+   * Exactly two points compare; a third check deterministically replaces the
+   * oldest selection, and any change retires the displayed comparison.
+   */
+  function toggleCompare(name: string) {
+    if (comparing) return;
+    compareSelection = compareSelection.includes(name)
+      ? compareSelection.filter((item) => item !== name)
+      : [...compareSelection.slice(-1), name];
+    compareGeneration += 1;
+    comparison = null;
+    compareError = '';
+  }
+
+  async function runCompare() {
+    if (!canCompare || compareSelection.length !== 2) return;
+    const [left, right] = compareSelection;
+    const generation = ++compareGeneration;
+    comparing = true;
+    comparison = null;
+    compareError = '';
+    try {
+      const result = await compareNvramRecoveryPoints(labId, nodeId, left, right);
+      if (closed || generation !== compareGeneration) return;
+      comparison = result;
+    } catch (error) {
+      if (closed || generation !== compareGeneration) return;
+      compareError = error instanceof Error ? error.message : 'The comparison failed.';
+    } finally {
+      if (!closed && generation === compareGeneration) comparing = false;
+    }
+  }
+
+  // -- restore review/selection (#796 task 16) --------------------------------
+
+  async function requestReview(name: string, acknowledgeMismatch: boolean) {
+    const generation = ++reviewGeneration;
+    reviewLoading = true;
+    reviewError = '';
+    try {
+      const result = await reviewNvramRecoveryRestore(labId, nodeId, name, acknowledgeMismatch);
+      if (closed || generation !== reviewGeneration || reviewName !== name) return;
+      review = result;
+    } catch (error) {
+      if (closed || generation !== reviewGeneration || reviewName !== name) return;
+      review = null;
+      reviewError =
+        error instanceof Error ? error.message : 'The restore review failed.';
+    } finally {
+      if (!closed && generation === reviewGeneration && reviewName === name) {
+        reviewLoading = false;
+      }
+    }
+  }
+
+  function openReview(name: string) {
+    if (capturing || deletingName !== '' || restoring) return;
+    reviewName = name;
+    review = null;
+    reviewError = '';
+    restoreError = '';
+    restoreOutcome = null;
+    approvalPending = null;
+    ackChecked = false;
+    void requestReview(name, false);
+  }
+
+  function backToHistory() {
+    reviewName = null;
+    review = null;
+    reviewError = '';
+    restoreError = '';
+    restoreOutcome = null;
+    approvalPending = null;
+    ackChecked = false;
+    reviewGeneration += 1;
+  }
+
+  /** Ticking the acknowledgement re-fetches the review with it, so the digest the restore binds always matches the acknowledgement actually given. */
+  async function toggleAcknowledge(event: Event) {
+    const checked =
+      event.currentTarget instanceof HTMLInputElement ? event.currentTarget.checked : false;
+    ackChecked = checked;
+    if (reviewName) await requestReview(reviewName, checked);
+  }
+
+  async function submitRestore() {
+    if (!canRestore || !review || !reviewName || !review.review_digest) return;
+    const generation = reviewGeneration;
+    const name = reviewName;
+    restoring = true;
+    restoreError = '';
+    try {
+      const result = await restoreNvramRecoveryPoint(
+        labId,
+        nodeId,
+        name,
+        review.review_digest,
+        ackChecked
+      );
+      if (closed || generation !== reviewGeneration || reviewName !== name) return;
+      if (result.kind === 'approval_pending') {
+        // A token's selection waits on the account's approval: not a restore.
+        approvalPending = result.approval;
+        review = null;
+      } else {
+        restoreOutcome = result.outcome;
+        dispatch('restored', { nodeId, outcome: result.outcome });
+        await load();
+      }
+    } catch (error) {
+      if (closed || generation !== reviewGeneration || reviewName !== name) return;
+      restoreError = error instanceof Error ? error.message : 'The restore failed.';
+    } finally {
+      if (!closed && generation === reviewGeneration && reviewName === name) restoring = false;
+    }
+  }
+
   // -- focus management (matches ConfigBackupsDialog) -------------------------
 
   function close() {
     closed = true;
     listGeneration += 1;
     actionGeneration += 1;
+    compareGeneration += 1;
+    reviewGeneration += 1;
     returnFocusEl?.focus?.();
     dispatch('close');
   }
@@ -220,6 +382,144 @@
     </div>
 
     <div class="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+      {#if reviewName}
+        <!-- Restore review view (#796 task 16): identity, digests, effects. -->
+        <div class="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            data-testid="nvram-review-back"
+            class="rounded-full border border-gray-700 px-2.5 py-1 text-[10px] uppercase tracking-[0.05em] text-gray-300 transition hover:border-gray-500 hover:text-white"
+            on:click={backToHistory}
+          >
+            Back to history
+          </button>
+          <span class="break-all text-[11px] text-gray-500">{reviewName}</span>
+        </div>
+
+        {#if reviewError}
+          <p class="text-sm text-amber-300" role="alert" data-testid="nvram-restore-review-error">
+            {reviewError}
+          </p>
+        {:else if reviewLoading}
+          <p class="text-sm text-gray-400" role="status">Loading restore review…</p>
+        {/if}
+
+        {#if review}
+          <section
+            class="rounded-xl border border-gray-800 bg-gray-950/40 p-3"
+            data-testid="nvram-restore-review"
+          >
+            <div class="text-[10px] uppercase tracking-[0.05em] text-gray-500">Restore review</div>
+            <dl class="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px] text-gray-300">
+              <dt>Selected</dt>
+              <dd class="break-all" data-testid="nvram-review-selected">
+                {review.selected.label ? `${review.selected.label} · ` : ''}{review.selected.name} ·
+                {formatDiskBytes(review.selected.bytes)} · sha256 {review.selected.sha256}
+              </dd>
+              <dt>Active</dt>
+              <dd class="break-all" data-testid="nvram-review-active">
+                {#if review.active}
+                  {review.active.label ? `${review.active.label} · ` : ''}{review.active.name} · sha256
+                  {review.active.sha256}
+                {:else}
+                  No active recovery point
+                {/if}
+              </dd>
+              <dt>Current</dt>
+              <dd class="break-all" data-testid="nvram-review-current">
+                {#if review.current_files.length}
+                  {review.current_files.map((item) => item.component).join(', ')} · digests
+                  {review.current_files.map((item) => item.sha256).join(', ')}
+                {:else}
+                  The node has no saved NVRAM state.
+                {/if}
+              </dd>
+            </dl>
+
+            {#if review.mismatches.length}
+              <ul class="mt-2 space-y-1" data-testid="nvram-review-mismatches">
+                {#each review.mismatches as mismatch (mismatch.kind)}
+                  <li class="text-[11px] text-amber-300">
+                    {mismatch.kind}: archive {mismatch.archive ?? 'unknown'} ≠ current
+                    {mismatch.current ?? 'unknown'}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+
+            <ul class="mt-2 space-y-1" data-testid="nvram-review-components">
+              {#each review.components as entry (entry.component)}
+                <li class="break-all text-[11px] text-gray-300">
+                  {entry.component} · {entry.action}{entry.omitted
+                    ? ' (deleted — exists only on the node now)'
+                    : ''} · {formatDiskBytes(entry.bytes)} · sha256 {entry.sha256}
+                </li>
+              {/each}
+            </ul>
+
+            <p class="mt-2 text-[11px] text-gray-400" data-testid="nvram-review-downtime">
+              {review.downtime}
+            </p>
+            <p class="mt-1 text-[11px] text-gray-400" data-testid="nvram-review-next-boot">
+              The selected point applies on the next {review.next_boot} boot.
+            </p>
+            <p class="sr-only" data-testid="nvram-review-digest">{review.review_digest}</p>
+
+            {#if review.acknowledge_required}
+              <label class="mt-2 flex items-start gap-2 text-[11px] text-amber-200">
+                <input
+                  type="checkbox"
+                  class="mt-0.5 h-3.5 w-3.5 accent-amber-500"
+                  data-testid="nvram-restore-acknowledge"
+                  checked={ackChecked}
+                  on:change={(event) => void toggleAcknowledge(event)}
+                />
+                <span>
+                  The recovery point and the node do not match; I acknowledge the mismatch and
+                  accept the next-Saved consequences.
+                </span>
+              </label>
+            {/if}
+
+            <button
+              type="button"
+              data-testid="nvram-restore-submit"
+              disabled={!canRestore}
+              on:click={() => void submitRestore()}
+              class="mt-3 rounded-full border border-blue-500/40 bg-blue-500/15 px-3 py-1.5 text-xs text-blue-100 transition hover:bg-blue-500/25 disabled:opacity-50"
+            >
+              {restoring ? 'Selecting…' : 'Select for next Saved boot'}
+            </button>
+          </section>
+        {/if}
+
+        {#if restoreError}
+          <p class="text-xs text-amber-300" role="alert" data-testid="nvram-restore-error">
+            {restoreError}
+          </p>
+        {/if}
+        {#if approvalPending}
+          <p
+            class="rounded-lg border border-sky-800/60 bg-sky-950/30 px-3 py-2 text-[11px] text-sky-200"
+            role="status"
+            data-testid="nvram-restore-pending"
+          >
+            Approval requested — pending approval {approvalPending.id}. A signed-in user of this
+            account must decide it before the selection applies on a Saved boot.
+          </p>
+        {/if}
+        {#if restoreOutcome}
+          <p
+            class="rounded-lg border border-emerald-800/60 bg-emerald-950/30 px-3 py-2 text-[11px] text-emerald-200"
+            role="status"
+            data-testid="nvram-restore-outcome"
+          >
+            {restoreOutcome === 'already_selected'
+              ? 'already_selected — this point is already the active recovery point.'
+              : 'selected — the point now boots on the next Saved start.'}
+          </p>
+        {/if}
+      {:else}
       {#if listLoading}
         <p class="text-sm text-gray-400" role="status">Loading NVRAM recovery points…</p>
       {:else if listError}
@@ -279,6 +579,30 @@
                   {/if}
                 </div>
                 <div class="flex shrink-0 items-center gap-2">
+                  {#if point.valid}
+                    <label
+                      class="inline-flex cursor-pointer items-center gap-1 rounded-full border border-gray-700 px-2 py-1 text-[10px] uppercase tracking-[0.05em] text-gray-300"
+                    >
+                      <input
+                        type="checkbox"
+                        class="h-3 w-3 accent-blue-500"
+                        data-testid="nvram-compare-select"
+                        checked={compareSelection.includes(point.name)}
+                        disabled={comparing}
+                        on:change={() => toggleCompare(point.name)}
+                      />
+                      Compare
+                    </label>
+                    <button
+                      type="button"
+                      class="rounded-full border border-gray-700 px-2.5 py-1 text-[10px] uppercase tracking-[0.05em] text-gray-300 transition hover:border-blue-500 hover:text-white disabled:opacity-40"
+                      disabled={capturing || deletingName !== '' || restoring}
+                      title="Review what selecting this point changes"
+                      on:click={() => openReview(point.name)}
+                    >
+                      Review
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="rounded-full border border-gray-700 px-2.5 py-1 text-[10px] uppercase tracking-[0.05em] text-gray-300 transition hover:border-red-500 hover:text-white disabled:opacity-40"
@@ -336,6 +660,57 @@
             </li>
           {/each}
         </ul>
+
+        {#if points.some((item) => item.valid)}
+          <section class="rounded-xl border border-gray-800 bg-gray-950/40 p-3" aria-label="Compare">
+            <div class="text-[10px] uppercase tracking-[0.05em] text-gray-500">Compare</div>
+            <p class="mt-1 text-[11px] text-gray-500">
+              Tick exactly two points — baseline first, then candidate. Ticking a third replaces
+              the oldest selection.
+            </p>
+            <div class="mt-2 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="nvram-compare-submit"
+                disabled={!canCompare}
+                on:click={() => void runCompare()}
+                class="rounded-full border border-blue-500/40 bg-blue-500/15 px-3 py-1.5 text-xs text-blue-100 transition hover:bg-blue-500/25 disabled:opacity-50"
+              >
+                {comparing ? 'Comparing…' : 'Compare'}
+              </button>
+              {#if compareSelection.length > 0}
+                <span class="text-[11px] text-gray-500">
+                  {compareSelection.length} of 2 selected
+                </span>
+              {/if}
+            </div>
+            {#if comparison}
+              <section
+                class="mt-2 rounded-lg border border-gray-800 bg-gray-950/60 px-3 py-2"
+                aria-label="Comparison result"
+                data-testid="nvram-compare-result"
+              >
+                <p class="break-all text-[11px] text-gray-400">
+                  {comparison.left.name} (baseline) → {comparison.right.name} (candidate)
+                </p>
+                <ul class="mt-1 space-y-1">
+                  {#each comparison.components as entry (entry.component)}
+                    <li class="break-all text-[11px] text-gray-300" data-testid="nvram-compare-row">
+                      {entry.component} · <span class="text-gray-100">{entry.status}</span> · {formatDiskBytes(
+                        entry.bytes
+                      )} · sha256 {entry.sha256}
+                    </li>
+                  {/each}
+                </ul>
+              </section>
+            {/if}
+            {#if compareError}
+              <p class="mt-2 text-xs text-amber-300" role="alert" data-testid="nvram-compare-error">
+                {compareError}
+              </p>
+            {/if}
+          </section>
+        {/if}
       {/if}
 
       {#if captureError}
@@ -389,6 +764,7 @@
           </button>
         </div>
       </section>
+      {/if}
     </div>
 
     <div class="flex justify-end gap-2 border-t border-gray-800 px-5 py-3">

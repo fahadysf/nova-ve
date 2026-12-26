@@ -5,11 +5,18 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/sve
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import NvramRecoveryDialog from './NvramRecoveryDialog.svelte';
 import NvramRecoveryDialogHarness from './NvramRecoveryDialogHarness.svelte';
-import type { NvramRecoveryPoint } from '$lib/services/nvramRecoveryPoints';
+import type {
+  NvramComparison,
+  NvramRecoveryPoint,
+  NvramRestoreReview
+} from '$lib/services/nvramRecoveryPoints';
 
 const listNvramRecoveryPointsMock = vi.fn();
 const captureNvramRecoveryPointMock = vi.fn();
 const deleteNvramRecoveryPointMock = vi.fn();
+const compareNvramRecoveryPointsMock = vi.fn();
+const reviewNvramRecoveryRestoreMock = vi.fn();
+const restoreNvramRecoveryPointMock = vi.fn();
 
 vi.mock('$lib/services/nvramRecoveryPoints', async (importOriginal) => {
   const actual = await importOriginal<typeof import('$lib/services/nvramRecoveryPoints')>();
@@ -17,7 +24,10 @@ vi.mock('$lib/services/nvramRecoveryPoints', async (importOriginal) => {
     ...actual,
     listNvramRecoveryPoints: (...args: unknown[]) => listNvramRecoveryPointsMock(...args),
     captureNvramRecoveryPoint: (...args: unknown[]) => captureNvramRecoveryPointMock(...args),
-    deleteNvramRecoveryPoint: (...args: unknown[]) => deleteNvramRecoveryPointMock(...args)
+    deleteNvramRecoveryPoint: (...args: unknown[]) => deleteNvramRecoveryPointMock(...args),
+    compareNvramRecoveryPoints: (...args: unknown[]) => compareNvramRecoveryPointsMock(...args),
+    reviewNvramRecoveryRestore: (...args: unknown[]) => reviewNvramRecoveryRestoreMock(...args),
+    restoreNvramRecoveryPoint: (...args: unknown[]) => restoreNvramRecoveryPointMock(...args)
   };
 });
 
@@ -53,6 +63,9 @@ describe('NvramRecoveryDialog (#796)', () => {
     listNvramRecoveryPointsMock.mockReset();
     captureNvramRecoveryPointMock.mockReset();
     deleteNvramRecoveryPointMock.mockReset();
+    compareNvramRecoveryPointsMock.mockReset();
+    reviewNvramRecoveryRestoreMock.mockReset();
+    restoreNvramRecoveryPointMock.mockReset();
   });
 
   it('loads the history and renders label, name, time, bytes, components and the active badge', async () => {
@@ -309,5 +322,324 @@ describe('NvramRecoveryDialog (#796)', () => {
     expect(screen.queryByTestId('nvram-recovery-row')).toBeNull();
     expect(screen.getByTestId('captured-count').textContent).toBe('0');
     expect(screen.getByTestId('close-count').textContent).toBe('1');
+  });
+});
+
+describe('NvramRecoveryDialog compare and restore (#796 task 16)', () => {
+  beforeEach(() => {
+    listNvramRecoveryPointsMock.mockReset();
+    captureNvramRecoveryPointMock.mockReset();
+    deleteNvramRecoveryPointMock.mockReset();
+    compareNvramRecoveryPointsMock.mockReset();
+    reviewNvramRecoveryRestoreMock.mockReset();
+    restoreNvramRecoveryPointMock.mockReset();
+  });
+
+  const POINT_A = '20261219T080000Z-oldest.tar';
+  const POINT_B = '20261220T120000Z-pre-change.tar';
+  const POINT_C = '20261221T080000Z-current.tar';
+
+  function history() {
+    return [
+      point({ name: POINT_C, label: 'current', active: true }),
+      point({ name: POINT_B, label: 'pre-change' }),
+      point({ name: POINT_A, label: 'oldest' })
+    ];
+  }
+
+  function comparison(): NvramComparison {
+    return {
+      left: { name: POINT_B, sha256: 'aa'.repeat(32), manifest_sha256: 'ab'.repeat(32) },
+      right: { name: POINT_C, sha256: 'bb'.repeat(32), manifest_sha256: 'bc'.repeat(32) },
+      components: [
+        { name: 'nvram', component: 'nvram', bytes: 2048, sha256: 'cc'.repeat(32), status: 'changed' },
+        { name: 'startup', component: 'startup', bytes: 512, sha256: 'dd'.repeat(32), status: 'removed' },
+        { name: 'vlan.dat', component: 'vlan.dat', bytes: 128, sha256: 'ee'.repeat(32), status: 'added' },
+        { name: 'private-config', component: 'private-config', bytes: 64, sha256: 'ff'.repeat(32), status: 'unchanged' }
+      ]
+    };
+  }
+
+  function pointMeta(name: string, overrides: Record<string, unknown> = {}) {
+    return {
+      name,
+      label: 'pre-change',
+      captured_at: '2026-12-20T12:00:00Z',
+      bytes: 4096,
+      sha256: 'aa'.repeat(32),
+      manifest_sha256: 'bb'.repeat(32),
+      legacy_source: false,
+      ...overrides
+    };
+  }
+
+  function review(overrides: Partial<NvramRestoreReview> = {}): NvramRestoreReview {
+    return {
+      selected: pointMeta(POINT_B),
+      active: pointMeta(POINT_C, { label: 'current' }),
+      current_files: [
+        { name: 'nvram', member: 'files/nvram', component: 'nvram', bytes: 4096, sha256: '11'.repeat(32) },
+        { name: 'private-config', member: 'files/private-config', component: 'private-config', bytes: 64, sha256: '22'.repeat(32) }
+      ],
+      components: [
+        { name: 'nvram', member: 'files/nvram', component: 'nvram', bytes: 2048, sha256: 'cc'.repeat(32), action: 'replace', omitted: false },
+        { name: 'startup', member: 'files/startup', component: 'startup', bytes: 512, sha256: 'dd'.repeat(32), action: 'create', omitted: false },
+        { name: 'private-config', member: 'files/private-config', component: 'private-config', bytes: 64, sha256: 'ff'.repeat(32), action: 'unchanged', omitted: false },
+        { name: 'vlan.dat', member: 'files/vlan.dat', component: 'vlan.dat', bytes: 128, sha256: 'ee'.repeat(32), action: 'replace', omitted: true }
+      ],
+      mismatches: [{ kind: 'image', archive: 'iol-2024', current: 'iol-2025' }],
+      provenance: {},
+      acknowledged: false,
+      next_boot: 'Saved',
+      downtime: 'Keep the node stopped while the selection changes; the selected recovery point is applied on the next Saved boot.',
+      acknowledge_required: true,
+      review_digest: '11'.repeat(32),
+      ...overrides
+    };
+  }
+
+  it('selects exactly two points for comparison; a third selection replaces the oldest', async () => {
+    listNvramRecoveryPointsMock.mockResolvedValue(history());
+    renderDialog();
+    await screen.findAllByTestId('nvram-recovery-row');
+
+    const boxes = screen.getAllByRole('checkbox');
+    expect(boxes).toHaveLength(3);
+    const compareButton = screen.getByRole('button', { name: 'Compare' }) as HTMLButtonElement;
+    expect(compareButton.disabled).toBe(true);
+
+    // Oldest-first order: the two earliest selections are baseline/candidate.
+    await fireEvent.click(boxes[2]); // POINT_A
+    await fireEvent.click(boxes[1]); // POINT_B
+    expect(compareButton.disabled).toBe(false);
+
+    // A third check drops the oldest selection, deterministically.
+    await fireEvent.click(boxes[0]); // POINT_C replaces POINT_A
+    compareNvramRecoveryPointsMock.mockResolvedValue(comparison());
+    await fireEvent.click(compareButton);
+    await waitFor(() =>
+      expect(compareNvramRecoveryPointsMock).toHaveBeenCalledWith(LAB, 3, POINT_B, POINT_C)
+    );
+
+    // Deselecting one of the two disables Compare again.
+    compareNvramRecoveryPointsMock.mockClear();
+    await fireEvent.click(screen.getAllByRole('checkbox')[1]);
+    expect((screen.getByRole('button', { name: 'Compare' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(compareNvramRecoveryPointsMock).not.toHaveBeenCalled();
+  });
+
+  it('renders the flattened comparison entries: component, status, bytes and SHA-256 only', async () => {
+    listNvramRecoveryPointsMock.mockResolvedValue(history());
+    renderDialog();
+    const boxes = await screen.findAllByRole('checkbox');
+    await fireEvent.click(boxes[2]);
+    await fireEvent.click(boxes[1]);
+    compareNvramRecoveryPointsMock.mockResolvedValue(comparison());
+    await fireEvent.click(screen.getByRole('button', { name: 'Compare' }));
+
+    const result = await screen.findByTestId('nvram-compare-result');
+    const rows = await within(result).findAllByTestId('nvram-compare-row');
+    expect(rows).toHaveLength(4);
+    expect(rows[0].textContent).toContain('nvram');
+    expect(rows[0].textContent).toContain('changed');
+    expect(rows[0].textContent).toContain('2.0 KB');
+    expect(rows[0].textContent).toContain('cc'.repeat(32));
+    expect(rows[1].textContent).toContain('startup');
+    expect(rows[1].textContent).toContain('removed');
+    expect(rows[2].textContent).toContain('vlan.dat');
+    expect(rows[2].textContent).toContain('added');
+    expect(rows[3].textContent).toContain('private-config');
+    expect(rows[3].textContent).toContain('unchanged');
+    // Metadata only: the row text never fabricates per-side payloads.
+    expect(rows[0].textContent).not.toContain('left');
+    expect(rows[0].textContent).not.toContain('right');
+  });
+
+  it('keeps the history visible when the comparison fails', async () => {
+    listNvramRecoveryPointsMock.mockResolvedValue(history());
+    renderDialog();
+    const boxes = await screen.findAllByRole('checkbox');
+    await fireEvent.click(boxes[2]);
+    await fireEvent.click(boxes[1]);
+    compareNvramRecoveryPointsMock.mockRejectedValue(new Error('points diverged'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Compare' }));
+
+    const alert = await screen.findByTestId('nvram-compare-error');
+    expect(alert.textContent).toContain('points diverged');
+    expect(screen.getAllByTestId('nvram-recovery-row')).toHaveLength(3);
+  });
+
+  it('reviews a point: selected/active/current metadata, component effects, warnings, downtime and next-Saved guidance', async () => {
+    listNvramRecoveryPointsMock.mockResolvedValue(history());
+    reviewNvramRecoveryRestoreMock.mockResolvedValue(review());
+    renderDialog();
+    const rows = await screen.findAllByTestId('nvram-recovery-row');
+
+    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review' }));
+    await waitFor(() =>
+      expect(reviewNvramRecoveryRestoreMock).toHaveBeenCalledWith(LAB, 3, POINT_B, false)
+    );
+
+    const view = await screen.findByTestId('nvram-restore-review');
+    // Selected point identity and digest.
+    expect(within(view).getByTestId('nvram-review-selected').textContent).toContain(POINT_B);
+    expect(within(view).getByTestId('nvram-review-selected').textContent).toContain('aa'.repeat(32));
+    // Active point identity and digest.
+    expect(within(view).getByTestId('nvram-review-active').textContent).toContain(POINT_C);
+    expect(within(view).getByTestId('nvram-review-active').textContent).toContain('aa'.repeat(32));
+    // The node's current state is summarised by identity and digest only.
+    const current = within(view).getByTestId('nvram-review-current');
+    expect(current.textContent).toContain('nvram');
+    expect(current.textContent).toContain('11'.repeat(32));
+    // Component effects: create/replace/unchanged plus omitted (delete) rows.
+    const effects = within(view).getByTestId('nvram-review-components');
+    expect(effects.textContent).toContain('nvram · replace');
+    expect(effects.textContent).toContain('startup · create');
+    expect(effects.textContent).toContain('private-config · unchanged');
+    expect(effects.textContent).toContain('vlan.dat · replace (deleted');
+    // Compatibility warnings, downtime and the explicit next-Saved guidance.
+    expect(within(view).getByTestId('nvram-review-mismatches').textContent).toContain('image');
+    expect(within(view).getByTestId('nvram-review-mismatches').textContent).toContain('iol-2024');
+    expect(within(view).getByTestId('nvram-review-mismatches').textContent).toContain('iol-2025');
+    expect(within(view).getByTestId('nvram-review-downtime').textContent).toContain('Keep the node stopped');
+    expect(within(view).getByTestId('nvram-review-next-boot').textContent).toContain('next Saved boot');
+  });
+
+  it('re-fetches the review with acknowledge_mismatch=true and restores with the new digest', async () => {
+    listNvramRecoveryPointsMock.mockResolvedValue(history());
+    reviewNvramRecoveryRestoreMock
+      .mockResolvedValueOnce(review({ review_digest: '11'.repeat(32) }))
+      .mockResolvedValueOnce(review({ acknowledged: true, review_digest: '22'.repeat(32) }));
+    renderDialog();
+    const rows = await screen.findAllByTestId('nvram-recovery-row');
+    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review' }));
+    await screen.findByTestId('nvram-restore-review');
+
+    // A required acknowledgement keeps the restore disabled…
+    const restoreButton = screen.getByRole('button', { name: 'Select for next Saved boot' }) as HTMLButtonElement;
+    expect(restoreButton.disabled).toBe(true);
+
+    // …and toggling it re-fetches the review before the restore can submit.
+    await fireEvent.click(screen.getByTestId('nvram-restore-acknowledge'));
+    await waitFor(() =>
+      expect(reviewNvramRecoveryRestoreMock).toHaveBeenLastCalledWith(LAB, 3, POINT_B, true)
+    );
+    const digest = await screen.findByTestId('nvram-review-digest');
+    expect(digest.textContent).toContain('22'.repeat(32));
+
+    restoreNvramRecoveryPointMock.mockResolvedValue({
+      kind: 'executed',
+      outcome: 'selected',
+      active: pointMeta(POINT_B, { active: true }),
+      next_boot: 'Saved'
+    });
+    await fireEvent.click(restoreButton);
+    await waitFor(() =>
+      expect(restoreNvramRecoveryPointMock).toHaveBeenCalledWith(LAB, 3, POINT_B, '22'.repeat(32), true)
+    );
+    // The false-acknowledgement digest is never submitted.
+    expect(restoreNvramRecoveryPointMock).not.toHaveBeenCalledWith(
+      LAB, 3, POINT_B, '11'.repeat(32), expect.anything()
+    );
+  });
+
+  it.each(['selected', 'already_selected'] as const)(
+    'a %s restore reloads the history and dispatches restored',
+    async (outcome) => {
+      listNvramRecoveryPointsMock.mockResolvedValue(history());
+      reviewNvramRecoveryRestoreMock.mockResolvedValue(
+        review({ mismatches: [], acknowledge_required: false, acknowledged: false })
+      );
+      render(NvramRecoveryDialogHarness, { props: NODE });
+      const rows = await screen.findAllByTestId('nvram-recovery-row');
+      await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review' }));
+      await screen.findByTestId('nvram-restore-review');
+
+      restoreNvramRecoveryPointMock.mockResolvedValue({
+        kind: 'executed',
+        outcome,
+        active: pointMeta(POINT_B, { active: true }),
+        next_boot: 'Saved'
+      });
+      await fireEvent.click(screen.getByRole('button', { name: 'Select for next Saved boot' }));
+
+      const status = await screen.findByTestId('nvram-restore-outcome');
+      expect(status.textContent).toContain(outcome);
+      expect(screen.getByTestId('restored-count').textContent).toBe('1');
+      expect(screen.getByTestId('restored-outcome').textContent).toBe(outcome);
+      await waitFor(() => expect(listNvramRecoveryPointsMock).toHaveBeenCalledTimes(2));
+    }
+  );
+
+  it('a running node cannot restore: the review refusal keeps the history', async () => {
+    listNvramRecoveryPointsMock.mockResolvedValue(history());
+    reviewNvramRecoveryRestoreMock.mockRejectedValue(new Error('The node is running.'));
+    renderDialog({ nodeStopped: false });
+    const rows = await screen.findAllByTestId('nvram-recovery-row');
+
+    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review' }));
+    const alert = await screen.findByTestId('nvram-restore-review-error');
+    expect(alert.textContent).toContain('The node is running.');
+    expect(restoreNvramRecoveryPointMock).not.toHaveBeenCalled();
+    // The history data is preserved: going back shows the untouched list.
+    await fireEvent.click(screen.getByTestId('nvram-review-back'));
+    expect(screen.getAllByTestId('nvram-recovery-row')).toHaveLength(3);
+    expect(listNvramRecoveryPointsMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('stale or unacknowledged refusals surface the server reason without touching the history', async () => {
+    listNvramRecoveryPointsMock.mockResolvedValue(history());
+    reviewNvramRecoveryRestoreMock.mockResolvedValue(
+      review({ mismatches: [], acknowledge_required: false, acknowledged: false })
+    );
+    renderDialog();
+    const rows = await screen.findAllByTestId('nvram-recovery-row');
+    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review' }));
+    await screen.findByTestId('nvram-restore-review');
+
+    const stale = Object.assign(new Error('The reviewed state is stale; run the review again.'), {
+      reason: 'stale_review'
+    });
+    restoreNvramRecoveryPointMock.mockRejectedValue(stale);
+    await fireEvent.click(screen.getByRole('button', { name: 'Select for next Saved boot' }));
+
+    const alert = await screen.findByTestId('nvram-restore-error');
+    expect(alert.textContent).toContain('stale');
+    // The history data is preserved: going back shows the untouched list.
+    await fireEvent.click(screen.getByTestId('nvram-review-back'));
+    expect(screen.getAllByTestId('nvram-recovery-row')).toHaveLength(3);
+    expect(listNvramRecoveryPointsMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('a 202 pending approval renders the approval-pending state without dispatching restored', async () => {
+    listNvramRecoveryPointsMock.mockResolvedValue(history());
+    reviewNvramRecoveryRestoreMock.mockResolvedValue(
+      review({ mismatches: [], acknowledge_required: false, acknowledged: false })
+    );
+    render(NvramRecoveryDialogHarness, { props: NODE });
+    const rows = await screen.findAllByTestId('nvram-recovery-row');
+    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review' }));
+    await screen.findByTestId('nvram-restore-review');
+
+    restoreNvramRecoveryPointMock.mockResolvedValue({
+      kind: 'approval_pending',
+      approval: {
+        id: 'approval-1',
+        operation: 'nvram_restore',
+        state: 'pending',
+        lab: `/${LAB}`,
+        node_id: 3,
+        node_name: 'core-r1',
+        review_digest: '33'.repeat(32),
+        expires_at: new Date(Date.now() + 5 * 60_000).toISOString()
+      }
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Select for next Saved boot' }));
+
+    const pending = await screen.findByTestId('nvram-restore-pending');
+    expect(pending.textContent).toContain('approval');
+    // A pending approval is not a completed restore: no restored event, no reload.
+    expect(screen.getByTestId('restored-count').textContent).toBe('0');
+    expect(listNvramRecoveryPointsMock).toHaveBeenCalledTimes(1);
   });
 });
