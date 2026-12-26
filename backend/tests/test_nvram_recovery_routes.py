@@ -9,7 +9,10 @@ dependency overridden — no appliance, hypervisor or host tool is required.
 """
 
 import asyncio
+import hashlib
+import io
 import json
+import shutil
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,8 +25,14 @@ from httpx import ASGITransport, AsyncClient
 
 from app.routers import lab_config_restore_approvals as restore_approvals
 from app.routers import lab_nvram_recovery, labs
+from app.services.node_nvram_recovery import NvramRecoveryEngine
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 from app.services.runtime.iol import IolLauncher
+from app.services.runtime.nvram_recovery import (
+    NativeCapture,
+    NativeComponent,
+    NvramRecoveryStore,
+)
 
 
 @pytest.fixture
@@ -1743,3 +1752,292 @@ def test_apply_consumes_the_approval_stale_when_the_recomputed_bindings_drift(
     replayed = _token_apply(approval_client, point_a, approval["id"])
     assert (replayed.status_code, replayed.json()["reason"]) == (409, "approval_stale")
     assert reached["restore"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Wipe retention, explicit purge, and temporary-file cleanup (#796, task 13).
+# ---------------------------------------------------------------------------
+
+IOL_WIPE_NODE = {
+    "id": 7,
+    "name": "iol-7",
+    "type": "iol",
+    "template": "iol",
+    "image": "i86bi-linux-l3",
+}
+
+
+class _StubIolAdapter:
+    """Capture-only adapter: no legacy archive, fixed application id."""
+
+    legacy_name = "iol-snapshot.tar"
+    platform = None
+
+    def __init__(self, payload: bytes = b"native-config") -> None:
+        self.payload = payload
+
+    def capture(self) -> NativeCapture:
+        return NativeCapture(
+            runtime={"platform": None, "application_id": 42, "vm_name": None, "vm_id": None},
+            components=(NativeComponent("nvram_00042", "nvram", self.payload),),
+            captured_at="2026-12-26T00:00:00Z",
+        )
+
+    def current(self) -> NativeCapture | None:
+        return self.capture()
+
+    def legacy(self) -> NativeCapture | None:
+        return None
+
+    @staticmethod
+    def native_archive(capture: NativeCapture) -> io.BytesIO:
+        return io.BytesIO()
+
+
+def populated_iol_engine(work_dir: Path) -> NvramRecoveryEngine:
+    """Two captured IOL points under ``work_dir``; the newest is active."""
+    engine = NvramRecoveryEngine(work_dir, "lab-wipe", IOL_WIPE_NODE, _StubIolAdapter())
+    engine.capture("one")
+    engine.adapter.payload = b"second-config"
+    engine.capture("two")
+    return engine
+
+
+def _publish_dynamips_point(store: NvramRecoveryStore, name: str) -> None:
+    rom = b"rom-bytes"
+    manifest = {
+        "version": 1,
+        "kind": "nvram-recovery-point",
+        "name": name,
+        "label": "dyn",
+        "captured_at": "2026-12-25T12:00:00Z",
+        "legacy_source": False,
+        "lab_id": "lab-wipe",
+        "node": {
+            "id": 7, "name": "dyn-7", "type": "dynamips",
+            "template": "c3725", "image": "c3725.image",
+        },
+        "runtime": {
+            "platform": "c3725", "application_id": None,
+            "vm_name": "nv_lab-wipe_n7", "vm_id": 7,
+        },
+        "files": [{
+            "name": "c3725_nv_lab-wipe_n7_rom",
+            "member": "files/c3725_nv_lab-wipe_n7_rom",
+            "component": "rom",
+            "bytes": len(rom),
+            "sha256": hashlib.sha256(rom).hexdigest(),
+        }],
+    }
+    store.publish(name, manifest, (NativeComponent("c3725_nv_lab-wipe_n7_rom", "rom", rom),))
+
+
+def _point_names(work_dir: Path) -> set[str]:
+    return {
+        path.name
+        for path in (work_dir / "nvram-recovery" / "points").iterdir()
+        if not path.name.startswith(".")
+    }
+
+
+def test_wipe_retains_complete_history_and_pointer(tmp_path):
+    work_dir = tmp_path / "1"
+    engine = populated_iol_engine(work_dir)
+    active = engine.list()[0]
+    (work_dir / ".saved-stale").mkdir()
+    result = NodeRuntimeService._wipe_local_work_dir(work_dir, purge=False)
+    assert {item["kind"] for item in result["retained"]} == {"nvram-recovery-point"}
+    assert {item["name"] for item in result["retained"]} == _point_names(work_dir)
+    assert len(result["retained"]) == 2
+    assert all(item["valid"] for item in result["retained"])
+    assert NvramRecoveryStore(work_dir).selection()["name"] == active["name"]
+    assert NvramRecoveryStore(work_dir).selection()["sha256"] == active["sha256"]
+    assert not (work_dir / ".saved-stale").exists()
+
+
+def test_wipe_retains_mixed_iol_and_dynamips_history_and_legacy_files(tmp_path):
+    work_dir = tmp_path / "1"
+    engine = populated_iol_engine(work_dir)
+    _publish_dynamips_point(engine.store, "20261225T120000Z-dyn.tar")
+    active = engine.store.selection()
+    iol_legacy = work_dir / "iol-snapshot.tar"
+    iol_legacy.write_bytes(b"legacy-iol")
+    dyn_legacy = work_dir / "dynamips-snapshot.tar"
+    dyn_legacy.write_bytes(b"legacy-dyn")
+
+    result = NodeRuntimeService._wipe_local_work_dir(work_dir, purge=False)
+
+    kinds = {item["kind"] for item in result["retained"]}
+    assert kinds == {"nvram-recovery-point", "iol-snapshot", "dynamips-snapshot"}
+    points = [item for item in result["retained"] if item["kind"] == "nvram-recovery-point"]
+    assert {item["name"] for item in points} == _point_names(work_dir)
+    assert len(points) == 3
+    assert NvramRecoveryStore(work_dir).selection()["sha256"] == active["sha256"]
+    assert iol_legacy.read_bytes() == b"legacy-iol"
+    assert dyn_legacy.read_bytes() == b"legacy-dyn"
+
+
+def test_wipe_removes_stale_workspaces_markers_and_temporary_files(tmp_path):
+    work_dir = tmp_path / "1"
+    engine = populated_iol_engine(work_dir)
+    active = engine.list()[0]
+    (work_dir / ".saved-stale").mkdir()
+    (work_dir / ".saved-stale" / "nvram_00042").write_bytes(b"stale")
+    (work_dir / ".dynamips-saved-stale").mkdir()
+    (work_dir / ".iol-source.json").write_bytes(b"{}")
+    (work_dir / ".dynamips-source.json").write_bytes(b"{}")
+    (work_dir / "nvram_00042").write_bytes(b"native")
+    (work_dir / "qmp.sock").touch()
+    store_root = work_dir / "nvram-recovery"
+    capture_tmp = store_root / "points" / ".20261226T000000Z-stale.tar.tmp"
+    capture_tmp.write_bytes(b"partial-capture")
+    pointer_tmp = store_root / ".active.json.tmp"
+    pointer_tmp.write_bytes(b"{}")
+
+    result = NodeRuntimeService._wipe_local_work_dir(work_dir, purge=False)
+
+    assert result["retained"]
+    assert not (work_dir / ".saved-stale").exists()
+    assert not (work_dir / ".dynamips-saved-stale").exists()
+    assert not (work_dir / ".iol-source.json").exists()
+    assert not (work_dir / ".dynamips-source.json").exists()
+    assert not (work_dir / "nvram_00042").exists()
+    assert not (work_dir / "qmp.sock").exists()
+    assert not capture_tmp.exists()
+    assert not pointer_tmp.exists()
+    # Every valid point and the exact active pointer survive cleanup.
+    assert {item["name"] for item in result["retained"]} == _point_names(work_dir)
+    assert NvramRecoveryStore(work_dir).selection()["name"] == active["name"]
+
+
+def test_wipe_retained_summaries_survive_corrupt_pointer(tmp_path):
+    work_dir = tmp_path / "1"
+    engine = populated_iol_engine(work_dir)
+    pointer = work_dir / "nvram-recovery" / "active.json"
+    pointer.write_bytes(b"garbage")
+
+    result = NodeRuntimeService._wipe_local_work_dir(work_dir, purge=False)
+
+    assert {item["name"] for item in result["retained"]} == _point_names(work_dir)
+    assert all(item["valid"] for item in result["retained"])
+    # The corrupt pointer is preserved for the operator, not silently deleted.
+    assert pointer.read_bytes() == b"garbage"
+    assert (work_dir / "nvram-recovery").is_dir()
+
+
+def test_wipe_retains_invalid_point_with_valid_false(tmp_path):
+    work_dir = tmp_path / "1"
+    engine = populated_iol_engine(work_dir)
+    corrupt_name = "20261225T000000Z-corrupt.tar"
+    _publish_dynamips_point(engine.store, corrupt_name)
+    (engine.store.points / corrupt_name).write_bytes(b"garbage")
+
+    result = NodeRuntimeService._wipe_local_work_dir(work_dir, purge=False)
+
+    by_name = {item["name"]: item for item in result["retained"]}
+    assert set(by_name) == _point_names(work_dir)
+    assert by_name[corrupt_name]["kind"] == "nvram-recovery-point"
+    assert by_name[corrupt_name]["valid"] is False
+    assert all(by_name[name]["valid"] for name in by_name if name != corrupt_name)
+    # The invalid archive is retained for explicit deletion, not hidden.
+    assert (engine.store.points / corrupt_name).read_bytes() == b"garbage"
+
+
+def test_wipe_leaves_unknown_store_files_and_dirs_alone(tmp_path):
+    work_dir = tmp_path / "1"
+    engine = populated_iol_engine(work_dir)
+    store_root = work_dir / "nvram-recovery"
+    unknown = store_root / "mystery.bin"
+    unknown.write_bytes(b"keep-me")
+    nested_tmp_dir = store_root / "scratch"
+    nested_tmp_dir.mkdir()
+    nested_tmp = nested_tmp_dir / ".20261226T000000Z-x.tar.tmp"
+    nested_tmp.write_bytes(b"keep-me")
+    not_exact = store_root / "points" / ".20261226T000000Z-x.tar.tmpx"
+    not_exact.write_bytes(b"keep-me")
+
+    result = NodeRuntimeService._wipe_local_work_dir(work_dir, purge=False)
+
+    assert unknown.read_bytes() == b"keep-me"
+    assert nested_tmp.read_bytes() == b"keep-me"
+    assert not_exact.read_bytes() == b"keep-me"
+    assert {item["name"] for item in result["retained"]} == _point_names(work_dir)
+    assert NvramRecoveryStore(work_dir).selection() is not None
+
+
+def test_wipe_unlinks_symlinked_store_root_without_traversing(tmp_path):
+    work_dir = tmp_path / "1"
+    populated_iol_engine(work_dir)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / ".active.json.tmp").write_bytes(b"keep-me")
+    (outside / "keep.txt").write_bytes(b"keep-me")
+    shutil.rmtree(work_dir / "nvram-recovery")
+    (work_dir / "nvram-recovery").symlink_to(outside, target_is_directory=True)
+    (work_dir / "nvram_00042").write_bytes(b"native")
+
+    result = NodeRuntimeService._wipe_local_work_dir(work_dir, purge=False)
+
+    assert result == {"retained": [], "purged": []}
+    assert not (work_dir / "nvram-recovery").exists()
+    assert (outside / ".active.json.tmp").read_bytes() == b"keep-me"
+    assert (outside / "keep.txt").read_bytes() == b"keep-me"
+    assert not (work_dir / "nvram_00042").exists()
+
+
+def test_purge_returns_complete_history_and_removes_store_and_temps(tmp_path):
+    work_dir = tmp_path / "1"
+    engine = populated_iol_engine(work_dir)
+    _publish_dynamips_point(engine.store, "20261225T120000Z-dyn.tar")
+    iol_legacy = work_dir / "iol-snapshot.tar"
+    iol_legacy.write_bytes(b"legacy-iol")
+    capture_tmp = engine.store.points / ".20261226T000000Z-stale.tar.tmp"
+    capture_tmp.write_bytes(b"partial-capture")
+    expected = NodeRuntimeService._local_config_artifacts(work_dir)
+    expected_names = _point_names(work_dir) | {iol_legacy.name}
+
+    purged = NodeRuntimeService._purge_local_config_artifacts(work_dir)
+
+    assert purged == expected
+    assert {item["name"] for item in purged} == expected_names
+    assert {item["kind"] for item in purged} == {"nvram-recovery-point", "iol-snapshot"}
+    assert not (work_dir / "nvram-recovery").exists()
+    assert not iol_legacy.exists()
+    assert not work_dir.exists()
+
+
+def test_wipe_and_purge_summaries_carry_no_native_payload(tmp_path):
+    work_dir = tmp_path / "1"
+    populated_iol_engine(work_dir)
+    secret = b"second-config"
+    assert any(secret in path.read_bytes() for path in (work_dir / "nvram-recovery" / "points").iterdir())
+
+    wiped = NodeRuntimeService._wipe_local_work_dir(work_dir, purge=False)
+    assert secret not in json.dumps(wiped).encode()
+    purged = NodeRuntimeService._wipe_local_work_dir(work_dir, purge=True)
+    assert secret not in json.dumps(purged).encode()
+    assert {item["kind"] for item in purged["purged"]} == {"nvram-recovery-point"}
+    assert not (work_dir / "nvram-recovery").exists()
+
+
+def test_wipe_with_purge_reports_point_history_for_node_delete(nvram_runtime):
+    fx = nvram_runtime
+    fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "first")
+    fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "second")
+
+    summary = fx.service.wipe_node(fx.lab_data, 7, purge=True)
+
+    assert summary["retained"] == []
+    assert {item["kind"] for item in summary["purged"]} == {"nvram-recovery-point"}
+    assert len(summary["purged"]) == 2
+    assert not fx.work_dir.exists()
+
+
+def test_service_purge_removes_recovery_store_and_reports_points(nvram_runtime):
+    fx = nvram_runtime
+    fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "first")
+
+    summary = fx.service.purge_config_backups(fx.lab_data, 7)
+
+    assert {item["kind"] for item in summary["purged"]} == {"nvram-recovery-point"}
+    assert not (fx.work_dir / "nvram-recovery").exists()

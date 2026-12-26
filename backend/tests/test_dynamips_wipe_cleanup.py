@@ -87,7 +87,7 @@ def test_dynamips_wipe_removes_base_artifacts_and_keeps_snapshot(saved_dyn_runti
 
     summary = fx.service.wipe_node(fx.lab_data, 7)
 
-    assert [item["kind"] for item in summary["retained"]] == ["nvram-recovery"]
+    assert [item["kind"] for item in summary["retained"]] == ["nvram-recovery-point"]
     assert (fx.work_dir / "nvram-recovery").is_dir()
     assert _remaining_node_artifacts(fx.vm_root) == []
     assert not (fx.vm_root / "c3725_i1_rommon_vars").exists()

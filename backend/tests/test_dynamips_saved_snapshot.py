@@ -346,7 +346,7 @@ def test_dynamips_wipe_retains_snapshot_and_purge_deletes_only_backups(saved_dyn
     slot0.write_bytes(b"flash-contents")
 
     summary = fx.service.wipe_node(fx.lab_data, 7)
-    assert [item["kind"] for item in summary["retained"]] == ["nvram-recovery"]
+    assert [item["kind"] for item in summary["retained"]] == ["nvram-recovery-point"]
     assert (fx.work_dir / "nvram-recovery").is_dir()
     assert not (fx.work_dir / SOURCE_NAME).exists()
     assert not list(fx.work_dir.glob(".dynamips-saved-*"))
@@ -359,7 +359,7 @@ def test_dynamips_wipe_retains_snapshot_and_purge_deletes_only_backups(saved_dyn
     slot0.write_bytes(b"post-wipe-flash")
     fx.service.capture_config_snapshot(fx.lab_data, 7)
     purged = fx.service.purge_config_backups(fx.lab_data, 7)
-    assert [item["kind"] for item in purged["purged"]] == ["nvram-recovery"]
+    assert {item["kind"] for item in purged["purged"]} == {"nvram-recovery-point"}
     assert not (fx.work_dir / "nvram-recovery").exists()
     assert fx.rom_path.exists() and slot0.read_bytes() == b"post-wipe-flash"
 

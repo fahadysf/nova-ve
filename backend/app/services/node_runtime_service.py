@@ -75,7 +75,7 @@ from app.services.node_config_diff import (
     verified_backup_source,
 )
 from app.services.console_recording import RECORDINGS_FOLDER
-from app.services.runtime.nvram_recovery import NvramRecoveryError
+from app.services.runtime.nvram_recovery import NvramRecoveryError, NvramRecoveryStore
 from app.services.runtime_mutex import RuntimeMutexContention, runtime_mutex
 from app.services.mac_address import is_unicast_mac
 from app.services.cloud_inventory_service import bridge_dhcp_enabled
@@ -3005,17 +3005,10 @@ class NodeRuntimeService:
                     })
             except OSError:
                 pass
-        recovery = work_dir / "nvram-recovery"
-        if recovery.is_dir() and not recovery.is_symlink():
-            try:
-                bytes_total = sum(
-                    path.stat().st_size
-                    for path in recovery.rglob("*")
-                    if path.is_file() and not path.is_symlink()
-                )
-            except OSError:
-                bytes_total = 0
-            artifacts.append({"kind": "nvram-recovery", "name": recovery.name, "bytes": bytes_total})
+        # One payload-free entry per versioned recovery point; enumeration
+        # never consults the active pointer, so corrupt pointers cannot hide
+        # history from wipe/purge accounting (#796, task 13).
+        artifacts.extend(NvramRecoveryStore(work_dir).artifact_summaries())
         for summary in list_config_backup_archives(work_dir):
             artifacts.append({"kind": "config-backup", **summary})
         return artifacts
@@ -3055,15 +3048,20 @@ class NodeRuntimeService:
             cls._remove_work_path(work_dir)
             return {"retained": [], "purged": purged}
         retained = cls._local_config_artifacts(work_dir)
-        if not retained:
-            cls._remove_work_path(work_dir)
-            return {"retained": [], "purged": []}
         keep_snapshots = {
             name
             for name in ("iol-snapshot.tar", "dynamips-snapshot.tar")
             if (work_dir / name).is_file() and not (work_dir / name).is_symlink()
         }
         keep_recovery = (work_dir / "nvram-recovery").is_dir() and not (work_dir / "nvram-recovery").is_symlink()
+        if keep_recovery:
+            # The whole store root survives the wipe (every archive, the
+            # exact active pointer, and unknown files); only recognized
+            # private temporary files are swept (#796, task 13).
+            NvramRecoveryStore(work_dir).remove_temporary_files()
+        if not retained and not keep_recovery:
+            cls._remove_work_path(work_dir)
+            return {"retained": [], "purged": []}
         keep_backups = {item["name"] for item in retained if item["kind"] == "config-backup"}
         for entry in work_dir.iterdir():
             if entry.name in keep_snapshots:

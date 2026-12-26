@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import tarfile
 import types
 
@@ -935,3 +936,155 @@ def test_list_orders_equal_mtime_collisions_by_numeric_suffix_newest_first(tmp_p
         info = path.lstat()
         before = stat_before[path.name]
         assert (info.st_mtime_ns, info.st_size) == (before.st_mtime_ns, before.st_size)
+
+
+# --- Task 13: artifact summaries and temporary-file cleanup (#796) ---------
+
+
+def test_artifact_summaries_return_one_payload_free_entry_per_point(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    first = publish(store)
+    second = iol_manifest()
+    second["name"] = "20261224T120100Z-next.tar"
+    second["files"][0]["sha256"] = hashlib.sha256(b"next").hexdigest()
+    store.publish(second["name"], second, (NativeComponent("nvram_00001", "nvram", b"next"),))
+
+    summaries = store.artifact_summaries()
+
+    assert [item["kind"] for item in summaries] == ["nvram-recovery-point"] * 2
+    assert [item["name"] for item in summaries] == [second["name"], first["name"]]
+    for item in summaries:
+        assert item["valid"] is True
+        assert item["bytes"] == (tmp_path / "nvram-recovery" / "points" / item["name"]).stat().st_size
+        assert len(item["sha256"]) == 64
+        assert set(item) == {"kind", "name", "bytes", "sha256", "valid"}
+
+
+def test_artifact_summaries_enumerate_without_any_pointer(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    first = publish(store)
+    second = iol_manifest()
+    second["name"] = "20261224T120100Z-next.tar"
+    second["files"][0]["sha256"] = hashlib.sha256(b"next").hexdigest()
+    store.publish(second["name"], second, (NativeComponent("nvram_00001", "nvram", b"next"),))
+
+    assert {item["name"] for item in store.artifact_summaries()} == {
+        first["name"], second["name"]
+    }
+
+
+def test_artifact_summaries_survive_corrupt_pointer(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    store.activate(published["name"])
+    (tmp_path / "nvram-recovery" / "active.json").write_text("{}", encoding="utf-8")
+
+    summaries = store.artifact_summaries()
+
+    assert [item["name"] for item in summaries] == [published["name"]]
+    assert summaries[0]["valid"] is True
+
+
+def test_artifact_summaries_mark_invalid_point_without_hiding_valid(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    corrupt_name = "20261224T120100Z-corrupt.tar"
+    target = drop_point(tmp_path, corrupt_name, b"garbage")
+
+    summaries = store.artifact_summaries()
+
+    by_name = {item["name"]: item for item in summaries}
+    assert set(by_name) == {published["name"], corrupt_name}
+    assert by_name[published["name"]]["valid"] is True
+    assert by_name[corrupt_name]["valid"] is False
+    assert by_name[corrupt_name]["sha256"] is None
+    assert by_name[corrupt_name]["bytes"] == target.stat().st_size
+    assert by_name[corrupt_name]["kind"] == "nvram-recovery-point"
+
+
+def test_artifact_summaries_ignore_unrelated_and_temporary_files(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    points = tmp_path / "nvram-recovery" / "points"
+    (points / "notes.txt").write_bytes(b"keep")
+    (points / ".20261224T120200Z-stale.tar.tmp").write_bytes(b"partial")
+    hidden = points / ".hidden"
+    hidden.mkdir()
+    (hidden / "20261224T120000Z-base.tar").write_bytes(b"keep")
+
+    summaries = store.artifact_summaries()
+
+    assert [item["name"] for item in summaries] == [published["name"]]
+
+
+def test_artifact_summaries_return_empty_for_missing_or_symlinked_points(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    assert store.artifact_summaries() == []
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root = tmp_path / "nvram-recovery"
+    root.symlink_to(outside, target_is_directory=True)
+    assert store.artifact_summaries() == []
+
+
+def test_remove_temporary_files_removes_only_exact_recognized_temps(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    root = tmp_path / "nvram-recovery"
+    capture_tmp = root / "points" / ".20261224T120200Z-stale.tar.tmp"
+    capture_tmp.write_bytes(b"partial")
+    pointer_tmp = root / ".active.json.tmp"
+    pointer_tmp.write_bytes(b"{}")
+    # Same names at the wrong level, non-exact suffixes, and unknown files stay.
+    root_level = root / ".20261224T120200Z-stale.tar.tmp"
+    root_level.write_bytes(b"keep")
+    suffix_x = root / "points" / ".20261224T120200Z-stale.tar.tmpx"
+    suffix_x.write_bytes(b"keep")
+    unrelated = root / "points" / ".other.tmp"
+    unrelated.write_bytes(b"keep")
+    nested_dir = root / "scratch"
+    nested_dir.mkdir()
+    nested_tmp = nested_dir / ".20261224T120200Z-stale.tar.tmp"
+    nested_tmp.write_bytes(b"keep")
+
+    removed = store.remove_temporary_files()
+
+    assert set(removed) == {
+        f"points/{capture_tmp.name}",
+        ".active.json.tmp",
+    }
+    assert not capture_tmp.exists()
+    assert not pointer_tmp.exists()
+    assert root_level.read_bytes() == b"keep"
+    assert suffix_x.read_bytes() == b"keep"
+    assert unrelated.read_bytes() == b"keep"
+    assert nested_tmp.read_bytes() == b"keep"
+    assert [item["name"] for item in store.list()] == [published["name"]]
+
+
+def test_remove_temporary_files_leaves_symlinked_temps_and_ignores_symlink_root(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    publish(store)
+    root = tmp_path / "nvram-recovery"
+    target = tmp_path / "outside-target"
+    target.write_bytes(b"keep-me")
+    temp_symlink = root / "points" / ".20261224T120200Z-stale.tar.tmp"
+    temp_symlink.symlink_to(target)
+    assert store.remove_temporary_files() == []
+    assert temp_symlink.is_symlink()
+    assert target.read_bytes() == b"keep-me"
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / ".active.json.tmp").write_bytes(b"keep-me")
+    shutil.rmtree(root)
+    root.symlink_to(outside, target_is_directory=True)
+    assert store.remove_temporary_files() == []
+    assert (outside / ".active.json.tmp").read_bytes() == b"keep-me"
+
+
+def test_remove_temporary_files_without_store_is_a_noop(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    assert store.remove_temporary_files() == []
+    (tmp_path / "nvram-recovery").write_bytes(b"junk")
+    assert store.remove_temporary_files() == []

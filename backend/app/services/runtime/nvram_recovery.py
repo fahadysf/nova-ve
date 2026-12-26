@@ -15,6 +15,8 @@ from typing import Any, BinaryIO
 
 POINT_NAME_RE = re.compile(r"^\d{8}T\d{6}Z(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?\.tar$")
 POINT_STAMP_LEN = len("20000101T000000Z")
+POINT_TEMP_RE = re.compile(r"^\.\d{8}T\d{6}Z(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?\.tar\.tmp$")
+POINTER_TEMP_NAME = ".active.json.tmp"
 HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 LABEL_RE = re.compile(r"[A-Za-z0-9 ._-]+")
 CAPTURED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
@@ -221,6 +223,32 @@ def _open_private_dir(path: Path) -> int:
     if stat.S_IMODE(info.st_mode) & 0o077:
         os.fchmod(directory_fd, 0o700)
     return directory_fd
+
+
+def _unlink_regular_no_follow(dir_fd: int, name: str) -> bool:
+    """Unlink ``name`` below ``dir_fd`` when it is a real regular file.
+
+    Symlinks are never followed, so a planted symlink at a recognized
+    temporary name is left for the operator instead of being unlinked.
+    """
+    try:
+        descriptor = os.open(
+            name,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK,
+            dir_fd=dir_fd,
+        )
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return False
+    finally:
+        os.close(descriptor)
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except OSError:
+        return False
+    return True
 
 
 def manifest_bytes(manifest: dict[str, Any]) -> bytes:
@@ -586,6 +614,90 @@ class NvramRecoveryStore:
             except (OSError, ValueError, UnicodeError, tarfile.TarError, NvramRecoveryError) as exc:
                 summaries.append({"name": path.name, "valid": False, "active": False, "error": str(exc)})
         return summaries
+
+    # -- wipe/purge retention accounting (#796, task 13) -------------------
+
+    def artifact_summaries(self) -> list[dict[str, Any]]:
+        """One payload-free metadata entry per versioned point.
+
+        Enumerates and verifies points without consulting the active pointer,
+        so a corrupt pointer can neither hide history nor break wipe
+        retention. Invalid points still get an entry with ``valid=False`` so
+        wipe keeps them (and their bytes) for explicit operator deletion.
+        """
+        try:
+            directory_fd = _open_dir_no_follow(self.points)
+        except OSError:
+            return []
+        try:
+            names = [
+                name
+                for name in os.listdir(directory_fd)
+                if not name.startswith(".") and POINT_NAME_RE.fullmatch(name)
+            ]
+        finally:
+            os.close(directory_fd)
+        summaries: list[dict[str, Any]] = []
+        for name in sorted(names, key=lambda item: _list_order_key(self.points / item)):
+            try:
+                with self.read(name) as point:
+                    summaries.append({
+                        "kind": "nvram-recovery-point",
+                        "name": point.name,
+                        "bytes": os.fstat(point.handle.fileno()).st_size,
+                        "sha256": point.archive_sha256,
+                        "valid": True,
+                    })
+            except (OSError, ValueError, UnicodeError, tarfile.TarError, NvramRecoveryError):
+                entry: dict[str, Any] = {
+                    "kind": "nvram-recovery-point",
+                    "name": name,
+                    "bytes": None,
+                    "sha256": None,
+                    "valid": False,
+                }
+                try:
+                    info = (self.points / name).lstat()
+                    if stat.S_ISREG(info.st_mode):
+                        entry["bytes"] = info.st_size
+                except OSError:
+                    pass
+                summaries.append(entry)
+        return summaries
+
+    def remove_temporary_files(self) -> list[str]:
+        """Remove recognized private temporary files below the store root.
+
+        Only exact capture temps (``.<point>.tmp`` in ``points/``) and the
+        pointer temp (``.active.json.tmp`` at the root) are candidates.
+        Unknown names, symlinks, and directories are left alone, nothing below
+        unknown directories is touched, and a symlinked store root is never
+        traversed. Returns the removed names relative to the store root.
+        """
+        removed: list[str] = []
+        try:
+            root_fd = _open_dir_no_follow(self.root)
+        except OSError:
+            return removed
+        try:
+            if _unlink_regular_no_follow(root_fd, POINTER_TEMP_NAME):
+                removed.append(POINTER_TEMP_NAME)
+            try:
+                points_fd = _open_dir_no_follow("points", dir_fd=root_fd)
+            except OSError:
+                points_fd = None
+            if points_fd is not None:
+                try:
+                    for name in os.listdir(points_fd):
+                        if POINT_TEMP_RE.fullmatch(name) and _unlink_regular_no_follow(
+                            points_fd, name
+                        ):
+                            removed.append(f"points/{name}")
+                finally:
+                    os.close(points_fd)
+        finally:
+            os.close(root_fd)
+        return removed
 
     def delete(self, name: str) -> None:
         selected = self.selection()
