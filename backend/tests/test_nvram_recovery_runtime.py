@@ -1041,3 +1041,26 @@ def test_capture_history_is_newest_first_within_one_timestamp_second(tmp_path, m
     history = engine.list()
     assert [item["name"] for item in history] == [newer["name"], older["name"]]
     assert [item["label"] for item in history] == ["aaa", "bbb"]
+
+
+def test_open_synthetic_legacy_returns_validated_bytes_after_late_corruption(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    IolLauncher.capture_snapshot(tmp_path, IolSource(application_id=1))
+    original = (tmp_path / "iol-snapshot.tar").read_bytes()
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    real_legacy = adapter.legacy
+    validated = {}
+
+    def corrupting_legacy():
+        capture = real_legacy()
+        validated["sha256"] = capture.archive_sha256
+        (tmp_path / "iol-snapshot.tar").write_bytes(b"corrupted after validation")
+        return capture
+
+    adapter.legacy = corrupting_legacy
+    engine = engine_for(tmp_path, adapter)
+    with engine.open("iol-snapshot.tar") as handle:
+        raw = handle.read()
+    assert (tmp_path / "iol-snapshot.tar").read_bytes() != original
+    assert raw == original
+    assert hashlib.sha256(raw).hexdigest() == validated["sha256"]

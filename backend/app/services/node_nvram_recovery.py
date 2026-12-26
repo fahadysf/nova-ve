@@ -11,6 +11,7 @@ restore build on this engine in a later change.
 from __future__ import annotations
 
 import hashlib
+import io
 import re
 import tarfile
 from datetime import UTC, datetime
@@ -124,7 +125,8 @@ class NvramRecoveryEngine:
 
     def capture(self, label: str | None = None) -> dict[str, Any]:
         label = validate_label(label)
-        if len(self.store.list()) >= MAX_RECOVERY_POINTS:
+        point_count = len(self.store.list())
+        if point_count >= MAX_RECOVERY_POINTS:
             raise NvramRecoveryError(
                 "point_limit",
                 "Delete an inactive recovery point before capturing another.",
@@ -132,14 +134,15 @@ class NvramRecoveryEngine:
             )
         if self._active_summary() is None:
             legacy = self.adapter.legacy()
-            if legacy is not None and not self.store.list():
+            if legacy is not None and point_count == 0:
                 name = unique_point_name(self.store, "legacy")
                 self.store.publish(
                     name,
                     self.manifest(name, legacy, LEGACY_IMPORT_LABEL, True),
                     legacy.components,
                 )
-        if len(self.store.list()) >= MAX_RECOVERY_POINTS:
+                point_count += 1
+        if point_count >= MAX_RECOVERY_POINTS:
             raise NvramRecoveryError(
                 "point_limit",
                 "Delete an inactive recovery point before capturing another.",
@@ -173,6 +176,8 @@ class NvramRecoveryEngine:
         if name == self.adapter.legacy_name and self._active_summary() is None:
             legacy = self.adapter.legacy()
             if legacy is not None:
+                if legacy.archive_data is not None:
+                    return io.BytesIO(legacy.archive_data)
                 try:
                     return (self.work_dir / self.adapter.legacy_name).open("rb")
                 except OSError as exc:
@@ -198,6 +203,8 @@ class NvramRecoveryEngine:
             raise NvramRecoveryError(
                 "point_not_found", "No active NVRAM recovery point is available.", status=404
             )
+        if legacy.archive_data is not None:
+            return io.BytesIO(legacy.archive_data)
         return self.adapter.native_archive(legacy)
 
     def delete(self, name: str) -> None:

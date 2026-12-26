@@ -85,6 +85,7 @@ class IolNvramAdapter:
             archive_name=self.legacy_name,
             archive_sha256=hashlib.sha256(raw).hexdigest(),
             archive_bytes=len(raw),
+            archive_data=raw,
         )
 
     @staticmethod

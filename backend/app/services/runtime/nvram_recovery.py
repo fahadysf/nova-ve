@@ -54,6 +54,7 @@ class NativeCapture:
     archive_name: str | None = None
     archive_sha256: str | None = None
     archive_bytes: int | None = None
+    archive_data: bytes | None = None
 
 
 @dataclass(frozen=True)
