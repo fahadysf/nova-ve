@@ -665,7 +665,12 @@ def test_read_rejects_group_readable_archive(tmp_path):
 def test_read_rejects_symlink_point(tmp_path):
     publish(NvramRecoveryStore(tmp_path))
     points = tmp_path / "nvram-recovery" / "points"
-    os.symlink(points / "20261224T120000Z-base.tar", points / "20261224T120100Z-link.tar")
+    link = points / "20261224T120100Z-link.tar"
+    os.symlink(points / "20261224T120000Z-base.tar", link)
+    base_mtime = (0, 1_700_000_000)
+    link_mtime = (0, 1_700_000_100)
+    os.utime(points / "20261224T120000Z-base.tar", base_mtime)
+    os.utime(link, link_mtime, follow_symlinks=False)
     store = NvramRecoveryStore(tmp_path)
     with pytest.raises(NvramRecoveryError):
         store.read("20261224T120100Z-link.tar")
