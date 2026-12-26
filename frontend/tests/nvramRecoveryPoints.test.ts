@@ -204,8 +204,34 @@ describe('nvramRecoveryPoints client (#796)', () => {
     });
   });
 
-  it('builds the exact versioned download URL with the encoded name', () => {
-    const name = '20261220T120000Z-my point.tar';
+  it('maps the backend flattened comparison entries exactly, with no per-side fields', async () => {
+    const payload = {
+      left: { name: 'a.tar', sha256: 'aa'.repeat(32), manifest_sha256: 'ab'.repeat(32) },
+      right: { name: 'b.tar', sha256: 'bb'.repeat(32), manifest_sha256: 'bc'.repeat(32) },
+      components: [
+        { name: 'nvram', component: 'nvram', bytes: 2048, sha256: 'cc'.repeat(32), status: 'changed' },
+        { name: 'startup', component: 'startup', bytes: 512, sha256: 'dd'.repeat(32), status: 'removed' },
+        { name: 'vlan.dat', component: 'vlan.dat', bytes: 128, sha256: 'ee'.repeat(32), status: 'added' },
+        { name: 'private-config', component: 'private-config', bytes: 64, sha256: 'ff'.repeat(32), status: 'unchanged' }
+      ]
+    };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(envelope(payload));
+
+    const result = await compareNvramRecoveryPoints(LAB, NODE_ID, 'a.tar', 'b.tar');
+    expect(result.left).toEqual(payload.left);
+    expect(result.right).toEqual(payload.right);
+    expect(result.components).toEqual(payload.components);
+    for (const entry of result.components) {
+      // The backend flattens each entry to one side's facts plus its status;
+      // per-side objects must not exist or be read.
+      // @ts-expect-error per-side fields do not exist on flattened entries
+      expect(entry.left).toBeUndefined();
+      // @ts-expect-error per-side fields do not exist on flattened entries
+      expect(entry.right).toBeUndefined();
+    }
+  });
+
+  it('builds the exact versioned download URL with the encoded name', () => {    const name = '20261220T120000Z-my point.tar';
     expect(nvramRecoveryDownloadUrl(LAB, NODE_ID, name)).toBe(
       `${BASE}/${encodeURIComponent(name)}`
     );

@@ -52,15 +52,19 @@ export interface NvramComparisonSide {
 
 export type NvramCompareStatus = 'added' | 'removed' | 'changed' | 'unchanged';
 
-/** One component entry of a comparison; the absent side is null. */
+/**
+ * One flattened component entry of a `compare` result (`compare_component_sets`):
+ * the surviving side's identity facts plus its status against the other side.
+ * The backend never emits per-entry `left`/`right` objects — the absent side
+ * is expressed solely through the status (`added` = right-only, `removed` =
+ * left-only).
+ */
 export interface NvramComparisonComponent {
   name: string | null;
   component: string;
   bytes: number;
   sha256: string;
   status: NvramCompareStatus;
-  left?: NvramComponentMeta | null;
-  right?: NvramComponentMeta | null;
 }
 
 /** The `compare` result: two identities plus a hash-only component diff. */
@@ -69,6 +73,22 @@ export interface NvramComparison {
   right: NvramComparisonSide;
   components: NvramComparisonComponent[];
 }
+
+/**
+ * Compile-time guard (#796): `compare` entries are exactly the backend's
+ * flattened `{name, component, bytes, sha256, status}` — reintroducing a
+ * fabricated per-side field fails `npm run check` here instead of drifting
+ * from `compare_component_sets`.
+ */
+type ExactKeys<T, K extends PropertyKey> = Exclude<keyof T, K> extends never
+  ? Exclude<K, keyof T> extends never
+    ? true
+    : never
+  : never;
+const _FLATTENED_COMPARE_ENTRY: ExactKeys<
+  NvramComparisonComponent,
+  'name' | 'component' | 'bytes' | 'sha256' | 'status'
+> = true;
 
 /** Point identity as carried by restore reviews and results. */
 export interface NvramPointMeta {
