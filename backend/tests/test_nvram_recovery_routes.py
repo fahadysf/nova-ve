@@ -25,6 +25,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app.routers import lab_config_restore_approvals as restore_approvals
 from app.routers import lab_nvram_recovery, labs
+from app.services.lab_bundle import export_lab_bundle
 from app.services.node_nvram_recovery import NvramRecoveryEngine
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 from app.services.runtime.iol import IolLauncher
@@ -33,6 +34,7 @@ from app.services.runtime.nvram_recovery import (
     NativeComponent,
     NvramRecoveryStore,
 )
+from tests.test_dynamips_saved_snapshot import saved_dyn_runtime
 
 
 @pytest.fixture
@@ -856,6 +858,7 @@ def remote_nvram_host(nvram_runtime, tmp_path, monkeypatch):
         lab_data=nvram_runtime.lab_data,
         lock_held=lock_held,
         service=nvram_runtime.service,
+        settings=nvram_runtime.settings,
         work_dir=nvram_runtime.work_dir,
     )
 
@@ -2041,3 +2044,186 @@ def test_service_purge_removes_recovery_store_and_reports_points(nvram_runtime):
 
     assert {item["kind"] for item in summary["purged"]} == {"nvram-recovery-point"}
     assert not (fx.work_dir / "nvram-recovery").exists()
+
+
+# ---------------------------------------------------------------------------
+# Bundle export: versioned history as additive artifacts (#796, task 14)
+# ---------------------------------------------------------------------------
+
+
+def _export_sample_bundle(service, lab_data, labs_dir):
+    lab_file = labs_dir / "sample.json"
+    return export_lab_bundle("sample.json", lab_data, service=service, lab_file=lab_file)
+
+
+def _bundle_member_bytes(archive_path: Path, member: str) -> bytes:
+    with tarfile.open(archive_path, "r:gz") as bundle:
+        return bundle.extractfile(member).read()
+
+
+def _write_legacy_iol_snapshot(fx):
+    IolLauncher.capture_snapshot(fx.work_dir, IolLauncher._validated_source({
+        "workspace": ".", "application_id": fx.application_id, "pid": 4321,
+        "pid_create_time": None,
+    }))
+
+
+def _assert_history_artifacts_match_store(archive_path, manifest, store_dir, expected):
+    entries = [item for item in manifest["artifacts"] if item["kind"] == "nvram-recovery-point"]
+    assert sorted(item["name"] for item in entries) == sorted(expected)
+    for item in entries:
+        assert item["member"] == f"artifacts/7/nvram-recovery/points/{item['name']}"
+        data = _bundle_member_bytes(archive_path, item["member"])
+        on_disk = (store_dir / "nvram-recovery" / "points" / item["name"]).read_bytes()
+        assert data == on_disk
+        assert item["sha256"] == hashlib.sha256(data).hexdigest()
+
+
+def test_bundle_export_iol_history_includes_every_point_with_one_active_marker(nvram_runtime):
+    fx = nvram_runtime
+    fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "first")
+    fx.native_path.write_bytes(b"changed-config")
+    second = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "second")
+    summaries = {
+        item["name"]: item
+        for item in NvramRecoveryStore(fx.work_dir).list()
+    }
+    assert len(summaries) == 2
+
+    archive_path, manifest = _export_sample_bundle(fx.service, fx.lab_data, fx.settings.LABS_DIR)
+    try:
+        _assert_history_artifacts_match_store(archive_path, manifest, fx.work_dir, summaries)
+        entries = [
+            item for item in manifest["artifacts"]
+            if item["kind"] == "nvram-recovery-point"
+        ]
+        assert [item["name"] for item in entries if item.get("active") is True] == [second["name"]]
+        assert all(
+            "active" not in item
+            for item in entries
+            if item["name"] != second["name"]
+        )
+        assert not any(item["kind"] == "iol-snapshot" for item in manifest["artifacts"])
+    finally:
+        archive_path.unlink(missing_ok=True)
+
+
+def test_bundle_export_dynamips_history_includes_every_point_with_one_active_marker(saved_dyn_runtime):
+    fx = saved_dyn_runtime
+    fx.service.start_node(fx.lab_data, 7)
+    fx.service.stop_node(fx.lab_data, 7)
+    fx.service.capture_config_snapshot(fx.lab_data, 7)
+    fx.rom_path.write_bytes(b"changed-nvram")
+    fx.service.capture_config_snapshot(fx.lab_data, 7)
+    summaries = {
+        item["name"]: item
+        for item in NvramRecoveryStore(fx.work_dir).list()
+    }
+    assert len(summaries) == 2
+    active_name = next(name for name, item in summaries.items() if item["active"])
+
+    archive_path, manifest = _export_sample_bundle(fx.service, fx.lab_data, fx.settings.LABS_DIR)
+    try:
+        entries = [
+            item for item in manifest["artifacts"]
+            if item["kind"] == "nvram-recovery-point"
+        ]
+        assert sorted(item["name"] for item in entries) == sorted(summaries)
+        for item in entries:
+            assert item["member"] == f"artifacts/7/nvram-recovery/points/{item['name']}"
+            assert item.get("platform") == "c3725"
+            data = _bundle_member_bytes(archive_path, item["member"])
+            on_disk = (fx.work_dir / "nvram-recovery" / "points" / item["name"]).read_bytes()
+            assert data == on_disk
+            assert item["sha256"] == hashlib.sha256(data).hexdigest()
+        assert [item["name"] for item in entries if item.get("active") is True] == [active_name]
+        assert not any(item["kind"] == "dynamips-snapshot" for item in manifest["artifacts"])
+    finally:
+        archive_path.unlink(missing_ok=True)
+
+
+def test_bundle_export_without_pointer_keeps_inactive_history_and_legacy_fallback(nvram_runtime):
+    fx = nvram_runtime
+    fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "one")
+    _write_legacy_iol_snapshot(fx)
+    (fx.work_dir / "nvram-recovery" / "active.json").unlink()
+    summaries = {
+        item["name"]: item
+        for item in NvramRecoveryStore(fx.work_dir).list()
+    }
+    assert summaries and not any(item["active"] for item in summaries.values())
+
+    archive_path, manifest = _export_sample_bundle(fx.service, fx.lab_data, fx.settings.LABS_DIR)
+    try:
+        _assert_history_artifacts_match_store(archive_path, manifest, fx.work_dir, summaries)
+        points = [
+            item for item in manifest["artifacts"]
+            if item["kind"] == "nvram-recovery-point"
+        ]
+        assert all("active" not in item for item in points)
+        legacy = next(item for item in manifest["artifacts"] if item["kind"] == "iol-snapshot")
+        assert legacy["member"] == "artifacts/7/iol-snapshot.tar"
+        legacy_bytes = _bundle_member_bytes(archive_path, legacy["member"])
+        with tarfile.open(fileobj=io.BytesIO(legacy_bytes), mode="r:") as inner:
+            member = inner.extractfile(f"nvram_{fx.application_id:05d}")
+            assert member.read() == b"initial-config"
+    finally:
+        archive_path.unlink(missing_ok=True)
+
+
+def test_bundle_export_with_active_pointer_omits_ignored_legacy_duplicate(nvram_runtime):
+    fx = nvram_runtime
+    _write_legacy_iol_snapshot(fx)
+    fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "one")
+    fx.native_path.write_bytes(b"changed-config")
+    second = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "two")
+    summaries = {
+        item["name"]: item
+        for item in NvramRecoveryStore(fx.work_dir).list()
+    }
+    assert len(summaries) == 3  # lazy legacy import + two native captures
+
+    archive_path, manifest = _export_sample_bundle(fx.service, fx.lab_data, fx.settings.LABS_DIR)
+    try:
+        _assert_history_artifacts_match_store(archive_path, manifest, fx.work_dir, summaries)
+        entries = [
+            item for item in manifest["artifacts"]
+            if item["kind"] == "nvram-recovery-point"
+        ]
+        assert [item["name"] for item in entries if item.get("active") is True] == [second["name"]]
+        assert not any(item["kind"] == "iol-snapshot" for item in manifest["artifacts"])
+    finally:
+        archive_path.unlink(missing_ok=True)
+
+
+def test_bundle_export_remote_node_streams_full_history_through_agent(remote_nvram_host):
+    fx = remote_nvram_host
+    fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "one")
+    fx.agent_native.write_bytes(b"agent-changed")
+    second = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "two")
+    agent_summaries = {
+        item["name"]: item
+        for item in NvramRecoveryStore(fx.agent_work).list()
+    }
+    assert len(agent_summaries) == 2
+    assert not (fx.work_dir / "nvram-recovery").exists()
+
+    archive_path, manifest = _export_sample_bundle(fx.service, fx.lab_data, fx.settings.LABS_DIR)
+    try:
+        entries = [
+            item for item in manifest["artifacts"]
+            if item["kind"] == "nvram-recovery-point"
+        ]
+        assert sorted(item["name"] for item in entries) == sorted(agent_summaries)
+        for item in entries:
+            data = _bundle_member_bytes(archive_path, item["member"])
+            on_disk = (fx.agent_work / "nvram-recovery" / "points" / item["name"]).read_bytes()
+            assert data == on_disk
+            assert item["sha256"] == hashlib.sha256(data).hexdigest()
+        assert [item["name"] for item in entries if item.get("active") is True] == [second["name"]]
+        assert not any(item["kind"] == "iol-snapshot" for item in manifest["artifacts"])
+        actions = [call["action"] for call in fx.calls]
+        assert actions.count("list") >= 1
+        assert actions.count("open") == 2
+    finally:
+        archive_path.unlink(missing_ok=True)
