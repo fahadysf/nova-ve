@@ -469,7 +469,7 @@ class NvramRecoveryEngine:
             effects.append({**entry, "action": action, "omitted": False})
         for entry in current_files:
             if entry["component"] not in selected_components:
-                effects.append({**entry, "action": "unchanged", "omitted": True})
+                effects.append({**entry, "action": "replace", "omitted": True})
         return effects
 
     @staticmethod

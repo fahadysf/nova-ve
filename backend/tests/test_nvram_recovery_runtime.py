@@ -1241,13 +1241,13 @@ def test_review_dynamips_reports_replace_create_and_omit_effects(tmp_path):
     review = engine.review(rom_only["name"])
     effects = {item["component"]: item for item in review["components"]}
     assert effects["rom"]["action"] == "unchanged"
-    assert effects["rommon_vars"]["action"] == "unchanged"
+    assert effects["rommon_vars"]["action"] == "replace"
     assert effects["rommon_vars"]["omitted"] is True
     (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-c")
     review = engine.review(rom_only["name"])
     effects = {item["component"]: item for item in review["components"]}
     assert effects["rom"]["action"] == "replace"
-    assert effects["rommon_vars"]["action"] == "unchanged"
+    assert effects["rommon_vars"]["action"] == "replace"
     assert effects["rommon_vars"]["omitted"] is True
 
 
