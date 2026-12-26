@@ -188,6 +188,27 @@ def _collect_console_runs(lab_file: Path, lab_id: str, node_id: int) -> list[_Ar
     return artifacts
 
 
+def _local_native_nvram_archive(
+    service: Any, lab_data: dict[str, Any], node_id: int, lab_id: str
+) -> bytes | None:
+    """Runtime-native active archive for a local node without a legacy snapshot.
+
+    Nodes captured after #796 keep versioned recovery history instead of the
+    legacy ``iol-snapshot.tar``/``dynamips-snapshot.tar``; export the active
+    point in the same runtime-native format. Absent history means no artifact.
+    """
+    from app.services.node_runtime_service import NodeRuntimeError
+    from app.services.runtime.nvram_recovery import NvramRecoveryError
+
+    try:
+        with service._node_lifecycle_lock(lab_id, node_id):
+            handle = service._local_nvram_engine(lab_data, node_id).open_legacy_active()
+        with handle:
+            return _read_stream(handle)
+    except (NvramRecoveryError, NodeRuntimeError):
+        return None
+
+
 def _collect_node_artifacts(
     lab_data: dict[str, Any], node_id: int, node: dict[str, Any], *, service: Any, lab_file: Path
 ) -> list[_Artifact]:
@@ -252,6 +273,8 @@ def _collect_node_artifacts(
                     data = _read_stream(handle)
             except IolError:
                 data = None
+            if data is None:
+                data = _local_native_nvram_archive(service, lab_data, node_id, lab_id)
             if data is not None:
                 artifacts.append(_Artifact(
                     node_id, "iol-snapshot", "iol-snapshot.tar",
@@ -264,6 +287,8 @@ def _collect_node_artifacts(
                     data = _read_stream(handle)
             except DynamipsSnapshotError:
                 data = None
+            if data is None:
+                data = _local_native_nvram_archive(service, lab_data, node_id, lab_id)
             if data is not None:
                 artifacts.append(_Artifact(
                     node_id, "dynamips-snapshot", "dynamips-snapshot.tar",

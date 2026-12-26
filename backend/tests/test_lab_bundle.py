@@ -40,6 +40,8 @@ from app.services.node_config_backup import (
 from app.services.node_runtime_service import NodeRuntimeService
 from app.services.runtime.dynamips_snapshot import DynamipsSnapshotStore, DynamipsSource
 from app.services.runtime.iol import IolLauncher
+from tests.test_dynamips_saved_snapshot import saved_dyn_runtime
+from tests.test_iol_saved_snapshot import saved_runtime
 
 
 class _FakeGuestfish:
@@ -457,3 +459,53 @@ def test_remote_iol_without_snapshot_exports_and_agent_errors_propagate(bundle_e
     with pytest.raises(ClusterError) as excinfo:
         export_lab_bundle(fx.lab_path, fx.lab_data, service=fx.service, lab_file=fx.lab_file)
     assert excinfo.value.status == 503
+
+
+def _bundle_member(archive_path: Path, member: str) -> bytes:
+    with tarfile.open(archive_path, "r:gz") as bundle:
+        return bundle.extractfile(member).read()
+
+
+def test_bundle_exports_versioned_iol_nvram_when_legacy_tar_absent(saved_runtime):
+    fx = saved_runtime
+    fx.service.capture_iol_snapshot(fx.lab_data, 7)  # versioned point; no legacy tar
+    assert not (fx.work_dir / "iol-snapshot.tar").exists()
+    lab_file = fx.settings.LABS_DIR / "sample.json"
+
+    archive_path, manifest = export_lab_bundle(
+        "sample.json", fx.lab_data, service=fx.service, lab_file=lab_file
+    )
+    try:
+        entry = next(item for item in manifest["artifacts"] if item["kind"] == "iol-snapshot")
+        assert entry["node_id"] == 7
+        assert entry["member"] == "artifacts/7/iol-snapshot.tar"
+        native = _bundle_member(archive_path, entry["member"])
+        with tarfile.open(fileobj=io.BytesIO(native), mode="r:") as archive:
+            members = archive.getmembers()
+            assert len(members) == 1
+            assert archive.extractfile(members[0]).read() == b"legacy-native-state"
+    finally:
+        archive_path.unlink(missing_ok=True)
+
+
+def test_bundle_exports_versioned_dynamips_nvram_when_legacy_tar_absent(saved_dyn_runtime):
+    fx = saved_dyn_runtime
+    fx.service.start_node(fx.lab_data, 7)
+    fx.service.stop_node(fx.lab_data, 7)
+    fx.service.capture_config_snapshot(fx.lab_data, 7)  # versioned point; no legacy tar
+    assert not (fx.work_dir / "dynamips-snapshot.tar").exists()
+    lab_file = fx.settings.LABS_DIR / "sample.json"
+
+    archive_path, manifest = export_lab_bundle(
+        "sample.json", fx.lab_data, service=fx.service, lab_file=lab_file
+    )
+    try:
+        entry = next(item for item in manifest["artifacts"] if item["kind"] == "dynamips-snapshot")
+        assert entry["node_id"] == 7
+        assert entry["member"] == "artifacts/7/dynamips-snapshot.tar"
+        native = _bundle_member(archive_path, entry["member"])
+        with tarfile.open(fileobj=io.BytesIO(native), mode="r:") as archive:
+            member = next(m for m in archive.getmembers() if m.name.endswith("_rom"))
+            assert archive.extractfile(member).read() == b"default-nvram-state"
+    finally:
+        archive_path.unlink(missing_ok=True)
