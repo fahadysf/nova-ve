@@ -176,6 +176,34 @@ describe('nvramRecoveryPoints client (#796)', () => {
     expect(JSON.parse(String(init?.body))).toEqual({ acknowledge_mismatch: true });
   });
 
+  it('types the restore outcome as exactly the engine\'s two values', async () => {
+    const selected: NvramRestoreResult = {
+      outcome: 'selected',
+      active: {
+        name: 'a.tar',
+        label: 'pre-change',
+        captured_at: '2026-12-20T12:00:00Z',
+        bytes: 4096,
+        sha256: 'aa'.repeat(32),
+        manifest_sha256: 'ab'.repeat(32),
+        legacy_source: false,
+        active: true
+      },
+      next_boot: 'Saved'
+    };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      envelope({ ...selected, outcome: 'already_selected' })
+    );
+    const replayed = await restoreNvramRecoveryPoint(LAB, NODE_ID, 'a.tar', 'dd'.repeat(32), false);
+    expect(replayed.outcome).toBe('already_selected');
+    expect(selected.outcome).toBe('selected');
+    // Compile-time guard (checked by npm run check): no other outcome value
+    // is assignable; a config-backup style 'restored' must not typecheck.
+    // @ts-expect-error the engine only returns 'selected' | 'already_selected'
+    const bogus: NvramRestoreResult['outcome'] = 'restored';
+    expect(bogus).toBe('restored');
+  });
+
   it('restores with the review digest and acknowledgement', async () => {
     const resultPayload: NvramRestoreResult = {
       outcome: 'selected',
@@ -209,10 +237,34 @@ describe('nvramRecoveryPoints client (#796)', () => {
       left: { name: 'a.tar', sha256: 'aa'.repeat(32), manifest_sha256: 'ab'.repeat(32) },
       right: { name: 'b.tar', sha256: 'bb'.repeat(32), manifest_sha256: 'bc'.repeat(32) },
       components: [
-        { name: 'nvram', component: 'nvram', bytes: 2048, sha256: 'cc'.repeat(32), status: 'changed' },
-        { name: 'startup', component: 'startup', bytes: 512, sha256: 'dd'.repeat(32), status: 'removed' },
-        { name: 'vlan.dat', component: 'vlan.dat', bytes: 128, sha256: 'ee'.repeat(32), status: 'added' },
-        { name: 'private-config', component: 'private-config', bytes: 64, sha256: 'ff'.repeat(32), status: 'unchanged' }
+        {
+          name: 'nvram',
+          component: 'nvram',
+          bytes: 2048,
+          sha256: 'cc'.repeat(32),
+          status: 'changed'
+        },
+        {
+          name: 'startup',
+          component: 'startup',
+          bytes: 512,
+          sha256: 'dd'.repeat(32),
+          status: 'removed'
+        },
+        {
+          name: 'vlan.dat',
+          component: 'vlan.dat',
+          bytes: 128,
+          sha256: 'ee'.repeat(32),
+          status: 'added'
+        },
+        {
+          name: 'private-config',
+          component: 'private-config',
+          bytes: 64,
+          sha256: 'ff'.repeat(32),
+          status: 'unchanged'
+        }
       ]
     };
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(envelope(payload));
@@ -231,7 +283,8 @@ describe('nvramRecoveryPoints client (#796)', () => {
     }
   });
 
-  it('builds the exact versioned download URL with the encoded name', () => {    const name = '20261220T120000Z-my point.tar';
+  it('builds the exact versioned download URL with the encoded name', () => {
+    const name = '20261220T120000Z-my point.tar';
     expect(nvramRecoveryDownloadUrl(LAB, NODE_ID, name)).toBe(
       `${BASE}/${encodeURIComponent(name)}`
     );

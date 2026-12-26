@@ -34,7 +34,8 @@
   let labelInput = '';
   let capturing = false;
   let captureError = '';
-  let deleting = false;
+  let confirmDeleteName = '';
+  let deletingName = '';
   let deleteError = '';
   let closed = false;
 
@@ -44,7 +45,7 @@
   let modalEl: HTMLDivElement | null = null;
   let returnFocusEl: HTMLElement | null = null;
 
-  $: canCapture = nodeStopped && !capturing && !deleting;
+  $: canCapture = nodeStopped && !capturing && !deletingName;
 
   function formatCaptured(value: string | null | undefined): string {
     if (!value) return 'unknown time';
@@ -91,22 +92,37 @@
     }
   }
 
-  async function remove(name: string) {
-    if (deleting || capturing) return;
-    if (!window.confirm(`Delete NVRAM recovery point "${name}"? This cannot be undone.`)) return;
+  /** Inline confirmation for one inactive-valid row; the row names the point. */
+  function askDelete(name: string) {
+    if (deletingName || capturing) return;
+    const target = points.find((item) => item.name === name);
+    if (!target || !target.valid || target.active) return;
+    confirmDeleteName = name;
+    deleteError = '';
+  }
+
+  function cancelDelete() {
+    confirmDeleteName = '';
+  }
+
+  async function confirmDelete() {
+    const name = confirmDeleteName;
+    if (!name || deletingName || capturing) return;
     const generation = ++actionGeneration;
-    deleting = true;
+    deletingName = name;
     deleteError = '';
     try {
       await deleteNvramRecoveryPoint(labId, nodeId, name);
       if (closed || generation !== actionGeneration) return;
+      confirmDeleteName = '';
       await load();
     } catch (error) {
       if (closed || generation !== actionGeneration) return;
+      confirmDeleteName = '';
       deleteError =
         error instanceof Error ? error.message : 'Could not delete the recovery point.';
     } finally {
-      if (!closed && generation === actionGeneration) deleting = false;
+      if (!closed && generation === actionGeneration) deletingName = '';
     }
   }
 
@@ -266,11 +282,11 @@
                   <button
                     type="button"
                     class="rounded-full border border-gray-700 px-2.5 py-1 text-[10px] uppercase tracking-[0.05em] text-gray-300 transition hover:border-red-500 hover:text-white disabled:opacity-40"
-                    disabled={!point.valid || point.active || deleting || capturing}
+                    disabled={!point.valid || point.active || deletingName !== '' || capturing}
                     title={point.active
                       ? 'The active recovery point cannot be deleted'
                       : 'Delete this recovery point'}
-                    on:click={() => remove(point.name)}
+                    on:click={() => askDelete(point.name)}
                   >
                     Delete
                   </button>
@@ -285,6 +301,38 @@
                   {/if}
                 </div>
               </div>
+              {#if deletingName === point.name}
+                <p class="mt-1 text-[11px] text-gray-400" role="status">Deleting…</p>
+              {/if}
+              {#if confirmDeleteName === point.name}
+                <div
+                  class="mt-2 rounded-lg border border-red-800/60 bg-red-950/30 px-3 py-2"
+                  role="alert"
+                  data-testid="nvram-delete-confirm"
+                >
+                  <p class="text-[11px] text-red-200">
+                    Delete {point.name}? The archive is removed permanently and cannot be undone.
+                  </p>
+                  <div class="mt-2 flex items-center gap-2">
+                    <button
+                      type="button"
+                      class="rounded-full border border-red-500/50 bg-red-500/15 px-2.5 py-1 text-[10px] uppercase tracking-[0.05em] text-red-200 transition hover:bg-red-500/25 disabled:opacity-50"
+                      disabled={deletingName !== '' || capturing}
+                      on:click={() => void confirmDelete()}
+                    >
+                      Delete permanently
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-full border border-gray-700 px-2.5 py-1 text-[10px] uppercase tracking-[0.05em] text-gray-300 transition hover:border-gray-500 hover:text-white"
+                      disabled={deletingName !== '' || capturing}
+                      on:click={cancelDelete}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              {/if}
             </li>
           {/each}
         </ul>

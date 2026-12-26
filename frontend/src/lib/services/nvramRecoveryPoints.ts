@@ -154,10 +154,21 @@ export interface NvramRestoreReview {
 
 /** The `restore` result: the selection outcome and the now-active summary. */
 export interface NvramRestoreResult {
-  outcome: 'selected' | 'already_selected' | string;
+  outcome: 'selected' | 'already_selected';
   active: NvramPointMeta;
   next_boot: string;
 }
+
+/**
+ * Compile-time guard (#796): the engine restores with exactly the outcomes
+ * above — widening the union fails `npm run check` here instead of letting
+ * a fabricated value (e.g. a config-backup `restored`) drift in.
+ */
+type ExactUnion<T, K extends string> = [T] extends [K] ? ([K] extends [T] ? true : never) : never;
+const _RESTORE_OUTCOME_EXACT: ExactUnion<
+  NvramRestoreResult['outcome'],
+  'selected' | 'already_selected'
+> = true;
 
 function pointsPath(labId: string, nodeId: number): string {
   return `/labs/${labId}/nodes/${nodeId}/nvram-recovery-points`;

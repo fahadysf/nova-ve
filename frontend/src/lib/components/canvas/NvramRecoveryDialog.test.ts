@@ -146,24 +146,74 @@ describe('NvramRecoveryDialog (#796)', () => {
     expect(link.getAttribute('download')).toBe('20261220T120000Z-pre-change.tar');
   });
 
-  it('requires confirmation to delete an inactive point and reloads the history', async () => {
-    listNvramRecoveryPointsMock.mockResolvedValue([point({ active: true }), point({ name: 'b.tar' })]);
+  it('asks inline confirmation naming the point before deleting an inactive point, and reloads after', async () => {
+    listNvramRecoveryPointsMock.mockResolvedValue([
+      point({ active: true }),
+      point({ name: 'b.tar', label: 'older' })
+    ]);
     deleteNvramRecoveryPointMock.mockResolvedValue(undefined);
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
     renderDialog();
     const rows = await screen.findAllByTestId('nvram-recovery-row');
 
     const inactive = rows[1];
     await fireEvent.click(within(inactive).getByRole('button', { name: 'Delete' }));
-    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    const warning = await within(inactive).findByTestId('nvram-delete-confirm');
+    expect(warning.textContent).toContain('b.tar');
+    expect(warning.textContent).toMatch(/cannot be undone/);
     expect(deleteNvramRecoveryPointMock).not.toHaveBeenCalled();
-    expect(listNvramRecoveryPointsMock).toHaveBeenCalledTimes(1);
 
-    confirmSpy.mockReturnValue(true);
+    // Cancel dismisses the confirmation without deleting.
+    await fireEvent.click(within(inactive).getByRole('button', { name: 'Cancel' }));
+    expect(within(inactive).queryByTestId('nvram-delete-confirm')).toBeNull();
+    expect(deleteNvramRecoveryPointMock).not.toHaveBeenCalled();
+
+    // Confirming deletes and reloads the history.
     await fireEvent.click(within(inactive).getByRole('button', { name: 'Delete' }));
+    await within(inactive).findByTestId('nvram-delete-confirm');
+    await fireEvent.click(
+      within(inactive).getByRole('button', { name: 'Delete permanently' })
+    );
     await waitFor(() => expect(deleteNvramRecoveryPointMock).toHaveBeenCalledWith(LAB, 3, 'b.tar'));
     await waitFor(() => expect(listNvramRecoveryPointsMock).toHaveBeenCalledTimes(2));
-    confirmSpy.mockRestore();
+  });
+
+  it('shows a Deleting… busy state on the row and disables conflicting actions until completion', async () => {
+    listNvramRecoveryPointsMock.mockResolvedValue([
+      point({ active: true }),
+      point({ name: 'b.tar' }),
+      point({ name: 'c.tar' })
+    ]);
+    let resolveDelete!: () => void;
+    deleteNvramRecoveryPointMock.mockImplementation(
+      () => new Promise<void>((resolve) => { resolveDelete = resolve; })
+    );
+    renderDialog();
+    const rows = await screen.findAllByTestId('nvram-recovery-row');
+
+    await fireEvent.click(within(rows[2]).getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(within(rows[2]).getByRole('button', { name: 'Delete permanently' }));
+
+    // The row being deleted shows its busy state…
+    expect(await within(rows[2]).findByText('Deleting…')).toBeTruthy();
+    // …and conflicting actions stay disabled while the delete is in flight.
+    expect(
+      (screen.getByRole('button', { name: 'Capture recovery point' }) as HTMLButtonElement).disabled
+    ).toBe(true);
+    expect(
+      (within(rows[1]).getByRole('button', { name: 'Delete' }) as HTMLButtonElement).disabled
+    ).toBe(true);
+
+    // Late completion reloads and clears the busy state.
+    resolveDelete();
+    await waitFor(() => expect(listNvramRecoveryPointsMock).toHaveBeenCalledTimes(2));
+    // The reload replaces the row elements, so query fresh nodes afterwards.
+    const reloadedRows = await screen.findAllByTestId('nvram-recovery-row');
+    await waitFor(() =>
+      expect(within(reloadedRows[2]).queryByText('Deleting…')).toBeNull()
+    );
+    expect(
+      (screen.getByRole('button', { name: 'Capture recovery point' }) as HTMLButtonElement).disabled
+    ).toBe(false);
   });
 
   it('keeps the delete button disabled on the active point', async () => {
@@ -198,8 +248,14 @@ describe('NvramRecoveryDialog (#796)', () => {
     expect((screen.getByTestId('nvram-capture-label') as HTMLInputElement).value).toBe('x');
 
     deleteNvramRecoveryPointMock.mockRejectedValue(new Error('delete refused'));
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
-    await fireEvent.click(within(screen.getByTestId('nvram-recovery-row')).getByRole('button', { name: 'Delete' }));
+    await fireEvent.click(
+      within(screen.getByTestId('nvram-recovery-row')).getByRole('button', { name: 'Delete' })
+    );
+    await fireEvent.click(
+      within(screen.getByTestId('nvram-recovery-row')).getByRole('button', {
+        name: 'Delete permanently'
+      })
+    );
     const deleteAlert = await screen.findByTestId('nvram-delete-error');
     expect(deleteAlert.textContent).toContain('delete refused');
     expect(screen.getAllByTestId('nvram-recovery-row')).toHaveLength(1);
