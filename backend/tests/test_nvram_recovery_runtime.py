@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -7,7 +8,11 @@ from datetime import UTC, datetime, timezone
 
 import pytest
 
-from app.services.node_nvram_recovery import NvramRecoveryEngine
+from app.services.node_nvram_recovery import (
+    NvramRecoveryEngine,
+    compare_component_sets,
+    review_digest,
+)
 from app.services.runtime.dynamips_snapshot import (
     DynamipsSnapshotError,
     DynamipsSnapshotStore,
@@ -1064,3 +1069,553 @@ def test_open_synthetic_legacy_returns_validated_bytes_after_late_corruption(tmp
     assert (tmp_path / "iol-snapshot.tar").read_bytes() != original
     assert raw == original
     assert hashlib.sha256(raw).hexdigest() == validated["sha256"]
+
+
+def test_comparison_is_component_hash_only():
+    left = ({"component": "nvram", "bytes": 1, "sha256": "a" * 64},)
+    right = (
+        {"component": "nvram", "bytes": 1, "sha256": "b" * 64},
+        {"component": "rommon_vars", "bytes": 2, "sha256": "c" * 64},
+    )
+    result = compare_component_sets(left, right)
+    assert [(item["component"], item["status"]) for item in result] == [
+        ("nvram", "changed"), ("rommon_vars", "added"),
+    ]
+    for item in result:
+        assert set(item) == {"name", "component", "bytes", "sha256", "status"}
+
+
+def test_compare_iol_points_reports_change_without_payload(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    first = engine.capture("first")
+    (tmp_path / "nvram_00001").write_bytes(b"b")
+    second = engine.capture("second")
+    result = engine.compare(first["name"], second["name"])
+    assert set(result) == {"left", "right", "components"}
+    assert set(result["left"]) == {"name", "sha256", "manifest_sha256"}
+    assert set(result["right"]) == {"name", "sha256", "manifest_sha256"}
+    assert result["left"] == {
+        "name": first["name"],
+        "sha256": first["sha256"],
+        "manifest_sha256": first["manifest_sha256"],
+    }
+    assert result["right"]["name"] == second["name"]
+    assert [(item["component"], item["status"]) for item in result["components"]] == [
+        ("nvram", "changed")
+    ]
+    assert result["components"][0]["sha256"] == hashlib.sha256(b"b").hexdigest()
+
+
+def test_compare_legacy_vs_versioned_iol_archives(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    IolLauncher.capture_snapshot(tmp_path, IolSource(application_id=1))
+    original = (tmp_path / "iol-snapshot.tar").read_bytes()
+    engine = engine_for(tmp_path, adapter)
+    store = NvramRecoveryStore(tmp_path)
+    manifest = {
+        "version": 1,
+        "kind": "nvram-recovery-point",
+        "name": "20261224T120000Z-base.tar",
+        "label": "base",
+        "captured_at": "2026-12-24T12:00:00Z",
+        "legacy_source": False,
+        "lab_id": "lab-a",
+        "node": {"id": 1, "name": "R1", "type": "iol", "template": "router", "image": "router.bin"},
+        "runtime": {"platform": None, "application_id": 1, "vm_name": None, "vm_id": None},
+        "files": [{
+            "name": "nvram_00001",
+            "member": "files/nvram_00001",
+            "component": "nvram",
+            "bytes": 2,
+            "sha256": hashlib.sha256(b"bb").hexdigest(),
+        }],
+    }
+    store.publish(manifest["name"], manifest, (NativeComponent("nvram_00001", "nvram", b"bb"),))
+    result = engine.compare("iol-snapshot.tar", manifest["name"])
+    assert result["left"]["name"] == "iol-snapshot.tar"
+    assert result["left"]["sha256"] == hashlib.sha256(original).hexdigest()
+    assert result["left"]["manifest_sha256"] == result["left"]["sha256"]
+    assert result["right"]["name"] == manifest["name"]
+    assert result["right"]["manifest_sha256"] == store.read(manifest["name"]).manifest_sha256
+    assert [(item["component"], item["status"]) for item in result["components"]] == [
+        ("nvram", "changed")
+    ]
+    assert (tmp_path / "iol-snapshot.tar").read_bytes() == original
+    assert not (tmp_path / "nvram-recovery" / "active.json").exists()
+
+
+def test_compare_dynamips_points_marks_added_removed_and_unchanged(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-a")
+    (vm_root / f"c3725_{vm_name}_rommon_vars").write_bytes(b"vars-a")
+    source = DynamipsSource(platform="c3725", vm_name=vm_name)
+    adapter = DynamipsNvramAdapter(tmp_path, vm_root, source)
+    engine = engine_for(tmp_path, adapter, node_type="dynamips", template="c3725", image="c3725.bin")
+    both = engine.capture("both")
+    (vm_root / f"c3725_{vm_name}_rommon_vars").unlink()
+    rom_only = engine.capture("rom only")
+    result = engine.compare(both["name"], rom_only["name"])
+    assert [(item["component"], item["status"]) for item in result["components"]] == [
+        ("rom", "unchanged"), ("rommon_vars", "removed")
+    ]
+    reverse = engine.compare(rom_only["name"], both["name"])
+    assert [(item["component"], item["status"]) for item in reverse["components"]] == [
+        ("rom", "unchanged"), ("rommon_vars", "added")
+    ]
+
+
+def iol_node(**overrides):
+    node = {"id": 1, "name": "R1", "type": "iol", "template": "router", "image": "router.bin"}
+    node.update(overrides)
+    return node
+
+
+def test_review_projection_covers_identity_state_and_effects(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = NvramRecoveryEngine(tmp_path, "lab-a", iol_node(), adapter, lab_revision=7)
+    point = engine.capture("base")
+    review = engine.review(point["name"])
+    assert review["lab_id"] == "lab-a"
+    assert review["lab_revision"] == 7
+    assert review["node"] == iol_node()
+    assert review["selected"]["name"] == point["name"]
+    assert review["selected"]["label"] == "base"
+    assert review["selected"]["sha256"] == point["sha256"]
+    assert review["selected"]["manifest_sha256"] == point["manifest_sha256"]
+    assert review["active"]["name"] == point["name"]
+    assert review["active"]["sha256"] == point["sha256"]
+    assert review["current_files"] == [{
+        "name": "nvram_00001",
+        "member": "files/nvram_00001",
+        "component": "nvram",
+        "bytes": 1,
+        "sha256": hashlib.sha256(b"a").hexdigest(),
+    }]
+    assert review["components"] == [{
+        "name": "nvram_00001",
+        "member": "files/nvram_00001",
+        "component": "nvram",
+        "bytes": 1,
+        "sha256": hashlib.sha256(b"a").hexdigest(),
+        "effect": "unchanged",
+        "omitted": False,
+    }]
+    assert review["mismatches"] == []
+    assert review["acknowledged"] is False
+    assert review["acknowledge_required"] is False
+    assert review["next_boot"] == "Saved"
+    assert review["downtime"]
+    assert len(review["review_digest"]) == 64
+
+
+def test_review_dynamips_reports_replace_create_and_omit_effects(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-a")
+    (vm_root / f"c3725_{vm_name}_rommon_vars").write_bytes(b"vars-a")
+    source = DynamipsSource(platform="c3725", vm_name=vm_name)
+    adapter = DynamipsNvramAdapter(tmp_path, vm_root, source)
+    engine = engine_for(tmp_path, adapter, node_type="dynamips", template="c3725", image="c3725.bin")
+    base = engine.capture("base")
+    (vm_root / f"c3725_{vm_name}_rommon_vars").unlink()
+    review = engine.review(base["name"])
+    effects = {item["component"]: item for item in review["components"]}
+    assert effects["rom"]["effect"] == "unchanged"
+    assert effects["rommon_vars"]["effect"] == "create"
+    assert effects["rommon_vars"]["omitted"] is False
+    (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-b")
+    review = engine.review(base["name"])
+    effects = {item["component"]: item for item in review["components"]}
+    assert effects["rom"]["effect"] == "replace"
+    assert effects["rom"]["omitted"] is False
+    assert effects["rommon_vars"]["effect"] == "create"
+    rom_only = engine.capture("rom only")
+    (vm_root / f"c3725_{vm_name}_rommon_vars").write_bytes(b"vars-b")
+    review = engine.review(rom_only["name"])
+    effects = {item["component"]: item for item in review["components"]}
+    assert effects["rom"]["effect"] == "unchanged"
+    assert effects["rommon_vars"]["effect"] == "omit"
+    assert effects["rommon_vars"]["omitted"] is True
+    (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-c")
+    review = engine.review(rom_only["name"])
+    effects = {item["component"]: item for item in review["components"]}
+    assert effects["rom"]["effect"] == "replace"
+    assert effects["rommon_vars"]["effect"] == "omit"
+
+
+def test_restore_rejects_stale_current_state(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    point = engine.capture("a")
+    (tmp_path / "nvram_00001").write_bytes(b"b")
+    review = engine.review(point["name"])
+    (tmp_path / "nvram_00001").write_bytes(b"c")
+    with pytest.raises(NvramRecoveryError, match="stale"):
+        engine.restore(point["name"], review["review_digest"])
+    assert engine.store.selection()["name"] == point["name"]
+
+
+def test_restore_rejects_stale_after_active_selection_change(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    first = engine.capture("first")
+    (tmp_path / "nvram_00001").write_bytes(b"b")
+    second = engine.capture("second")
+    review = engine.review(first["name"])
+    NvramRecoveryStore(tmp_path).activate(first["name"])
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.restore(first["name"], review["review_digest"])
+    assert excinfo.value.code == "stale_review"
+    assert excinfo.value.status == 409
+    assert engine.store.selection()["name"] == first["name"]
+    assert second["name"] != first["name"]
+
+
+def test_restore_fails_when_selected_archive_is_deleted(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    first = engine.capture("first")
+    (tmp_path / "nvram_00001").write_bytes(b"b")
+    second = engine.capture("second")
+    review = engine.review(first["name"])
+    (tmp_path / "nvram-recovery" / "points" / first["name"]).unlink()
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.restore(first["name"], review["review_digest"])
+    assert excinfo.value.code == "point_not_found"
+    assert excinfo.value.status == 404
+    assert engine.store.selection()["name"] == second["name"]
+
+
+def test_restore_is_stale_when_selected_archive_is_replaced(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    first = engine.capture("first")
+    (tmp_path / "nvram_00001").write_bytes(b"b")
+    second = engine.capture("second")
+    review = engine.review(first["name"])
+    points = tmp_path / "nvram-recovery" / "points"
+    (points / first["name"]).write_bytes((points / second["name"]).read_bytes())
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.restore(first["name"], review["review_digest"])
+    assert excinfo.value.code == "stale_review"
+    assert engine.store.selection()["name"] == second["name"]
+
+
+def test_restore_fails_when_selected_archive_is_corrupt(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    first = engine.capture("first")
+    (tmp_path / "nvram_00001").write_bytes(b"b")
+    second = engine.capture("second")
+    review = engine.review(first["name"])
+    (tmp_path / "nvram-recovery" / "points" / first["name"]).write_bytes(b"garbage")
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.restore(first["name"], review["review_digest"])
+    assert excinfo.value.code == "invalid_archive"
+    assert engine.store.selection()["name"] == second["name"]
+    assert (tmp_path / "nvram-recovery" / "points" / first["name"]).exists()
+
+
+def test_restore_unknown_point_is_not_found(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    engine.capture("base")
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.restore("20200101T000000Z.tar", "0" * 64)
+    assert excinfo.value.code == "point_not_found"
+    assert excinfo.value.status == 404
+
+
+def test_restore_rejects_wrong_digest_with_constant_time_compare(tmp_path, monkeypatch):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    point = engine.capture("base")
+    review = engine.review(point["name"])
+    calls = []
+    real_compare = hmac.compare_digest
+
+    def spy_compare(left, right):
+        calls.append((left, right))
+        return real_compare(left, right)
+
+    monkeypatch.setattr(hmac, "compare_digest", spy_compare)
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.restore(point["name"], "0" * 64)
+    assert excinfo.value.code == "stale_review"
+    assert excinfo.value.status == 409
+    assert len(calls) == 1
+    assert calls[0][1] == review["review_digest"]
+
+
+def test_review_digest_is_stable_across_key_insertion_order():
+    first = {"lab_id": "lab-a", "node": {"id": 1, "name": "R1"}, "acknowledged": False}
+    second = {"acknowledged": False, "node": {"name": "R1", "id": 1}, "lab_id": "lab-a"}
+    assert review_digest(first) == review_digest(second)
+    assert review_digest(first) == hashlib.sha256(
+        json.dumps(first, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def test_template_image_drift_requires_acknowledgement(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    point = engine.capture("base")
+    (tmp_path / "nvram_00001").write_bytes(b"b")
+    engine.capture("newer")
+    drifted = NvramRecoveryEngine(
+        tmp_path, "lab-a", iol_node(template="switch", image="switch.bin"), adapter
+    )
+    review = drifted.review(point["name"])
+    assert review["acknowledge_required"] is True
+    assert review["acknowledged"] is False
+    assert {item["kind"] for item in review["mismatches"]} == {"template", "image"}
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        drifted.restore(point["name"], review["review_digest"])
+    assert excinfo.value.code == "acknowledge_required"
+    assert excinfo.value.status == 409
+    review = drifted.review(point["name"], acknowledge_mismatch=True)
+    assert review["acknowledged"] is True
+    result = drifted.restore(point["name"], review["review_digest"], acknowledge_mismatch=True)
+    assert result["outcome"] == "selected"
+    assert result["next_boot"] == "Saved"
+
+
+def test_provenance_differences_do_not_require_acknowledgement(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    store = NvramRecoveryStore(tmp_path)
+    manifest = {
+        "version": 1,
+        "kind": "nvram-recovery-point",
+        "name": "20261224T120000Z-bundle.tar",
+        "label": "bundle",
+        "captured_at": "2026-12-24T12:00:00Z",
+        "legacy_source": False,
+        "lab_id": "original-lab",
+        "node": {"id": 9, "name": "R9", "type": "iol", "template": "router", "image": "router.bin"},
+        "runtime": {"platform": None, "application_id": 1, "vm_name": None, "vm_id": None},
+        "files": [{
+            "name": "nvram_00001",
+            "member": "files/nvram_00001",
+            "component": "nvram",
+            "bytes": 1,
+            "sha256": hashlib.sha256(b"a").hexdigest(),
+        }],
+    }
+    store.publish(
+        manifest["name"], manifest, (NativeComponent("nvram_00001", "nvram", b"a"),)
+    )
+    review = engine.review(manifest["name"])
+    assert review["acknowledge_required"] is False
+    assert review["mismatches"] == []
+    assert review["provenance"]["lab_id"] == "original-lab"
+    assert review["provenance"]["node"] == {"id": 9, "name": "R9"}
+    result = engine.restore(manifest["name"], review["review_digest"])
+    assert result["outcome"] == "selected"
+
+
+def publish_iol_point(tmp_path, name, node, application_id, data, label="point"):
+    store = NvramRecoveryStore(tmp_path)
+    component_name = f"nvram_{application_id:05d}"
+    manifest = {
+        "version": 1,
+        "kind": "nvram-recovery-point",
+        "name": name,
+        "label": label,
+        "captured_at": "2026-12-24T12:00:00Z",
+        "legacy_source": False,
+        "lab_id": "lab-a",
+        "node": node,
+        "runtime": {
+            "platform": None,
+            "application_id": application_id,
+            "vm_name": None,
+            "vm_id": None,
+        },
+        "files": [{
+            "name": component_name,
+            "member": f"files/{component_name}",
+            "component": "nvram",
+            "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }],
+    }
+    store.publish(name, manifest, (NativeComponent(component_name, "nvram", data),))
+    return manifest
+
+
+def test_runtime_family_mismatch_is_hard_422(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    dynamips_node = {"id": 1, "name": "R1", "type": "dynamips", "template": "c3725", "image": "c3725.bin"}
+    manifest = {
+        "version": 1,
+        "kind": "nvram-recovery-point",
+        "name": "20261224T120000Z-dynamips.tar",
+        "label": "dynamips",
+        "captured_at": "2026-12-24T12:00:00Z",
+        "legacy_source": False,
+        "lab_id": "lab-a",
+        "node": dynamips_node,
+        "runtime": {"platform": "c3725", "application_id": None, "vm_name": "nv_lab_n1", "vm_id": None},
+        "files": [{
+            "name": "c3725_nv_lab_n1_rom",
+            "member": "files/c3725_nv_lab_n1_rom",
+            "component": "rom",
+            "bytes": 1,
+            "sha256": hashlib.sha256(b"r").hexdigest(),
+        }],
+    }
+    NvramRecoveryStore(tmp_path).publish(
+        manifest["name"], manifest, (NativeComponent("c3725_nv_lab_n1_rom", "rom", b"r"),)
+    )
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.review(manifest["name"])
+    assert excinfo.value.code == "incompatible"
+    assert excinfo.value.status == 422
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.review(manifest["name"], acknowledge_mismatch=True)
+    assert excinfo.value.code == "incompatible"
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.restore(manifest["name"], "0" * 64, acknowledge_mismatch=True)
+    assert excinfo.value.code == "incompatible"
+
+
+def test_iol_iou_aliases_and_application_id_differences_are_compatible(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    iou_node = {"id": 1, "name": "R1", "type": "iou", "template": "router", "image": "router.bin"}
+    publish_iol_point(tmp_path, "20261224T120000Z-iou.tar", iou_node, 7, b"g")
+    review = engine.review("20261224T120000Z-iou.tar")
+    assert review["acknowledge_required"] is False
+    assert review["mismatches"] == []
+    result = engine.restore("20261224T120000Z-iou.tar", review["review_digest"])
+    assert result["outcome"] == "selected"
+
+
+def test_dynamips_platform_mismatch_is_hard_422(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-a")
+    source = DynamipsSource(platform="c3725", vm_name=vm_name)
+    adapter = DynamipsNvramAdapter(tmp_path, vm_root, source)
+    engine = engine_for(tmp_path, adapter, node_type="dynamips", template="c3725", image="c3725.bin")
+    manifest = {
+        "version": 1,
+        "kind": "nvram-recovery-point",
+        "name": "20261224T120000Z-c7200.tar",
+        "label": "c7200",
+        "captured_at": "2026-12-24T12:00:00Z",
+        "legacy_source": False,
+        "lab_id": "lab-a",
+        "node": {"id": 1, "name": "R1", "type": "dynamips", "template": "c3725", "image": "c3725.bin"},
+        "runtime": {"platform": "c7200", "application_id": None, "vm_name": vm_name, "vm_id": None},
+        "files": [{
+            "name": "c7200_nv_lab_n1_rom",
+            "member": "files/c7200_nv_lab_n1_rom",
+            "component": "rom",
+            "bytes": 1,
+            "sha256": hashlib.sha256(b"r").hexdigest(),
+        }],
+    }
+    NvramRecoveryStore(tmp_path).publish(
+        manifest["name"], manifest, (NativeComponent("c7200_nv_lab_n1_rom", "rom", b"r"),)
+    )
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.review(manifest["name"])
+    assert excinfo.value.code == "incompatible"
+    assert excinfo.value.status == 422
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.review(manifest["name"], acknowledge_mismatch=True)
+    assert excinfo.value.code == "incompatible"
+
+
+def test_restore_synthetic_active_legacy_is_already_selected_without_mutation(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    IolLauncher.capture_snapshot(tmp_path, IolSource(application_id=1))
+    original = (tmp_path / "iol-snapshot.tar").read_bytes()
+    engine = engine_for(tmp_path, adapter)
+    review = engine.review("iol-snapshot.tar")
+    assert review["selected"]["name"] == "iol-snapshot.tar"
+    assert review["active"]["sha256"] == review["selected"]["sha256"]
+    result = engine.restore("iol-snapshot.tar", review["review_digest"])
+    assert result["outcome"] == "already_selected"
+    assert result["next_boot"] == "Saved"
+    assert not (tmp_path / "nvram-recovery").exists()
+    assert (tmp_path / "iol-snapshot.tar").read_bytes() == original
+    assert (tmp_path / "nvram_00001").read_bytes() == b"a"
+
+
+def test_restore_active_versioned_point_is_already_selected_without_pointer_rewrite(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    point = engine.capture("base")
+    review = engine.review(point["name"])
+    pointer = tmp_path / "nvram-recovery" / "active.json"
+    before_stat = pointer.lstat()
+    before_bytes = pointer.read_bytes()
+    result = engine.restore(point["name"], review["review_digest"])
+    assert result["outcome"] == "already_selected"
+    assert result["active"]["name"] == point["name"]
+    assert result["next_boot"] == "Saved"
+    assert pointer.read_bytes() == before_bytes
+    assert pointer.lstat().st_mtime_ns == before_stat.st_mtime_ns
+
+
+def test_restore_selects_verified_point_atomically(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    first = engine.capture("first")
+    (tmp_path / "nvram_00001").write_bytes(b"b")
+    second = engine.capture("second")
+    assert engine.store.selection()["name"] == second["name"]
+    review = engine.review(first["name"])
+    result = engine.restore(first["name"], review["review_digest"])
+    assert result["outcome"] == "selected"
+    assert result["next_boot"] == "Saved"
+    assert result["active"]["name"] == first["name"]
+    selection = engine.store.selection()
+    assert selection["name"] == first["name"]
+    assert selection["sha256"] == first["sha256"]
+
+
+def test_review_list_compare_responses_contain_no_capture_payload(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    IolLauncher.capture_snapshot(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    point = engine.capture("base")
+    listed = engine.list()
+    review = engine.review(point["name"])
+    comparison = engine.compare(point["name"], point["name"])
+    for payload in (listed, review, comparison):
+        text = json.dumps(payload, sort_keys=True)
+        assert "NativeCapture" not in text
+        assert "archive_data" not in text
+    for item in listed:
+        for entry in item["files"]:
+            assert "data" not in entry
+    for entry in review["current_files"] + review["components"] + comparison["components"]:
+        assert "data" not in entry
