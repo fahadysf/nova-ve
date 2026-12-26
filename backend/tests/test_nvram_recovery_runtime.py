@@ -2038,3 +2038,306 @@ def test_iol_saved_start_falls_back_to_legacy_when_store_root_has_no_pointer(sav
     assert saved.application_id == 1
     assert saved.nvram is None
     assert (materialized / "nvram_00001").read_bytes() == b"legacy"
+
+
+_DYNAMIPS_NODE = {
+    "id": 1,
+    "name": "R1",
+    "type": "dynamips",
+    "template": "c3725",
+    "image": "c3725.bin",
+}
+
+
+def _dynamips_capture(work_dir, vm_root, vm_name, node, label, vm_id=None):
+    source = DynamipsSource(platform="c3725", vm_name=vm_name, vm_id=vm_id)
+    adapter = DynamipsNvramAdapter(work_dir, vm_root, source)
+    return NvramRecoveryEngine(work_dir, "lab-a", node, adapter).capture(label)
+
+
+def _write_dynamips_native(vm_root, vm_name, rom=b"rom-a", nvram=None, rommon_vars=None):
+    (vm_root / f"c3725_{vm_name}_rom").write_bytes(rom)
+    if nvram is not None:
+        (vm_root / f"c3725_{vm_name}_nvram").write_bytes(nvram)
+    if rommon_vars is not None:
+        (vm_root / f"c3725_{vm_name}_rommon_vars").write_bytes(rommon_vars)
+
+
+def test_dynamips_materialize_uses_selected_components_under_current_vm_name(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    old_name = "nv_oldlab_n1"
+    (vm_root / f"c3725_{old_name}_rom").write_bytes(b"rom-a")
+    source = DynamipsSource(platform="c3725", vm_name=old_name)
+    adapter = DynamipsNvramAdapter(tmp_path, vm_root, source)
+    node = {"id": 1, "name": "R1", "type": "dynamips", "template": "c3725", "image": "c3725.bin"}
+    NvramRecoveryEngine(tmp_path, "lab-a", node, adapter).capture("a")
+    saved = DynamipsSnapshotStore.materialize(tmp_path, platform="c3725", vm_name="nv_newlab_n1")
+    assert (saved / "c3725_nv_newlab_n1_rom").read_bytes() == b"rom-a"
+
+
+def test_dynamips_materialize_carries_all_components_to_current_vm_name(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    old_name = "nv_oldlab_n1"
+    _write_dynamips_native(
+        vm_root, old_name, rom=b"rom-a", nvram=b"nvram-a", rommon_vars=b"vars-a"
+    )
+    _dynamips_capture(tmp_path, vm_root, old_name, _DYNAMIPS_NODE, "a")
+
+    saved = DynamipsSnapshotStore.materialize(tmp_path, platform="c3725", vm_name="nv_newlab_n1")
+
+    assert saved.parent == tmp_path
+    assert saved.name.startswith(".dynamips-saved-")
+    for suffix, payload in (("rom", b"rom-a"), ("nvram", b"nvram-a"), ("rommon_vars", b"vars-a")):
+        target = saved / f"c3725_nv_newlab_n1_{suffix}"
+        assert target.read_bytes() == payload
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    # The archived source files keep their original identity and bytes.
+    assert (vm_root / f"c3725_{old_name}_rom").read_bytes() == b"rom-a"
+    assert (tmp_path / "nvram-recovery").is_dir()
+
+
+def test_dynamips_materialize_boots_selected_older_point_after_a_b_captures(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    _write_dynamips_native(vm_root, vm_name, rom=b"rom-a")
+    point_a = _dynamips_capture(tmp_path, vm_root, vm_name, _DYNAMIPS_NODE, "a")
+    _write_dynamips_native(vm_root, vm_name, rom=b"rom-b")
+    _dynamips_capture(tmp_path, vm_root, vm_name, _DYNAMIPS_NODE, "b")
+    NvramRecoveryStore(tmp_path).activate(point_a["name"])
+
+    saved = DynamipsSnapshotStore.materialize(tmp_path, platform="c3725", vm_name=vm_name)
+
+    assert (saved / f"c3725_{vm_name}_rom").read_bytes() == b"rom-a"
+    # The current native state is neither read nor rewritten.
+    assert (vm_root / f"c3725_{vm_name}_rom").read_bytes() == b"rom-b"
+
+
+def test_dynamips_materialize_rejects_selected_platform_mismatch(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    _write_dynamips_native(vm_root, vm_name, rom=b"rom-a")
+    _dynamips_capture(tmp_path, vm_root, vm_name, _DYNAMIPS_NODE, "a")
+    # A legacy snapshot for the requested platform must not bypass the mismatch.
+    other_root = tmp_path / "vm-c7200"
+    other_root.mkdir()
+    (other_root / f"c7200_{vm_name}_nvram").write_bytes(b"nvram-c")
+    DynamipsSnapshotStore.capture(
+        tmp_path, vm_root=other_root, platform="c7200", vm_name=vm_name
+    )
+
+    with pytest.raises(
+        DynamipsSnapshotError, match="captured for platform c3725, not c7200"
+    ):
+        DynamipsSnapshotStore.materialize(tmp_path, platform="c7200", vm_name=vm_name)
+
+    assert list(tmp_path.glob(".dynamips-saved-*")) == []
+    assert (vm_root / f"c3725_{vm_name}_rom").read_bytes() == b"rom-a"
+
+
+def _publish_iol_point(work_dir, node):
+    manifest = {
+        "version": 1,
+        "kind": "nvram-recovery-point",
+        "name": "20261224T120000Z-iol.tar",
+        "label": "iol",
+        "captured_at": "2026-12-24T12:00:00Z",
+        "legacy_source": False,
+        "lab_id": "lab-a",
+        "node": node,
+        "runtime": {"platform": None, "application_id": 1, "vm_name": None, "vm_id": None},
+        "files": [{
+            "name": "nvram_00001",
+            "member": "files/nvram_00001",
+            "component": "nvram",
+            "bytes": 1,
+            "sha256": hashlib.sha256(b"g").hexdigest(),
+        }],
+    }
+    store = NvramRecoveryStore(work_dir)
+    store.publish(manifest["name"], manifest, (NativeComponent("nvram_00001", "nvram", b"g"),))
+    store.activate(manifest["name"])
+    return store
+
+
+def _capture_legacy_dynamips_snapshot(work_dir, vm_root, vm_name):
+    _write_dynamips_native(vm_root, vm_name, rom=b"legacy-rom")
+    DynamipsSnapshotStore.capture(work_dir, vm_root=vm_root, platform="c3725", vm_name=vm_name)
+
+
+def test_dynamips_materialize_rejects_wrong_runtime_family(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    _capture_legacy_dynamips_snapshot(tmp_path, vm_root, vm_name)
+    iol_node = {"id": 1, "name": "R1", "type": "iol", "template": "router", "image": "router.bin"}
+    _publish_iol_point(tmp_path, iol_node)
+
+    with pytest.raises(DynamipsSnapshotError, match="Saved mode"):
+        DynamipsSnapshotStore.materialize(tmp_path, platform="c3725", vm_name=vm_name)
+
+    assert list(tmp_path.glob(".dynamips-saved-*")) == []
+    assert (vm_root / f"c3725_{vm_name}_rom").read_bytes() == b"legacy-rom"
+
+
+def test_dynamips_materialize_rejects_malformed_component_identity(tmp_path, monkeypatch):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    _capture_legacy_dynamips_snapshot(tmp_path, vm_root, vm_name)
+    # Relax the store-side runtime check so the malformed identity reaches
+    # the Saved materialization, which must refuse it on its own.
+    monkeypatch.setattr(
+        "app.services.runtime.nvram_recovery._validate_runtime", lambda manifest: None
+    )
+    manifest = {
+        "version": 1,
+        "kind": "nvram-recovery-point",
+        "name": "20261224T120000Z-dynamips.tar",
+        "label": "bad",
+        "captured_at": "2026-12-24T12:00:00Z",
+        "legacy_source": False,
+        "lab_id": "lab-a",
+        "node": dict(_DYNAMIPS_NODE),
+        "runtime": {"platform": "c3725", "application_id": None, "vm_name": vm_name, "vm_id": None},
+        "files": [{
+            "name": f"c3725_{vm_name}_disk0",
+            "member": f"files/c3725_{vm_name}_disk0",
+            "component": "disk0",
+            "bytes": 1,
+            "sha256": hashlib.sha256(b"d").hexdigest(),
+        }],
+    }
+    store = NvramRecoveryStore(tmp_path)
+    store.publish(
+        manifest["name"],
+        manifest,
+        (NativeComponent(f"c3725_{vm_name}_disk0", "disk0", b"d"),),
+    )
+    store.activate(manifest["name"])
+
+    with pytest.raises(DynamipsSnapshotError, match="Saved mode"):
+        DynamipsSnapshotStore.materialize(tmp_path, platform="c3725", vm_name=vm_name)
+
+    assert list(tmp_path.glob(".dynamips-saved-*")) == []
+    assert (vm_root / f"c3725_{vm_name}_rom").read_bytes() == b"legacy-rom"
+
+
+def test_dynamips_materialize_invalid_pointer_never_uses_legacy(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    _capture_legacy_dynamips_snapshot(tmp_path, vm_root, vm_name)
+    store = NvramRecoveryStore(tmp_path)
+    store.root.mkdir(parents=True)
+    store.pointer.write_text("{}", encoding="utf-8")
+
+    with pytest.raises(DynamipsSnapshotError, match="Saved mode"):
+        DynamipsSnapshotStore.materialize(tmp_path, platform="c3725", vm_name=vm_name)
+
+    assert list(tmp_path.glob(".dynamips-saved-*")) == []
+    assert (vm_root / f"c3725_{vm_name}_rom").read_bytes() == b"legacy-rom"
+
+
+def test_dynamips_materialize_corrupt_archive_never_uses_legacy(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    _capture_legacy_dynamips_snapshot(tmp_path, vm_root, vm_name)
+    point = _dynamips_capture(tmp_path, vm_root, vm_name, _DYNAMIPS_NODE, "a")
+    store = NvramRecoveryStore(tmp_path)
+    (store.points / point["name"]).write_bytes(b"garbage")
+
+    with pytest.raises(DynamipsSnapshotError, match="Saved mode"):
+        DynamipsSnapshotStore.materialize(tmp_path, platform="c3725", vm_name=vm_name)
+
+    assert list(tmp_path.glob(".dynamips-saved-*")) == []
+    assert (vm_root / f"c3725_{vm_name}_rom").read_bytes() == b"legacy-rom"
+
+
+def test_dynamips_materialize_fails_closed_when_store_root_is_not_a_directory(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    _capture_legacy_dynamips_snapshot(tmp_path, vm_root, vm_name)
+    (tmp_path / "nvram-recovery").write_bytes(b"junk")
+
+    with pytest.raises(DynamipsSnapshotError, match="Saved mode"):
+        DynamipsSnapshotStore.materialize(tmp_path, platform="c3725", vm_name=vm_name)
+
+    assert list(tmp_path.glob(".dynamips-saved-*")) == []
+    assert (vm_root / f"c3725_{vm_name}_rom").read_bytes() == b"legacy-rom"
+
+
+def test_dynamips_materialize_absent_store_root_uses_legacy_without_creating_store(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    _capture_legacy_dynamips_snapshot(tmp_path, vm_root, vm_name)
+
+    saved = DynamipsSnapshotStore.materialize(tmp_path, platform="c3725", vm_name=vm_name)
+
+    assert (saved / f"c3725_{vm_name}_rom").read_bytes() == b"legacy-rom"
+    assert not (tmp_path / "nvram-recovery").exists()
+
+
+def test_dynamips_materialize_root_without_pointer_falls_back_to_legacy(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    _capture_legacy_dynamips_snapshot(tmp_path, vm_root, vm_name)
+    NvramRecoveryStore(tmp_path).root.mkdir(mode=0o700)
+
+    saved = DynamipsSnapshotStore.materialize(tmp_path, platform="c3725", vm_name=vm_name)
+
+    assert (saved / f"c3725_{vm_name}_rom").read_bytes() == b"legacy-rom"
+
+
+def test_dynamips_materialize_closes_verified_point_handle(tmp_path, monkeypatch):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    _write_dynamips_native(vm_root, vm_name, rom=b"rom-a")
+    _dynamips_capture(tmp_path, vm_root, vm_name, _DYNAMIPS_NODE, "a")
+    opened = []
+    original = NvramRecoveryStore.open_active
+
+    def tracking_open_active(self):
+        point = original(self)
+        if point is not None:
+            opened.append(point)
+        return point
+
+    monkeypatch.setattr(NvramRecoveryStore, "open_active", tracking_open_active)
+
+    saved = DynamipsSnapshotStore.materialize(tmp_path, platform="c3725", vm_name=vm_name)
+
+    assert (saved / f"c3725_{vm_name}_rom").read_bytes() == b"rom-a"
+    assert opened
+    assert all(point.handle.closed for point in opened)
+
+
+def test_dynamips_materialize_write_failure_removes_partial_workspace(tmp_path, monkeypatch):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    _write_dynamips_native(vm_root, vm_name, rom=b"rom-a", nvram=b"nvram-a")
+    _dynamips_capture(tmp_path, vm_root, vm_name, _DYNAMIPS_NODE, "a")
+    real_open = os.open
+
+    def refuse_component_write(path, flags, *args, **kwargs):
+        if Path(path).name.startswith("c3725_") and flags & os.O_WRONLY:
+            raise OSError("component write refused")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", refuse_component_write)
+
+    with pytest.raises(DynamipsSnapshotError, match="No valid Dynamips snapshot"):
+        DynamipsSnapshotStore.materialize(tmp_path, platform="c3725", vm_name=vm_name)
+    assert list(tmp_path.glob(".dynamips-saved-*")) == []
+    # The current native source is unchanged.
+    assert (vm_root / f"c3725_{vm_name}_rom").read_bytes() == b"rom-a"
+    assert (vm_root / f"c3725_{vm_name}_nvram").read_bytes() == b"nvram-a"

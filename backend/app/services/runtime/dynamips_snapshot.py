@@ -28,7 +28,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from .nvram_recovery import NativeComponent
+from .nvram_recovery import (
+    MAX_COMPONENT_BYTES,
+    NativeComponent,
+    NvramRecoveryError,
+    NvramRecoveryStore,
+)
 
 
 _logger = logging.getLogger("nova-ve.runtime.dynamips_snapshot")
@@ -526,18 +531,135 @@ class DynamipsSnapshotStore:
         handle.seek(0)
         return handle
 
+    @staticmethod
+    def _saved_mode_requirement() -> DynamipsSnapshotError:
+        return DynamipsSnapshotError(
+            "Saved mode requires a valid explicitly captured Dynamips snapshot. "
+            "Capture a snapshot while the node is stopped, then retry."
+        )
+
+    @classmethod
+    def _read_common_point(
+        cls, store: NvramRecoveryStore, platform: str
+    ) -> list[tuple[str, bytes]] | None:
+        """Resolve the selected common recovery point into Dynamips payloads.
+
+        Returns ``None`` when no point is active; any invalid selection or
+        identity mismatch fails closed. The verified point handle is always
+        closed before returning.
+        """
+        try:
+            point = store.open_active()
+        except (NvramRecoveryError, OSError) as exc:
+            raise cls._saved_mode_requirement() from exc
+        if point is None:
+            return None
+        try:
+            manifest = point.manifest
+            node = manifest.get("node") if isinstance(manifest, dict) else None
+            runtime = manifest.get("runtime") if isinstance(manifest, dict) else None
+            if not isinstance(node, dict) or node.get("type") != "dynamips":
+                raise ValueError("the selected recovery point is not a Dynamips NVRAM capture")
+            if not isinstance(runtime, dict) or runtime.get("application_id") is not None:
+                raise ValueError("the selected recovery point runtime identity is invalid")
+            captured_platform = runtime.get("platform")
+            if captured_platform != platform:
+                raise DynamipsSnapshotError(
+                    f"The selected NVRAM recovery point was captured for platform "
+                    f"{captured_platform}, not {platform}. "
+                    "Select a recovery point for this platform, then retry."
+                )
+            members: list[tuple[str, str, int]] = []
+            seen: set[str] = set()
+            for entry in point.components:
+                if not isinstance(entry, dict):
+                    raise ValueError("the selected recovery point component identity is invalid")
+                component = entry.get("component")
+                member = entry.get("member")
+                size = entry.get("bytes")
+                if (
+                    component not in ("rom", "nvram", "rommon_vars")
+                    or component in seen
+                    or not isinstance(member, str)
+                    or not member.startswith("files/")
+                    or type(size) is not int
+                    or not 0 < size <= MAX_COMPONENT_BYTES
+                ):
+                    raise ValueError("the selected recovery point component identity is invalid")
+                seen.add(component)
+                members.append((component, member, size))
+            if not seen & {"rom", "nvram"}:
+                raise ValueError("the selected recovery point has no NVRAM payload")
+            point.handle.seek(0)
+            with tarfile.open(fileobj=point.handle, mode="r:") as archive:
+                payloads: list[tuple[str, bytes]] = []
+                for component, member, size in members:
+                    extracted = archive.extractfile(member)
+                    if extracted is None:
+                        raise ValueError("the selected recovery point payload is missing")
+                    with extracted:
+                        data = extracted.read(MAX_COMPONENT_BYTES + 1)
+                    if len(data) != size:
+                        raise ValueError("the selected recovery point payload size is invalid")
+                    payloads.append((component, bytes(data)))
+            return payloads
+        except DynamipsSnapshotError:
+            raise
+        except (KeyError, TypeError, ValueError, OSError, tarfile.TarError) as exc:
+            raise cls._saved_mode_requirement() from exc
+        finally:
+            point.close()
+
+    @classmethod
+    def _materialize_common(
+        cls, work_dir: Path, *, platform: str, vm_name: str, payloads: list[tuple[str, bytes]]
+    ) -> Path:
+        saved_work: Path | None = None
+        try:
+            saved_work = Path(tempfile.mkdtemp(prefix=SAVED_WORK_PREFIX, dir=work_dir))
+            os.chmod(saved_work, 0o700)
+            for component, data in payloads:
+                target = saved_work / f"{platform}_{vm_name}_{component}"
+                descriptor = os.open(
+                    target,
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                with os.fdopen(descriptor, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            return saved_work
+        except Exception as exc:
+            if saved_work is not None:
+                cls.discard_work(work_dir, saved_work.name)
+            raise cls._invalid_snapshot() from exc
+
     @classmethod
     def materialize(cls, work_dir: Path, *, platform: str, vm_name: str) -> Path:
         """Extract the snapshot into a fresh private workspace for a Saved start."""
         if not _valid_platform(platform) or not _valid_vm_name(vm_name):
             raise cls._invalid_snapshot()
+        store = NvramRecoveryStore(work_dir)
+        try:
+            root_stat = store.root.lstat()
+        except FileNotFoundError:
+            root_stat = None
+        if root_stat is not None:
+            if not stat.S_ISDIR(root_stat.st_mode):
+                raise cls._saved_mode_requirement()
+            payloads = cls._read_common_point(store, platform)
+            if payloads is not None:
+                return cls._materialize_common(
+                    work_dir, platform=platform, vm_name=vm_name, payloads=payloads
+                )
         try:
             handle, archive, specs, manifest = cls._open_archive(work_dir)
         except DynamipsSnapshotError as exc:
-            raise DynamipsSnapshotError(
-                "Saved mode requires a valid explicitly captured Dynamips snapshot. "
-                "Capture a snapshot while the node is stopped, then retry."
-            ) from exc
+            raise cls._saved_mode_requirement() from exc
         if manifest["platform"] != platform:
             handle.close()
             archive.close()

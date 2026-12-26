@@ -28,6 +28,7 @@ from app.services.runtime.dynamips_snapshot import (
     DynamipsSnapshotStore,
     DynamipsSource,
 )
+from app.services.runtime.nvram_recovery import NvramRecoveryStore
 
 
 class _FakeHypervisorClient:
@@ -531,3 +532,24 @@ def test_remote_dynamips_snapshot_download_uses_generic_cluster_opener(saved_dyn
     agent_handle = AgentCore.open_config_snapshot(None, fx.lab_data, 7)
     with agent_handle:
         assert agent_handle.read() == b"agent-tar"
+
+
+def test_dynamips_ordinary_start_never_opens_recovery_store(saved_dyn_runtime, monkeypatch):
+    fx = saved_dyn_runtime
+    instantiations = []
+    real_store = NvramRecoveryStore
+
+    class SpyStore(real_store):
+        def __init__(self, work_dir):
+            instantiations.append(Path(work_dir))
+            super().__init__(work_dir)
+
+    monkeypatch.setattr(
+        "app.services.runtime.dynamips_snapshot.NvramRecoveryStore", SpyStore
+    )
+
+    fx.service.start_node(fx.lab_data, 7)
+    fx.service.stop_node(fx.lab_data, 7)
+
+    assert instantiations == []
+    assert DynamipsSnapshotStore.read_source(fx.work_dir).workspace == "."
