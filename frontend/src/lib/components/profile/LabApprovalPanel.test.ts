@@ -219,13 +219,13 @@ describe('LabApprovalPanel NVRAM restore operation (#796 task 16)', () => {
         image: null,
         consistency: 'legacy-imported'
       },
-      counts: { create: 1, replace: 2, unchanged: 1, delete: 1 },
+      counts: { create: 1, replace: 1, unchanged: 1, delete: 1 },
       acknowledged: true,
       review_digest: REVIEW_DIGEST,
       effects: {
         requires_stopped: true,
         downtime: 'Keep the node stopped while the selection changes; the selected recovery point is applied on the next Saved boot.',
-        summary: '3 NVRAM component(s) would change on the next Saved boot; 1 would stay as they are. 1 current component(s) have no counterpart in the point.'
+        summary: '2 NVRAM component(s) would change on the next Saved boot; 1 would stay as they are. 1 current component(s) have no counterpart in the point.'
       },
       files: [
         {
@@ -277,7 +277,7 @@ describe('LabApprovalPanel NVRAM restore operation (#796 task 16)', () => {
     expect(row.textContent).toContain('Acknowledged');
     // Action counts: create/replace/unchanged/delete, no QEMU disk-only axis.
     expect(row.textContent).toContain('create 1');
-    expect(row.textContent).toContain('replace 2');
+    expect(row.textContent).toContain('replace 1');
     expect(row.textContent).toContain('delete 1');
     expect(row.textContent).not.toContain('disk only');
     // Generic component rendering: path + action + delete annotation, no
@@ -310,7 +310,7 @@ describe('LabApprovalPanel NVRAM restore operation (#796 task 16)', () => {
               status: 200,
               outcome: 'selected',
               reason: null,
-              counts: { create: 1, replace: 2, unchanged: 1, delete: 1 }
+              counts: { create: 1, replace: 1, unchanged: 1, delete: 1 }
             }
           })
         ]
@@ -322,7 +322,7 @@ describe('LabApprovalPanel NVRAM restore operation (#796 task 16)', () => {
     const outcome = screen.getByTestId('lab-approvals-restore-apply');
     expect(outcome.textContent).toContain('selected');
     expect(outcome.textContent).toContain('HTTP 200');
-    expect(outcome.textContent).toContain('replaced 2');
+    expect(outcome.textContent).toContain('replaced 1');
     expect(outcome.textContent).toContain('created 1');
     expect(outcome.textContent).not.toContain('restored');
   });

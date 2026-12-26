@@ -572,9 +572,10 @@ async def request_nvram_restore_approval(
     files: list[ConfigRestoreFile] = []
     for entry in review.get("components") or []:
         action = str(entry.get("action") or "unchanged")
-        counts[action] = counts.get(action, 0) + 1
         side = {"bytes": entry.get("bytes"), "sha256": entry.get("sha256")}
         if entry.get("omitted"):
+            # The component exists only on the node: the selection deletes it,
+            # so it counts as a delete alone — never also as its engine action.
             counts["delete"] += 1
             files.append(ConfigRestoreFile(
                 path=str(entry.get("component") or ""), action=action, deletes=True,
@@ -582,6 +583,7 @@ async def request_nvram_restore_approval(
                 archive=None,
             ))
         else:
+            counts[action] = counts.get(action, 0) + 1
             current = current_by_component.get(str(entry.get("component")))
             files.append(ConfigRestoreFile(
                 path=str(entry.get("component") or ""), action=action, deletes=False,

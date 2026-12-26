@@ -776,11 +776,25 @@ def test_list_ignores_temporary_and_unrelated_files(tmp_path):
     assert [item["name"] for item in store.list()] == [published["name"]]
 
 
+def test_read_missing_point_is_point_not_found(tmp_path):
+    """A well-formed name with no archive behind it is a 404, not a corrupt
+    archive — the reader must not translate the open's FileNotFoundError into
+    invalid_archive (#796 final review)."""
+    store = NvramRecoveryStore(tmp_path)
+    publish(store)
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        store.read("20261224T120100Z-missing.tar")
+    assert excinfo.value.code == "point_not_found"
+    assert excinfo.value.status == 404
+
+
 def test_delete_missing_point_raises(tmp_path):
     store = NvramRecoveryStore(tmp_path)
     publish(store)
-    with pytest.raises(NvramRecoveryError):
+    with pytest.raises(NvramRecoveryError) as excinfo:
         store.delete("20261224T120100Z-missing.tar")
+    assert excinfo.value.code == "point_not_found"
+    assert excinfo.value.status == 404
     assert [item["name"] for item in store.list()] == ["20261224T120000Z-base.tar"]
 
 

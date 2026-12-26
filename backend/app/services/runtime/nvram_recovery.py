@@ -551,6 +551,13 @@ class NvramRecoveryStore:
             return point
         except NvramRecoveryError:
             raise
+        except FileNotFoundError as exc:
+            # A well-formed name with no archive behind it is unknown, not
+            # corrupt — every caller (open, delete, compare, review, restore)
+            # shares the 404 instead of the archive-reader's invalid_archive.
+            raise NvramRecoveryError(
+                "point_not_found", "The NVRAM recovery point is unknown.", status=404
+            ) from exc
         except (OSError, ValueError, UnicodeError, tarfile.TarError, RecursionError) as exc:
             raise _invalid("The NVRAM recovery archive is invalid.") from exc
         finally:
@@ -723,6 +730,12 @@ class NvramRecoveryStore:
             pass
         directory_fd = _open_dir_no_follow(self.points)
         try:
-            os.unlink(name, dir_fd=directory_fd)
+            try:
+                os.unlink(name, dir_fd=directory_fd)
+            except FileNotFoundError as exc:
+                # The archive vanished between verification and unlink.
+                raise NvramRecoveryError(
+                    "point_not_found", "The NVRAM recovery point is unknown.", status=404
+                ) from exc
         finally:
             os.close(directory_fd)

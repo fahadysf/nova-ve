@@ -62,6 +62,9 @@
   let reviewGeneration = 0;
   let ackChecked = false;
   let restoring = false;
+  /** The in-flight submit, if any; identity-guards the busy cleanup so a stale
+      outcome can never strand `restoring=true` on the current dialog. */
+  let restoreSubmit: object | null = null;
   let restoreError = '';
   let restoreOutcome: string | null = null;
   let approvalPending: NvramRestoreApproval | null = null;
@@ -253,6 +256,7 @@
   }
 
   function backToHistory() {
+    if (restoring) return;
     reviewName = null;
     review = null;
     reviewError = '';
@@ -265,6 +269,7 @@
 
   /** Ticking the acknowledgement re-fetches the review with it, so the digest the restore binds always matches the acknowledgement actually given. */
   async function toggleAcknowledge(event: Event) {
+    if (restoring) return;
     const checked =
       event.currentTarget instanceof HTMLInputElement ? event.currentTarget.checked : false;
     ackChecked = checked;
@@ -275,6 +280,8 @@
     if (!canRestore || !review || !reviewName || !review.review_digest) return;
     const generation = reviewGeneration;
     const name = reviewName;
+    const submit = {};
+    restoreSubmit = submit;
     restoring = true;
     restoreError = '';
     try {
@@ -299,7 +306,14 @@
       if (closed || generation !== reviewGeneration || reviewName !== name) return;
       restoreError = error instanceof Error ? error.message : 'The restore failed.';
     } finally {
-      if (!closed && generation === reviewGeneration && reviewName === name) restoring = false;
+      // The busy state is the submit's own: it always clears when the current
+      // submit finishes, even if the review moved on (ack/back) mid-flight —
+      // the outcome writes above stay generation-guarded, so a stale result
+      // still cannot overwrite a newer review.
+      if (!closed && restoreSubmit === submit) {
+        restoreSubmit = null;
+        restoring = false;
+      }
     }
   }
 
@@ -405,7 +419,8 @@
           <button
             type="button"
             data-testid="nvram-review-back"
-            class="rounded-full border border-gray-700 px-2.5 py-1 text-[10px] uppercase tracking-[0.05em] text-gray-300 transition hover:border-gray-500 hover:text-white"
+            class="rounded-full border border-gray-700 px-2.5 py-1 text-[10px] uppercase tracking-[0.05em] text-gray-300 transition hover:border-gray-500 hover:text-white disabled:opacity-40"
+            disabled={restoring}
             on:click={backToHistory}
           >
             Back to history
@@ -418,7 +433,8 @@
             {reviewError}
             <button
               type="button"
-              class="ml-1 underline"
+              class="ml-1 underline disabled:opacity-50"
+              disabled={restoring}
               on:click={() => reviewName && void requestReview(reviewName, ackChecked)}
             >
               Retry
@@ -496,6 +512,7 @@
                   class="mt-0.5 h-3.5 w-3.5 accent-amber-500"
                   data-testid="nvram-restore-acknowledge"
                   checked={ackChecked}
+                  disabled={restoring}
                   on:change={(event) => void toggleAcknowledge(event)}
                 />
                 <span>

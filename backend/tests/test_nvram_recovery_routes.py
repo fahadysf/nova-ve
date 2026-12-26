@@ -354,15 +354,17 @@ def test_restore_maps_stale_review_to_409(client, nvram_runtime):
 
 def test_unknown_point_names_are_refused(client, nvram_runtime):
     test_client, _ = client
-    # Unknown but well-formed names: 404 where the point is resolved, 400
-    # where the strict archive reader answers first — never a leak.
+    # Unknown but well-formed names answer 404 point_not_found everywhere the
+    # point is resolved — open, delete and review share the store's behavior;
+    # malformed names and corrupt archives keep their own codes.
     for response in (
         test_client.get(f"{BASE}/20260101T000000Z.tar"),
         test_client.delete(f"{BASE}/20260101T000000Z.tar"),
         test_client.post(f"{BASE}/20260101T000000Z.tar/restore-review", json={}),
     ):
-        assert response.status_code in (400, 404)
+        assert response.status_code == 404, response.text
         assert response.json()["status"] == "fail"
+        assert response.json()["reason"] == "point_not_found"
     # Traversal and malformed names never reach a file handle. (Clients
     # normalize or decode ``..`` before routing, so these may be refused by
     # the access layer or the archive-name validator — any refusal is fine.)
@@ -1222,6 +1224,40 @@ def _active_points(client):
     return [p["name"] for p in client.get(BASE).json()["data"]["points"] if p["active"]]
 
 
+@pytest.fixture
+def dyn_approval_client(saved_dyn_runtime, monkeypatch):
+    """The real NVRAM routes and labs router for the Dynamips lab, with tokens."""
+    fx = saved_dyn_runtime
+    lab_path = fx.settings.LABS_DIR / "trainee" / "nested" / "dyn.json"
+    lab_path.parent.mkdir(parents=True, exist_ok=True)
+    lab_path.write_text(json.dumps(fx.lab_data))
+
+    _TOKEN_PRINCIPALS.clear()
+    _TOKEN_PRINCIPALS[CI_TOKEN] = _nvram_principal(CI_TOKEN)
+    restore_approvals.store.clear()
+
+    app = FastAPI()
+    app.add_middleware(_NvramTokenHeader)
+    app.include_router(lab_nvram_recovery.router)
+    app.include_router(labs.router)
+    app.add_exception_handler(labs.LabAccessDenied, labs.lab_access_denied_handler)
+    app.dependency_overrides[labs.get_db] = lambda: None
+
+    async def registered_lab(_service, path):
+        if path == "trainee/nested/dyn.json":
+            return SimpleNamespace(owner="trainee", id=fx.lab_data["id"])
+        return None
+
+    monkeypatch.setattr(labs.LabService, "get_lab_by_filename", registered_lab)
+    app.dependency_overrides[labs.get_current_user] = lambda: SimpleNamespace(
+        username="trainee", role="user", folder="/trainee"
+    )
+    with TestClient(app) as test_client:
+        yield test_client, fx
+    _TOKEN_PRINCIPALS.clear()
+    restore_approvals.store.clear()
+
+
 # -- request --------------------------------------------------------------------
 
 
@@ -1271,6 +1307,48 @@ def test_token_restore_returns_202_pending_approval_with_review_metadata(
     assert record.current_hashes and all(len(v) == 64 for v in record.current_hashes.values())
     # Nothing was selected: the newest capture stays active.
     assert _active_points(approval_client) == [point_b]
+
+
+def test_approval_projection_counts_an_omitted_component_as_delete_only(
+    dyn_approval_client,
+):
+    """One replaced and one omitted component: the omitted one exists only on
+    the node and is deleted by the selection, so it must increment ``delete``
+    alone — never its engine action too (#796 final review). The QEMU
+    config-backup projection and its disk_only axis are untouched."""
+    client, fx = dyn_approval_client
+    base = "/api/labs/trainee/nested/dyn.json/nodes/7/nvram-recovery-points"
+    fx.service.start_node(fx.lab_data, 7)
+    fx.service.stop_node(fx.lab_data, 7)
+    # The base point holds the rom component only.
+    captured = fx.service.capture_nvram_recovery_point(fx.lab_data, 7, "base")
+    assert [item["component"] for item in captured["files"]] == ["rom"]
+    # Drift the node's native state: the rom content changes (a replace) and
+    # a nvram component appears that the point has no counterpart for (an
+    # omitted component the selection deletes).
+    nvram_path = fx.vm_root / "c3725_nv_lab-saved-dyn_n7_nvram"
+    nvram_path.write_bytes(b"nvram-a")
+    fx.rom_path.write_bytes(b"rom-b")
+    point = captured["name"]
+    review = fx.service.review_nvram_recovery_restore(fx.lab_data, 7, point)
+    effects = {item["component"]: item for item in review["components"]}
+    assert effects["rom"]["action"] == "replace" and effects["rom"]["omitted"] is False
+    assert effects["nvram"]["omitted"] is True
+
+    response = client.post(
+        f"{base}/{point}/restore", json={}, headers={"X-Test-Credential": CI_TOKEN}
+    )
+
+    assert response.status_code == 202, response.text
+    approval = response.json()["data"]
+    assert approval["counts"] == {"create": 0, "replace": 1, "unchanged": 0, "delete": 1}
+    (replaced_file,) = [f for f in approval["files"] if f["path"] == "rom"]
+    assert replaced_file["action"] == "replace" and replaced_file["deletes"] is False
+    assert replaced_file["archive"] is not None
+    (omitted_file,) = [f for f in approval["files"] if f["path"] == "nvram"]
+    assert omitted_file["deletes"] is True and omitted_file["archive"] is None
+    assert "1 NVRAM component(s) would change" in approval["effects"]["summary"]
+    assert "1 current component(s) have no counterpart" in approval["effects"]["summary"]
 
 
 def test_the_token_request_binds_the_engines_exact_review_digest(
@@ -2322,3 +2400,4 @@ def test_bundle_export_fails_on_regular_file_points_dir(nvram_runtime):
 
     with pytest.raises(LabBundleError, match="Could not read node 7"):
         _export_sample_bundle(fx.service, fx.lab_data, fx.settings.LABS_DIR)
+

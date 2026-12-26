@@ -748,6 +748,60 @@ describe('NvramRecoveryDialog compare and restore (#796 task 16)', () => {
     expect(listNvramRecoveryPointsMock).toHaveBeenCalledTimes(1);
   });
 
+  it('disables acknowledgement and Back during an in-flight restore and always clears the busy state', async () => {
+    listNvramRecoveryPointsMock.mockResolvedValue(history());
+    reviewNvramRecoveryRestoreMock
+      .mockResolvedValueOnce(review({ review_digest: '11'.repeat(32) }))
+      .mockResolvedValue(review({ acknowledged: true, review_digest: '22'.repeat(32) }));
+    renderDialog();
+    const rows = await screen.findAllByTestId('nvram-recovery-row');
+    await fireEvent.click(within(rows[1]).getByRole('button', { name: 'Review pre-change' }));
+    await screen.findByTestId('nvram-restore-review');
+
+    // Acknowledge so the re-fetched digest binds, then submit a deferred restore.
+    await fireEvent.click(screen.getByTestId('nvram-restore-acknowledge'));
+    await waitFor(() =>
+      expect(reviewNvramRecoveryRestoreMock).toHaveBeenLastCalledWith(LAB, 3, POINT_B, true)
+    );
+    let resolveRestore!: (value: unknown) => void;
+    restoreNvramRecoveryPointMock.mockImplementation(
+      () => new Promise((resolve) => { resolveRestore = resolve; })
+    );
+    await fireEvent.click(screen.getByRole('button', { name: 'Select for next Saved boot' }));
+    await waitFor(() =>
+      expect(restoreNvramRecoveryPointMock).toHaveBeenCalledWith(
+        LAB, 3, POINT_B, '22'.repeat(32), true
+      )
+    );
+
+    // While the restore is in flight the review-mutating controls are disabled…
+    const ack = screen.getByTestId('nvram-restore-acknowledge') as HTMLInputElement;
+    const back = screen.getByRole('button', { name: 'Back to history' }) as HTMLButtonElement;
+    expect(ack.disabled).toBe(true);
+    expect(back.disabled).toBe(true);
+    // …and activating them anyway neither re-fetches the review nor leaves it.
+    await fireEvent.click(ack);
+    await fireEvent.click(back);
+    expect(reviewNvramRecoveryRestoreMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId('nvram-restore-review')).toBeTruthy();
+
+    // Completion always exits the busy state and renders the outcome.
+    resolveRestore({
+      kind: 'executed',
+      outcome: 'selected',
+      active: pointMeta(POINT_B, { active: true }),
+      next_boot: 'Saved'
+    });
+    const status = await screen.findByTestId('nvram-restore-outcome');
+    expect(status.textContent).toContain('selected');
+    await waitFor(() =>
+      expect(
+        (screen.getByRole('button', { name: 'Select for next Saved boot' }) as HTMLButtonElement)
+          .disabled
+      ).toBe(false)
+    );
+  });
+
   it('a 202 pending approval renders the approval-pending state without dispatching restored', async () => {
     listNvramRecoveryPointsMock.mockResolvedValue(history());
     reviewNvramRecoveryRestoreMock.mockResolvedValue(
