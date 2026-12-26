@@ -285,9 +285,10 @@ A personal access token's POST to the restore route does not select: the
 server computes the review, stores a **pending approval** (`operation:
 nvram_restore`) bound to the exact credential, lab identity and revision,
 node, archive digest, active digest, current component hashes and
-acknowledgement, and answers 202. A refusal — running node, unacknowledged
-mismatch, missing archive — answers exactly like the direct route and
-creates nothing.
+acknowledgement, and answers **HTTP 202 Accepted** — distinct from the
+config-backup approval's 201. A refusal — running node, unacknowledged
+mismatch, missing archive — answers exactly like the signed-in session's
+restore route and creates nothing.
 
 Deciding stays the account's signed-in user's alone, from the profile
 approval panel or
@@ -320,10 +321,11 @@ typed reason: a remote `stale_review` answers 409, not a flattened 400.
   the selected one (`kind: nvram-recovery-point`,
   `member: artifacts/<node>/nvram-recovery/points/<name>`); legacy-only bundles
   exported before #796 still import unchanged, with no selection. Import
-  re-verifies every inner archive in staging, refuses a bundle with zero
-  consistency (for example duplicate active markers per node) and publishes
-  all points before writing any active pointer — a corrupt export is refused
-  before the new lab's runtime directory is created.
+  re-verifies every inner archive in staging: a bundle may mark **at most
+  one recovery point per node active**, and duplicate active markers are
+  refused. All points are published before any active pointer is written —
+  a corrupt export is refused before the new lab's runtime directory is
+  created.
 
 ### API examples
 
@@ -373,6 +375,9 @@ curl -X POST -H "$AUTH" -H "Content-Type: application/json" \
   "$API/api/labs/$LAB/nodes/$NODE/nvram-recovery-points/20261224T120000Z-before-upgrade.tar/apply-restore" \
   -d "{\"approval_id\": \"$APPROVAL\"}"
 ```
+
+Downloaded recovery point archives hold the guest's NVRAM bytes and can
+contain private device configuration — protect them like credentials.
 
 The `node.nvram_recovery_capture`, `node.nvram_recovery_delete` and
 `node.nvram_recovery_restore` audit events record lab/node identity, point
@@ -601,15 +606,16 @@ member under `artifacts/<node>/nvram-recovery/points/<name>`. Export is
 available from the **Export** button on a lab row (or `GET
 /api/labs/{lab}/bundle`); API tokens need the `console:config` scope.
 Legacy-only bundles exported before #796 still import unchanged; import
-verifies every inner recovery archive and refuses zero-or-one-violating
-manifests such as duplicate active markers before the new lab is created.
+verifies every inner recovery archive before the new lab is created.
 
 **Import bundle** on the Labs page (or `POST /api/labs/import-bundle`,
 `labs:write` scope) verifies the outer archive, the manifest hashes and every
 inner snapshot/backup archive before creating a **new lab identity** — so
 importing alongside the original lab never overwrites its runtime state.
-Nodes whose template or image changed since export are annotated in the
-per-node mapping report shown after import.
+A bundle may mark at most one NVRAM recovery point per node active, and
+duplicate active markers are refused. Nodes whose template or image changed
+since export are annotated in the per-node mapping report shown after
+import.
 
 ## Host prerequisites
 
