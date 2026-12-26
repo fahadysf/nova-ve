@@ -36,7 +36,7 @@
 - Create: `backend/app/services/runtime/nvram_recovery.py`
 - Test: `backend/tests/test_nvram_recovery_store.py`
 
-- [ ] **Step 1: Write the failing archive validation tests**
+- [x] **Step 1: Write the failing archive validation tests**
 
 ```python
 import pytest
@@ -85,7 +85,7 @@ def test_unknown_manifest_key_is_refused():
         validate_manifest(manifest, (NativeComponent("nvram_00001", "nvram", b"test"),))
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run from `backend`:
 
@@ -95,7 +95,7 @@ Run from `backend`:
 
 Expected: collection fails because `app.services.runtime.nvram_recovery` does not exist.
 
-- [ ] **Step 3: Implement the archive model and strict validation**
+- [x] **Step 3: Implement the archive model and strict validation**
 
 ```python
 from __future__ import annotations
@@ -234,7 +234,7 @@ def _validate_runtime(manifest: dict[str, Any]) -> None:
 
 Add `_validate_runtime(manifest)` as the final statement of `validate_manifest`.
 
-- [ ] **Step 4: Run the tests to verify they pass**
+- [x] **Step 4: Run the tests to verify they pass**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_store.py
@@ -242,7 +242,7 @@ Add `_validate_runtime(manifest)` as the final statement of `validate_manifest`.
 
 Expected: all Task 1 tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/app/services/runtime/nvram_recovery.py backend/tests/test_nvram_recovery_store.py
@@ -255,7 +255,7 @@ git commit -m "feat: validate NVRAM recovery archives (#796)"
 - Modify: `backend/app/services/runtime/nvram_recovery.py`
 - Test: `backend/tests/test_nvram_recovery_store.py`
 
-- [ ] **Step 1: Write failing store lifecycle tests**
+- [x] **Step 1: Write failing store lifecycle tests**
 
 ```python
 import hashlib
@@ -308,7 +308,7 @@ def test_pointer_corruption_does_not_fallback(tmp_path):
         store.open_active()
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_store.py -k "publish or pointer"
@@ -316,7 +316,7 @@ def test_pointer_corruption_does_not_fallback(tmp_path):
 
 Expected: failures because `NvramRecoveryStore` is not defined.
 
-- [ ] **Step 3: Implement bounded tar publication and pointer operations**
+- [x] **Step 3: Implement bounded tar publication and pointer operations**
 
 ```python
 class NvramRecoveryStoreWriter:
@@ -505,7 +505,7 @@ class NvramRecoveryStore(NvramRecoveryStoreWriter):
 
 Wrap JSON, Unicode, tar, and OS failures in `NvramRecoveryError("invalid_archive", …)` without including payload. Use descriptor-relative no-follow opens in the final implementation wherever this illustrative `Path.open/lstat` sequence could race with replacement.
 
-- [ ] **Step 4: Run store and regression tests**
+- [x] **Step 4: Run store and regression tests**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_store.py tests/test_iol_launcher.py tests/test_dynamips_saved_snapshot.py
@@ -513,7 +513,7 @@ Wrap JSON, Unicode, tar, and OS failures in `NvramRecoveryError("invalid_archive
 
 Expected: all tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/app/services/runtime/nvram_recovery.py backend/tests/test_nvram_recovery_store.py
@@ -526,7 +526,7 @@ git commit -m "feat: store versioned NVRAM recovery points (#796)"
 - Create: `backend/app/services/runtime/iol_nvram_adapter.py`
 - Test: `backend/tests/test_nvram_recovery_runtime.py`
 
-- [ ] **Step 1: Write failing native/legacy IOL adapter tests**
+- [x] **Step 1: Write failing native/legacy IOL adapter tests**
 
 ```python
 import io
@@ -558,7 +558,7 @@ def test_iol_adapter_exports_legacy_archive(tmp_path):
         assert archive.extractfile("nvram_00001").read() == b"config-a"
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_runtime.py -k iol_adapter
@@ -566,7 +566,7 @@ def test_iol_adapter_exports_legacy_archive(tmp_path):
 
 Expected: collection fails because the adapter module does not exist.
 
-- [ ] **Step 3: Implement the IOL adapter**
+- [x] **Step 3: Implement the IOL adapter**
 
 ```python
 from __future__ import annotations
@@ -664,7 +664,7 @@ class NativeCapture:
 
 In `IolNvramAdapter.capture`, compare `os.fstat(handle.fileno()).st_size` before and after the bounded read, reject more than 32 MiB, and raise `source_changed` if either size or application ID changed.
 
-- [ ] **Step 4: Run IOL adapter and existing IOL tests**
+- [x] **Step 4: Run IOL adapter and existing IOL tests**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_runtime.py tests/test_iol_launcher.py tests/test_iol_saved_snapshot.py
@@ -672,7 +672,7 @@ In `IolNvramAdapter.capture`, compare `os.fstat(handle.fileno()).st_size` before
 
 Expected: all tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/app/services/runtime/nvram_recovery.py backend/app/services/runtime/iol_nvram_adapter.py backend/tests/test_nvram_recovery_runtime.py
@@ -686,7 +686,7 @@ git commit -m "feat: adapt IOL NVRAM recovery state (#796)"
 - Modify: `backend/app/services/runtime/dynamips_snapshot.py`
 - Test: `backend/tests/test_nvram_recovery_runtime.py`
 
-- [ ] **Step 1: Write failing Dynamips adapter tests**
+- [x] **Step 1: Write failing Dynamips adapter tests**
 
 ```python
 from app.services.runtime.dynamips_nvram_adapter import DynamipsNvramAdapter
@@ -720,7 +720,7 @@ def test_dynamips_legacy_export_retains_platform_manifest(tmp_path):
         assert handle.read(1)
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_runtime.py -k dynamips_adapter
@@ -728,7 +728,7 @@ def test_dynamips_legacy_export_retains_platform_manifest(tmp_path):
 
 Expected: collection fails because the Dynamips adapter does not exist.
 
-- [ ] **Step 3: Extract native component reads and implement the adapter**
+- [x] **Step 3: Extract native component reads and implement the adapter**
 
 Add a `DynamipsSnapshotStore.read_components(source_dir, platform, vm_name, vm_id)` classmethod that performs the existing no-follow bounded native reads and returns `tuple[NativeComponent, ...]`. Refactor `DynamipsSnapshotStore.capture` to call it so legacy capture behavior stays identical.
 
@@ -810,7 +810,7 @@ def native_archive(capture: NativeCapture) -> BinaryIO:
 
 Use the shared `_add_member` from `nvram_recovery.py` so legacy members retain zero mtimes and mode `0600`.
 
-- [ ] **Step 4: Run Dynamips adapter and regression tests**
+- [x] **Step 4: Run Dynamips adapter and regression tests**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_runtime.py tests/test_dynamips_saved_snapshot.py tests/test_dynamips_wipe_cleanup.py
@@ -818,7 +818,7 @@ Use the shared `_add_member` from `nvram_recovery.py` so legacy members retain z
 
 Expected: all tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/app/services/runtime/dynamips_nvram_adapter.py backend/app/services/runtime/dynamips_snapshot.py backend/app/services/runtime/nvram_recovery.py backend/tests/test_nvram_recovery_runtime.py
@@ -831,7 +831,7 @@ git commit -m "feat: adapt Dynamips NVRAM recovery state (#796)"
 - Create: `backend/app/services/node_nvram_recovery.py`
 - Test: `backend/tests/test_nvram_recovery_runtime.py`
 
-- [ ] **Step 1: Write failing engine history tests**
+- [x] **Step 1: Write failing engine history tests**
 
 ```python
 from app.services.node_nvram_recovery import NvramRecoveryEngine
@@ -872,7 +872,7 @@ def test_legacy_list_is_read_only_and_legacy_restore_is_idempotent(tmp_path):
     assert (tmp_path / "iol-snapshot.tar").read_bytes() == before
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_runtime.py -k "capture_imports or legacy_list"
@@ -880,7 +880,7 @@ def test_legacy_list_is_read_only_and_legacy_restore_is_idempotent(tmp_path):
 
 Expected: collection fails because the engine does not exist.
 
-- [ ] **Step 3: Implement the engine and adapter protocol**
+- [x] **Step 3: Implement the engine and adapter protocol**
 
 ```python
 class NvramAdapter(Protocol):
@@ -1020,7 +1020,7 @@ class NvramRecoveryEngine(NvramRecoveryCaptureEngine):
 
 `_read_any` supplies component data only for legacy/native export; comparison and review must use the returned metadata, not the empty byte strings in its versioned `NativeCapture`.
 
-- [ ] **Step 4: Run engine and runtime regression tests**
+- [x] **Step 4: Run engine and runtime regression tests**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_store.py tests/test_nvram_recovery_runtime.py tests/test_iol_saved_snapshot.py tests/test_dynamips_saved_snapshot.py
@@ -1028,7 +1028,7 @@ class NvramRecoveryEngine(NvramRecoveryCaptureEngine):
 
 Expected: all tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/app/services/node_nvram_recovery.py backend/tests/test_nvram_recovery_runtime.py
@@ -1041,7 +1041,7 @@ git commit -m "feat: capture NVRAM recovery history (#796)"
 - Modify: `backend/app/services/node_nvram_recovery.py`
 - Test: `backend/tests/test_nvram_recovery_runtime.py`
 
-- [ ] **Step 1: Write failing comparison and review tests**
+- [x] **Step 1: Write failing comparison and review tests**
 
 ```python
 import hmac
@@ -1080,7 +1080,7 @@ def test_review_digest_is_constant_time_compared_and_stable():
     assert hmac.compare_digest(review_digest(projection), review_digest(dict(projection)))
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_runtime.py -k "comparison or stale or digest"
@@ -1088,7 +1088,7 @@ def test_review_digest_is_constant_time_compared_and_stable():
 
 Expected: failures because comparison and review helpers are not defined.
 
-- [ ] **Step 3: Implement comparison, review projection, and restore**
+- [x] **Step 3: Implement comparison, review projection, and restore**
 
 ```python
 def compare_component_sets(left: Sequence[dict[str, Any]], right: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1185,7 +1185,7 @@ def restore(self, name: str, digest: str, acknowledge_mismatch: bool = False) ->
 
 Set `self.platform = source.platform` in `DynamipsNvramAdapter.__init__` and `self.platform = None` in `IolNvramAdapter.__init__`. Include active/current/archive hashes in the digest so any change makes apply stale.
 
-- [ ] **Step 4: Run comparison, review, and archive tests**
+- [x] **Step 4: Run comparison, review, and archive tests**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_store.py tests/test_nvram_recovery_runtime.py
@@ -1193,7 +1193,7 @@ Set `self.platform = source.platform` in `DynamipsNvramAdapter.__init__` and `se
 
 Expected: all tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/app/services/node_nvram_recovery.py backend/tests/test_nvram_recovery_runtime.py
@@ -1207,7 +1207,7 @@ git commit -m "feat: review and compare NVRAM recovery points (#796)"
 - Test: `backend/tests/test_nvram_recovery_runtime.py`
 - Regression: `backend/tests/test_iol_launcher.py`, `backend/tests/test_iol_saved_snapshot.py`
 
-- [ ] **Step 1: Write failing selected-boot and no-fallback tests**
+- [x] **Step 1: Write failing selected-boot and no-fallback tests**
 
 ```python
 def test_iol_saved_start_materializes_selected_common_archive(saved_runtime, tmp_path):
@@ -1231,7 +1231,7 @@ def test_iol_invalid_active_pointer_never_uses_legacy(saved_runtime):
         IolLauncher._read_saved_snapshot(work_dir, set())
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_runtime.py -k "saved_start_materializes or invalid_active"
@@ -1239,7 +1239,7 @@ def test_iol_invalid_active_pointer_never_uses_legacy(saved_runtime):
 
 Expected: `_SavedSnapshot` has no verified `nvram` payload and the invalid pointer falls back or fails differently.
 
-- [ ] **Step 3: Implement common active selection before legacy fallback**
+- [x] **Step 3: Implement common active selection before legacy fallback**
 
 Extend `_SavedSnapshot` with `nvram: bytes | None = None`. In `_read_saved_snapshot`, call `NvramRecoveryStore.open_active()` first. If a point exists, validate its IOL runtime/application-id rules, read the sole verified component into `nvram`, close the archive, retain the existing active-id conflict check, and return the immutable payload. If no pointer exists, use the current legacy reader unchanged.
 
@@ -1253,7 +1253,7 @@ if saved.nvram is not None:
 
 Keep the existing legacy extraction branch for `nvram is None`. Convert store validation failures to the existing user-facing Saved error without invoking legacy fallback when a pointer exists.
 
-- [ ] **Step 4: Run IOL selected-boot and legacy regressions**
+- [x] **Step 4: Run IOL selected-boot and legacy regressions**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_runtime.py tests/test_iol_launcher.py tests/test_iol_saved_snapshot.py
@@ -1261,7 +1261,7 @@ Keep the existing legacy extraction branch for `nvram is None`. Convert store va
 
 Expected: all tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/app/services/runtime/iol.py backend/tests/test_nvram_recovery_runtime.py
@@ -1275,7 +1275,7 @@ git commit -m "feat: boot IOL from selected NVRAM recovery (#796)"
 - Test: `backend/tests/test_nvram_recovery_runtime.py`
 - Regression: `backend/tests/test_dynamips_saved_snapshot.py`
 
-- [ ] **Step 1: Write failing Dynamips selected-boot tests**
+- [x] **Step 1: Write failing Dynamips selected-boot tests**
 
 ```python
 def test_dynamips_materialize_uses_selected_components_under_current_vm_name(tmp_path):
@@ -1306,7 +1306,7 @@ def test_dynamips_selected_platform_mismatch_is_refused(tmp_path):
         DynamipsSnapshotStore.materialize(tmp_path, platform="c3725", vm_name="nv_lab_n1")
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_runtime.py -k "dynamips_materialize or selected_platform"
@@ -1314,7 +1314,7 @@ def test_dynamips_selected_platform_mismatch_is_refused(tmp_path):
 
 Expected: common active points are ignored and legacy no-snapshot errors are returned.
 
-- [ ] **Step 3: Implement verified Dynamips materialization**
+- [x] **Step 3: Implement verified Dynamips materialization**
 
 At the start of `DynamipsSnapshotStore.materialize`, open the common active point. If present, enforce manifest platform equality, read each verified member into bounded immutable byte strings, close the archive, create the fresh private workspace, and write each as `<current-platform>_<current-vm-name>_<component>` with exclusive mode and `0600`. If no pointer exists, execute the existing legacy path unchanged. Invalid pointers/archives raise Saved errors without fallback.
 
@@ -1328,7 +1328,7 @@ for component in components:
 
 Retain cleanup of partially created workspaces on every failure.
 
-- [ ] **Step 4: Run Dynamips selected-boot and legacy regressions**
+- [x] **Step 4: Run Dynamips selected-boot and legacy regressions**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_runtime.py tests/test_dynamips_saved_snapshot.py tests/test_dynamips_wipe_cleanup.py
@@ -1336,7 +1336,7 @@ Retain cleanup of partially created workspaces on every failure.
 
 Expected: all tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/app/services/runtime/dynamips_snapshot.py backend/tests/test_nvram_recovery_runtime.py
@@ -1350,7 +1350,7 @@ git commit -m "feat: boot Dynamips from selected NVRAM recovery (#796)"
 - Test: `backend/tests/test_nvram_recovery_runtime.py`
 - Regression: `backend/tests/test_iol_saved_snapshot.py`, `backend/tests/test_dynamips_saved_snapshot.py`
 
-- [ ] **Step 1: Write failing service tests**
+- [x] **Step 1: Write failing service tests**
 
 ```python
 def test_local_service_capture_list_open_compare_review_and_restore(saved_runtime):
@@ -1387,7 +1387,7 @@ def test_running_restore_is_refused_before_pointer_mutation(saved_runtime, monke
 
 Use the existing fake runtime fixtures and monkeypatch only process liveness; no production test helper is needed.
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_runtime.py -k local_service
@@ -1395,7 +1395,7 @@ Use the existing fake runtime fixtures and monkeypatch only process liveness; no
 
 Expected: failures because the new service methods do not exist.
 
-- [ ] **Step 3: Implement thin local wrappers with existing source/liveness checks**
+- [x] **Step 3: Implement thin local wrappers with existing source/liveness checks**
 
 ```python
 def capture_nvram_recovery_point(
@@ -1531,7 +1531,7 @@ def open_nvram_recovery_point(self, lab_data, node_id, name):
 
 Replace `capture_iol_snapshot` and `capture_config_snapshot` with `return self.capture_nvram_recovery_point(lab_data, node_id)`. Make `open_iol_snapshot` and `open_config_snapshot` return `engine.open_legacy_active()` so legacy GET remains the native active-point contract. Keep the existing return filenames.
 
-- [ ] **Step 4: Run local runtime and legacy regression suites**
+- [x] **Step 4: Run local runtime and legacy regression suites**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_store.py tests/test_nvram_recovery_runtime.py tests/test_iol_saved_snapshot.py tests/test_iol_launcher.py tests/test_dynamips_saved_snapshot.py tests/test_dynamips_wipe_cleanup.py
@@ -1539,7 +1539,7 @@ Replace `capture_iol_snapshot` and `capture_config_snapshot` with `return self.c
 
 Expected: all tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/app/services/node_runtime_service.py backend/tests/test_nvram_recovery_runtime.py
@@ -1558,7 +1558,7 @@ git commit -m "feat: orchestrate NVRAM recovery points (#796)"
 - Test: `backend/tests/test_nvram_recovery_routes.py`
 - Regression: `backend/tests/test_api_tokens.py`, `backend/tests/test_api_tokens_auth.py`, `backend/tests/test_mcp_api_get.py`
 
-- [ ] **Step 1: Write failing route and scope tests**
+- [x] **Step 1: Write failing route and scope tests**
 
 ```python
 def test_capture_list_compare_review_restore_delete_and_download(client, lab_file, monkeypatch):
@@ -1587,7 +1587,7 @@ def test_nvram_scopes_match_console_config(api_scope):
     assert api_scope("DELETE", f"/api/labs/lab.unl/nodes/1/nvram-recovery-points/{POINT_B}") == "console:config"
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_routes.py
@@ -1595,7 +1595,7 @@ def test_nvram_scopes_match_console_config(api_scope):
 
 Expected: new routes return 404 and schemas/modules do not exist.
 
-- [ ] **Step 3: Implement strict request models and routes**
+- [x] **Step 3: Implement strict request models and routes**
 
 ```python
 class NvramCaptureRequest(BaseModel):
@@ -1622,7 +1622,7 @@ Create an `APIRouter(prefix="/api/labs", tags=["labs"])` and use the existing `L
 
 Record `node.nvram_recovery_capture`, `node.nvram_recovery_delete`, and `node.nvram_recovery_restore` with existing node context plus archive name/digest and counts only. Include the router in `main.py`. Register GET/POST/DELETE route patterns and apply-restore under `console:config`; keep approval queue decision routes session-only. Add safe list/download GET support to `mcp_api_get.py`. Update legacy route responses with the new capture summary while preserving their status/message shape.
 
-- [ ] **Step 4: Run route, token, and MCP suites**
+- [x] **Step 4: Run route, token, and MCP suites**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_routes.py tests/test_api_tokens.py tests/test_api_tokens_auth.py tests/test_mcp_api_get.py tests/test_iol_saved_snapshot.py tests/test_dynamips_saved_snapshot.py
@@ -1630,7 +1630,7 @@ Record `node.nvram_recovery_capture`, `node.nvram_recovery_delete`, and `node.nv
 
 Expected: all tests pass and route enumerations include exactly the new methods.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/app/schemas/nvram_recovery.py backend/app/routers/lab_nvram_recovery.py backend/app/main.py backend/app/services/api_tokens.py backend/app/services/mcp_api_get.py backend/app/routers/labs.py backend/tests/test_nvram_recovery_routes.py backend/tests/test_api_tokens.py backend/tests/test_api_tokens_auth.py backend/tests/test_mcp_api_get.py
@@ -1648,7 +1648,7 @@ git commit -m "feat: expose NVRAM recovery point APIs (#796)"
 - Test: `backend/tests/test_nvram_recovery_routes.py`
 - Regression: `backend/tests/test_cluster_agent.py`, `backend/tests/test_cluster_registry.py`
 
-- [ ] **Step 1: Write failing cluster routing tests**
+- [x] **Step 1: Write failing cluster routing tests**
 
 ```python
 def test_remote_capture_review_restore_and_delete_use_compute_host(remote_nvram_runtime, lab_data):
@@ -1680,7 +1680,7 @@ def test_remote_stream_and_typed_errors(remote_nvram_runtime, lab_data):
 
 Use existing cluster fixtures and fakes; perform the second selection through the public API rather than adding production test helpers.
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_routes.py -k remote
@@ -1688,7 +1688,7 @@ Use existing cluster fixtures and fakes; perform the second selection through th
 
 Expected: remote calls are unsupported or fall through to local work directories.
 
-- [ ] **Step 3: Implement agent operations and streaming**
+- [x] **Step 3: Implement agent operations and streaming**
 
 Add an authenticated agent POST operation accepting exactly `action`, `node_id`, optional `name`, `label`, `left`, `right`, `review_digest`, and `acknowledge_mismatch`, rejecting unknown keys. `AgentCore` dispatches to local `NodeRuntimeService` methods for capture/list/compare/delete/review/restore. Add a bounded binary GET/stream endpoint for one named archive. The agent client returns metadata JSON or an owned streaming handle; the registry exposes methods matching the service operations.
 
@@ -1705,7 +1705,7 @@ if entry is not None:
 
 Use the corresponding action and arguments for each operation. Downloads hold the lifecycle lock only while opening the remote stream, as existing snapshot downloads do. Preserve agent status/code as the `NodeRuntimeError` cause.
 
-- [ ] **Step 4: Run cluster and runtime suites**
+- [x] **Step 4: Run cluster and runtime suites**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_routes.py tests/test_cluster_agent.py tests/test_cluster_registry.py tests/test_nvram_recovery_runtime.py
@@ -1713,7 +1713,7 @@ Use the corresponding action and arguments for each operation. Downloads hold th
 
 Expected: all tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/app/services/cluster/agent_app.py backend/app/services/cluster/agent_core.py backend/app/services/cluster/agent_client.py backend/app/services/cluster/registry.py backend/app/services/node_runtime_service.py backend/tests/test_nvram_recovery_routes.py backend/tests/test_cluster_agent.py backend/tests/test_cluster_registry.py
@@ -1730,7 +1730,7 @@ git commit -m "feat: route NVRAM recovery through cluster agents (#796)"
 - Test: `backend/tests/test_nvram_recovery_routes.py`
 - Regression: `backend/tests/test_node_config_restore.py`, `backend/tests/test_api_tokens_auth.py`, `frontend/tests/LabApprovals.test.ts`
 
-- [ ] **Step 1: Write failing token approval tests**
+- [x] **Step 1: Write failing token approval tests**
 
 ```python
 def test_token_restore_requires_human_approval_and_replays(token_client, session_client, lab_file):
@@ -1768,7 +1768,7 @@ def test_changed_active_selection_stales_approval(token_client, session_client, 
     assert response.json()["reason"] == "stale_review"
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_routes.py -k approval
@@ -1776,7 +1776,7 @@ def test_changed_active_selection_stales_approval(token_client, session_client, 
 
 Expected: token restore executes directly or returns an unsupported operation.
 
-- [ ] **Step 3: Extend the existing approval store and add NVRAM apply**
+- [x] **Step 3: Extend the existing approval store and add NVRAM apply**
 
 Expand `ConfigRestoreApproval.operation` to `Literal["config_restore", "nvram_restore"]`. Add optional runtime/platform and NVRAM component projections while keeping existing QEMU fields required for `config_restore`. Extend `_Record` with operation-specific archive/current metadata and the same review-digest binding. Do not create another in-memory queue.
 
@@ -1791,7 +1791,7 @@ _STALE_REASONS = frozenset({
 
 Keep `SESSION_REQUIRED`, credential matching, ten-minute expiry, bounded store, one-hour terminal retention, decision authorization, and all existing QEMU response shapes unchanged. Return selected/already-selected counts and typed reasons only.
 
-- [ ] **Step 4: Run NVRAM and QEMU approval suites**
+- [x] **Step 4: Run NVRAM and QEMU approval suites**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_routes.py tests/test_node_config_restore.py tests/test_api_tokens_auth.py
@@ -1799,7 +1799,7 @@ Keep `SESSION_REQUIRED`, credential matching, ten-minute expiry, bounded store, 
 
 Expected: all tests pass, including existing #767 approval replay/staleness cases.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/app/routers/lab_config_restore_approvals.py backend/app/routers/lab_nvram_recovery.py backend/app/schemas/lab_operations.py backend/app/schemas/nvram_recovery.py backend/tests/test_nvram_recovery_routes.py backend/tests/test_node_config_restore.py backend/tests/test_api_tokens_auth.py
@@ -1814,7 +1814,7 @@ git commit -m "feat: require approval for token NVRAM restores (#796)"
 - Test: `backend/tests/test_nvram_recovery_routes.py`
 - Regression: `backend/tests/test_dynamips_wipe_cleanup.py`, `backend/tests/test_node_runtime.py`
 
-- [ ] **Step 1: Write failing retention and purge tests**
+- [x] **Step 1: Write failing retention and purge tests**
 
 ```python
 def populated_iol_engine(work_dir):
@@ -1848,7 +1848,7 @@ def test_purge_removes_versioned_and_legacy_artifacts(tmp_path):
     assert not (work_dir / "iol-snapshot.tar").exists()
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_routes.py -k "wipe or purge"
@@ -1856,7 +1856,7 @@ def test_purge_removes_versioned_and_legacy_artifacts(tmp_path):
 
 Expected: wipe deletes `nvram-recovery/` or retention summaries omit its points.
 
-- [ ] **Step 3: Implement store-aware retention**
+- [x] **Step 3: Implement store-aware retention**
 
 Add `NvramRecoveryStore.artifact_summaries()` returning one `kind: nvram-recovery-point` metadata entry per point plus pointer state, and `remove_temporary_files()` removing only recognized private capture/pointer temporary names below the store root.
 
@@ -1870,7 +1870,7 @@ if entry.name == "nvram-recovery" and entry.is_dir() and not entry.is_symlink():
 
 Ensure node/lab deletion continues through `purge=True` and Dynamips VM cleanup remains unchanged.
 
-- [ ] **Step 4: Run retention and runtime regressions**
+- [x] **Step 4: Run retention and runtime regressions**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_routes.py tests/test_dynamips_wipe_cleanup.py tests/test_node_runtime.py tests/test_iol_saved_snapshot.py tests/test_dynamips_saved_snapshot.py
@@ -1878,7 +1878,7 @@ Ensure node/lab deletion continues through `purge=True` and Dynamips VM cleanup 
 
 Expected: all tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/app/services/node_runtime_service.py backend/app/services/runtime/nvram_recovery.py backend/tests/test_nvram_recovery_routes.py backend/tests/test_dynamips_wipe_cleanup.py backend/tests/test_node_runtime.py
@@ -1892,7 +1892,7 @@ git commit -m "feat: retain NVRAM recovery history across wipe (#796)"
 - Test: `backend/tests/test_nvram_recovery_routes.py`
 - Regression: `backend/tests/test_lab_bundle.py`
 
-- [ ] **Step 1: Write failing old/new bundle round-trip tests**
+- [x] **Step 1: Write failing old/new bundle round-trip tests**
 
 ```python
 def test_bundle_round_trip_preserves_history_active_pointer_and_hashes(tmp_path, bundle_env):
@@ -1924,7 +1924,7 @@ def test_bundle_rejects_duplicate_active_markers_before_publication(bundle_env, 
     assert not bundle_env.destination_work_dir.exists()
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_routes.py -k bundle
@@ -1932,7 +1932,7 @@ def test_bundle_rejects_duplicate_active_markers_before_publication(bundle_env, 
 
 Expected: exports contain only legacy snapshots or imports reject the new artifact kind.
 
-- [ ] **Step 3: Implement additive bundle artifacts and two-phase pointer publication**
+- [x] **Step 3: Implement additive bundle artifacts and two-phase pointer publication**
 
 For local and remote nodes, enumerate `list_nvram_recovery_points` and stream every non-synthetic versioned point through `open_nvram_recovery_point`. Emit `kind: nvram-recovery-point`, `member: artifacts/<node>/nvram-recovery/<name>`, existing outer bytes/SHA-256, and `active: true` on the selected point. Keep legacy-only exports byte-contract compatible and omit ignored legacy duplicates once a pointer exists.
 
@@ -1940,7 +1940,7 @@ During `_validate_and_stage`, allow the new exact kind/name/member combination, 
 
 Old `iol-snapshot` and `dynamips-snapshot` kinds retain their existing target and validation branches. Extend `_mapping_report` warnings for template/image/platform drift without treating original lab/node provenance as incompatibility.
 
-- [ ] **Step 4: Run bundle and cluster regressions**
+- [x] **Step 4: Run bundle and cluster regressions**
 
 ```bash
 /Users/fahad/code/nova-ve/backend/.venv/bin/python -m pytest -q tests/test_nvram_recovery_routes.py tests/test_lab_bundle.py tests/test_cluster_agent.py
@@ -1948,7 +1948,7 @@ Old `iol-snapshot` and `dynamips-snapshot` kinds retain their existing target an
 
 Expected: all tests pass, including old bundle fixtures.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/app/services/lab_bundle.py backend/tests/test_nvram_recovery_routes.py backend/tests/test_lab_bundle.py
@@ -1964,7 +1964,7 @@ git commit -m "feat: bundle NVRAM recovery history (#796)"
 - Test: `frontend/tests/nvramRecoveryPoints.test.ts`
 - Test: `frontend/src/lib/components/canvas/NvramRecoveryDialog.test.ts`
 
-- [ ] **Step 1: Write failing client and dialog tests**
+- [x] **Step 1: Write failing client and dialog tests**
 
 ```typescript
 it('captures, lists, downloads, and deletes recovery points', async () => {
@@ -1989,7 +1989,7 @@ it('captures a label and renders active and invalid points', async () => {
 });
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run from `frontend`:
 
@@ -1999,7 +1999,7 @@ npx vitest run tests/nvramRecoveryPoints.test.ts src/lib/components/canvas/Nvram
 
 Expected: modules do not exist.
 
-- [ ] **Step 3: Implement the typed client and accessible history dialog**
+- [x] **Step 3: Implement the typed client and accessible history dialog**
 
 ```typescript
 export interface NvramRecoveryPoint {
@@ -2158,7 +2158,7 @@ Start the dialog with this concrete structure, then apply the same focus-trap/re
 
 Call `load()` on mount, guard late responses after close, and keep binary payload out of every row and error message.
 
-- [ ] **Step 4: Run focused frontend tests**
+- [x] **Step 4: Run focused frontend tests**
 
 ```bash
 npx vitest run tests/nvramRecoveryPoints.test.ts src/lib/components/canvas/NvramRecoveryDialog.test.ts
@@ -2166,7 +2166,7 @@ npx vitest run tests/nvramRecoveryPoints.test.ts src/lib/components/canvas/Nvram
 
 Expected: all tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add frontend/src/lib/services/nvramRecoveryPoints.ts frontend/src/lib/components/canvas/NvramRecoveryDialog.svelte frontend/src/lib/components/canvas/NvramRecoveryDialogHarness.svelte frontend/tests/nvramRecoveryPoints.test.ts frontend/src/lib/components/canvas/NvramRecoveryDialog.test.ts
@@ -2185,7 +2185,7 @@ git commit -m "feat: show NVRAM recovery history in the canvas (#796)"
 - Test: `frontend/tests/TopologyCanvas.test.ts`
 - Test: `frontend/tests/LabApprovals.test.ts`
 
-- [ ] **Step 1: Write failing interaction tests**
+- [x] **Step 1: Write failing interaction tests**
 
 ```typescript
 it('compares two points without displaying payload', async () => {
@@ -2214,7 +2214,7 @@ it('opens recovery history for NVRAM-capable nodes', async () => {
 });
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 ```bash
 npx vitest run src/lib/components/canvas/NvramRecoveryDialog.test.ts src/lib/components/profile/LabApprovalPanel.test.ts tests/TopologyCanvas.test.ts tests/LabApprovals.test.ts
@@ -2222,7 +2222,7 @@ npx vitest run src/lib/components/canvas/NvramRecoveryDialog.test.ts src/lib/com
 
 Expected: comparison/review controls and the new menu action are absent.
 
-- [ ] **Step 3: Implement comparison/review and integration**
+- [x] **Step 3: Implement comparison/review and integration**
 
 Add exactly two comparison checkboxes, component status/size/hash rows, restore review with selected/current/active metadata, compatibility warnings, acknowledgement when required, digest-bound submission, and the explicit Saved instruction. Disable restore while running and inactive-delete appropriately; surface typed API errors without clearing history.
 
@@ -2230,7 +2230,7 @@ In `TopologyCanvas.svelte`, import the dialog and add `nvram-recovery` to the no
 
 Extend the shared approval types and `LabApprovalPanel.svelte` to branch on `operation === 'nvram_restore'`, rendering archive identity, active/current digests, component actions, runtime warnings, and expiry/decision/apply outcome. Keep the existing QEMU disk-file rendering unchanged. Share only generic digest formatting in `configBackups.ts`; do not route NVRAM state through the QEMU client.
 
-- [ ] **Step 4: Run focused and full frontend checks**
+- [x] **Step 4: Run focused and full frontend checks**
 
 ```bash
 npx vitest run src/lib/components/canvas/NvramRecoveryDialog.test.ts src/lib/components/profile/LabApprovalPanel.test.ts tests/TopologyCanvas.test.ts tests/LabApprovals.test.ts tests/nvramRecoveryPoints.test.ts
@@ -2239,7 +2239,7 @@ npm run check
 
 Expected: all focused tests and Svelte/TypeScript checks pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add frontend/src/lib/components/canvas/NvramRecoveryDialog.svelte frontend/src/lib/components/canvas/TopologyCanvas.svelte frontend/src/lib/components/profile/LabApprovalPanel.svelte frontend/src/lib/services/configBackups.ts frontend/src/lib/components/canvas/NvramRecoveryDialog.test.ts frontend/src/lib/components/profile/LabApprovalPanel.test.ts frontend/tests/TopologyCanvas.test.ts frontend/tests/LabApprovals.test.ts
