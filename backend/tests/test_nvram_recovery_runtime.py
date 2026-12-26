@@ -2013,3 +2013,28 @@ def test_iol_ordinary_start_never_opens_recovery_store(monkeypatch, tmp_path):
     assert record.application_id == fixture.preferred_id
     assert Path(record.work_dir) == fixture.work_dir
     assert instantiations == []
+
+
+def test_iol_saved_start_fails_closed_when_store_root_is_a_regular_file(saved_runtime):
+    work_dir, source, node = saved_runtime
+    (work_dir / "nvram_00001").write_bytes(b"legacy")
+    IolLauncher.capture_snapshot(work_dir, source)
+    (work_dir / "nvram-recovery").write_bytes(b"junk")
+
+    with pytest.raises(IolError, match="Saved mode"):
+        IolLauncher._read_saved_snapshot(work_dir, set())
+    assert list(work_dir.glob(".saved-*")) == []
+
+
+def test_iol_saved_start_falls_back_to_legacy_when_store_root_has_no_pointer(saved_runtime):
+    work_dir, source, node = saved_runtime
+    (work_dir / "nvram_00001").write_bytes(b"legacy")
+    IolLauncher.capture_snapshot(work_dir, source)
+    NvramRecoveryStore(work_dir).root.mkdir(mode=0o700)
+
+    saved = IolLauncher._read_saved_snapshot(work_dir, set())
+    materialized = IolLauncher._materialize_saved_work(work_dir, saved)
+
+    assert saved.application_id == 1
+    assert saved.nvram is None
+    assert (materialized / "nvram_00001").read_bytes() == b"legacy"

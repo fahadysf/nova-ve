@@ -788,7 +788,13 @@ class IolLauncher:
     @classmethod
     def _read_saved_snapshot(cls, work_dir: Path, active_ids: set[int]) -> _SavedSnapshot:
         store = NvramRecoveryStore(work_dir)
-        if store.root.is_dir() or store.root.is_symlink():
+        try:
+            root_stat = store.root.lstat()
+        except FileNotFoundError:
+            root_stat = None
+        if root_stat is not None:
+            if not stat.S_ISDIR(root_stat.st_mode):
+                raise cls._invalid_saved_snapshot()
             common = cls._common_saved_snapshot(store, active_ids)
             if common is not None:
                 return common
