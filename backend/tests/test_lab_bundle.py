@@ -718,6 +718,33 @@ async def test_bundle_import_refuses_invalid_nvram_history_before_publication(bu
         await refuse(repack({**corrupt_parts, BUNDLE_MANIFEST: json.dumps(corrupt).encode()}),
                      "alice/nvbad6.json", "corrupt or invalid")
 
+        # 7. An inner archive whose manifest name differs from the filename it
+        # is staged under (validly signed and hash-consistent, wrong binding).
+        def inner_name_mismatch(manifest):
+            target = inactive_of(manifest)
+            inner = {}
+            with tarfile.open(fileobj=io.BytesIO(parts[target["member"]]), mode="r:") as tf:
+                for item in tf.getmembers():
+                    inner[item.name] = tf.extractfile(item).read()
+            inner_manifest = json.loads(inner["manifest.json"])
+            inner_manifest["name"] = "20261224T120200Z-renamed.tar"
+            inner["manifest.json"] = json.dumps(
+                inner_manifest, sort_keys=True, separators=(",", ":")
+            ).encode()
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w:") as tf:
+                for member_name, data in inner.items():
+                    info = tarfile.TarInfo(member_name)
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+            data = buffer.getvalue()
+            target["bytes"] = len(data)
+            target["sha256"] = hashlib.sha256(data).hexdigest()
+            return {**parts, target["member"]: data, BUNDLE_MANIFEST: json.dumps(manifest).encode()}
+
+        await refuse(repack(inner_name_mismatch(json.loads(json.dumps(base_manifest)))),
+                     "alice/nvbad7.json", "corrupt or invalid")
+
         # 7. An outer hash mismatch on a recovery point member (same size, so
         # the manifest hash check, not the size check, is what refuses it).
         mismatch = json.loads(json.dumps(base_manifest))

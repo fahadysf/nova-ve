@@ -348,14 +348,20 @@ describe('NvramRecoveryDialog compare and restore (#796 task 16)', () => {
   }
 
   function comparison(): NvramComparison {
+    const side = (component: string, bytes: number, sha256: string) => ({
+      name: component,
+      component,
+      bytes,
+      sha256
+    });
     return {
       left: { name: POINT_B, sha256: 'aa'.repeat(32), manifest_sha256: 'ab'.repeat(32) },
       right: { name: POINT_C, sha256: 'bb'.repeat(32), manifest_sha256: 'bc'.repeat(32) },
       components: [
-        { name: 'nvram', component: 'nvram', bytes: 2048, sha256: 'cc'.repeat(32), status: 'changed' },
-        { name: 'startup', component: 'startup', bytes: 512, sha256: 'dd'.repeat(32), status: 'removed' },
-        { name: 'vlan.dat', component: 'vlan.dat', bytes: 128, sha256: 'ee'.repeat(32), status: 'added' },
-        { name: 'private-config', component: 'private-config', bytes: 64, sha256: 'ff'.repeat(32), status: 'unchanged' }
+        { component: 'nvram', status: 'changed', left: side('nvram', 2048, 'c1'.repeat(32)), right: side('nvram', 4096, 'c2'.repeat(32)) },
+        { component: 'startup', status: 'removed', left: side('startup', 512, 'dd'.repeat(32)), right: null },
+        { component: 'vlan.dat', status: 'added', left: null, right: side('vlan.dat', 128, 'ee'.repeat(32)) },
+        { component: 'private-config', status: 'unchanged', left: side('private-config', 64, 'ff'.repeat(32)), right: side('private-config', 64, 'ff'.repeat(32)) }
       ]
     };
   }
@@ -428,7 +434,7 @@ describe('NvramRecoveryDialog compare and restore (#796 task 16)', () => {
     expect(compareNvramRecoveryPointsMock).not.toHaveBeenCalled();
   });
 
-  it('renders the flattened comparison entries: component, status, bytes and SHA-256 only', async () => {
+  it('renders the per-side comparison entries: both hashes for changed, absent for the missing side', async () => {
     listNvramRecoveryPointsMock.mockResolvedValue(history());
     renderDialog();
     const boxes = await screen.findAllByRole('checkbox');
@@ -443,16 +449,20 @@ describe('NvramRecoveryDialog compare and restore (#796 task 16)', () => {
     expect(rows[0].textContent).toContain('nvram');
     expect(rows[0].textContent).toContain('changed');
     expect(rows[0].textContent).toContain('2.0 KB');
-    expect(rows[0].textContent).toContain('cc'.repeat(32));
+    expect(rows[0].textContent).toContain('c1'.repeat(32));
+    expect(rows[0].textContent).toContain('4.0 KB');
+    expect(rows[0].textContent).toContain('c2'.repeat(32));
     expect(rows[1].textContent).toContain('startup');
     expect(rows[1].textContent).toContain('removed');
+    expect(rows[1].textContent).toContain('dd'.repeat(32));
+    expect(rows[1].textContent).toContain('absent');
     expect(rows[2].textContent).toContain('vlan.dat');
     expect(rows[2].textContent).toContain('added');
+    expect(rows[2].textContent).toContain('ee'.repeat(32));
+    expect(rows[2].textContent).toContain('absent');
     expect(rows[3].textContent).toContain('private-config');
     expect(rows[3].textContent).toContain('unchanged');
-    // Metadata only: the row text never fabricates per-side payloads.
-    expect(rows[0].textContent).not.toContain('left');
-    expect(rows[0].textContent).not.toContain('right');
+    expect(rows[3].textContent).toContain('ff'.repeat(32));
   });
 
   it('keeps the history visible when the comparison fails', async () => {

@@ -1088,7 +1088,12 @@ def test_comparison_is_component_hash_only():
         ("nvram", "changed"), ("rommon_vars", "added"),
     ]
     for item in result:
-        assert set(item) == {"name", "component", "bytes", "sha256", "status"}
+        assert set(item) == {"component", "status", "left", "right"}
+    changed, added = result
+    assert changed["left"]["sha256"] == "a" * 64
+    assert changed["right"]["sha256"] == "b" * 64
+    assert added["left"] is None
+    assert added["right"]["sha256"] == "c" * 64
 
 
 def test_compare_iol_points_reports_change_without_payload(tmp_path):
@@ -1111,7 +1116,10 @@ def test_compare_iol_points_reports_change_without_payload(tmp_path):
     assert [(item["component"], item["status"]) for item in result["components"]] == [
         ("nvram", "changed")
     ]
-    assert result["components"][0]["sha256"] == hashlib.sha256(b"b").hexdigest()
+    entry = result["components"][0]
+    assert entry["left"]["sha256"] == hashlib.sha256(b"a").hexdigest()
+    assert entry["right"]["sha256"] == hashlib.sha256(b"b").hexdigest()
+    assert entry["left"]["bytes"] == entry["right"]["bytes"] == 1
 
 
 def test_compare_legacy_vs_versioned_iol_archives(tmp_path):
@@ -1169,10 +1177,16 @@ def test_compare_dynamips_points_marks_added_removed_and_unchanged(tmp_path):
     assert [(item["component"], item["status"]) for item in result["components"]] == [
         ("rom", "unchanged"), ("rommon_vars", "removed")
     ]
+    removed = result["components"][1]
+    assert removed["left"] is not None and removed["left"]["component"] == "rommon_vars"
+    assert removed["right"] is None
     reverse = engine.compare(rom_only["name"], both["name"])
     assert [(item["component"], item["status"]) for item in reverse["components"]] == [
         ("rom", "unchanged"), ("rommon_vars", "added")
     ]
+    added = reverse["components"][1]
+    assert added["left"] is None
+    assert added["right"] is not None and added["right"]["component"] == "rommon_vars"
 
 
 def iol_node(**overrides):
@@ -1386,7 +1400,27 @@ def test_restore_is_stale_when_selected_archive_is_replaced(tmp_path):
     second = engine.capture("second")
     review = engine.review(first["name"])
     points = tmp_path / "nvram-recovery" / "points"
-    (points / first["name"]).write_bytes((points / second["name"]).read_bytes())
+    # Replace the first point's bytes with a re-signed copy of the second
+    # point's archive, rebound to the first point's name so the archive stays
+    # internally valid while its whole-archive digest no longer matches the
+    # reviewed point.
+    replaced = {}
+    with tarfile.open(points / second["name"], mode="r:") as archive:
+        for member in archive.getmembers():
+            data = archive.extractfile(member).read()
+            if member.name == "manifest.json":
+                manifest = json.loads(data)
+                manifest["name"] = first["name"]
+                data = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+            replaced[member.name] = data
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:") as archive:
+        for member_name, data in replaced.items():
+            info = tarfile.TarInfo(member_name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    (points / first["name"]).write_bytes(buffer.getvalue())
+    (points / first["name"]).chmod(0o600)
     with pytest.raises(NvramRecoveryError) as excinfo:
         engine.restore(first["name"], review["review_digest"])
     assert excinfo.value.code == "stale_review"

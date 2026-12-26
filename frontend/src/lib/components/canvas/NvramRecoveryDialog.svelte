@@ -730,9 +730,18 @@
                 <ul class="mt-1 space-y-1">
                   {#each comparison.components as entry (entry.component)}
                     <li class="break-all text-[11px] text-gray-300" data-testid="nvram-compare-row">
-                      {entry.component} · <span class="text-gray-100">{entry.status}</span> · {formatDiskBytes(
-                        entry.bytes
-                      )} · sha256 {entry.sha256}
+                      {entry.component} · <span class="text-gray-100">{entry.status}</span> ·
+                      {#if entry.left}
+                        {formatDiskBytes(entry.left.bytes)} sha256 {entry.left.sha256}
+                      {:else}
+                        absent
+                      {/if}
+                      →
+                      {#if entry.right}
+                        {formatDiskBytes(entry.right.bytes)} sha256 {entry.right.sha256}
+                      {:else}
+                        absent
+                      {/if}
                     </li>
                   {/each}
                 </ul>

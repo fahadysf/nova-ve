@@ -72,9 +72,22 @@ def compare_component_sets(
     """Diff two component metadata sets by component key, hash-only.
 
     left-only components are ``removed``, right-only are ``added``, matching
-    SHA-256 means ``unchanged``, anything else is ``changed``. Entries carry
-    names/components/bytes/SHA-256 only — never payload.
+    SHA-256 means ``unchanged``, anything else is ``changed``. Every entry
+    carries per-side ``left``/``right`` objects with that side's name,
+    component, byte count and SHA-256 — ``None`` for the absent side. Payload
+    never appears.
     """
+
+    def side(item: dict[str, Any] | None) -> dict[str, Any] | None:
+        if item is None:
+            return None
+        return {
+            "name": item.get("name"),
+            "component": item["component"],
+            "bytes": item["bytes"],
+            "sha256": item["sha256"],
+        }
+
     left_by_component = {item["component"]: item for item in left}
     right_by_component = {item["component"]: item for item in right}
     compared = []
@@ -89,14 +102,12 @@ def compare_component_sets(
             status = "unchanged"
         else:
             status = "changed"
-        item = right_item if right_item is not None else left_item
         compared.append(
             {
-                "name": item.get("name"),
                 "component": component,
-                "bytes": item["bytes"],
-                "sha256": item["sha256"],
                 "status": status,
+                "left": side(left_item),
+                "right": side(right_item),
             }
         )
     return compared

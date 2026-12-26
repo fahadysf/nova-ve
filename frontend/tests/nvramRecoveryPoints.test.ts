@@ -265,38 +265,35 @@ describe('nvramRecoveryPoints client (#796)', () => {
     expect(bogus).toBeTruthy();
   });
 
-  it('maps the backend flattened comparison entries exactly, with no per-side fields', async () => {
+  it('maps the backend per-side comparison entries exactly, with null for the absent side', async () => {
+    const side = (bytes: number, sha256: string) => ({ name: 'nvram', component: 'nvram', bytes, sha256 });
     const payload = {
       left: { name: 'a.tar', sha256: 'aa'.repeat(32), manifest_sha256: 'ab'.repeat(32) },
       right: { name: 'b.tar', sha256: 'bb'.repeat(32), manifest_sha256: 'bc'.repeat(32) },
       components: [
         {
-          name: 'nvram',
           component: 'nvram',
-          bytes: 2048,
-          sha256: 'cc'.repeat(32),
-          status: 'changed'
+          status: 'changed',
+          left: side(2048, 'c1'.repeat(32)),
+          right: side(4096, 'c2'.repeat(32))
         },
         {
-          name: 'startup',
           component: 'startup',
-          bytes: 512,
-          sha256: 'dd'.repeat(32),
-          status: 'removed'
+          status: 'removed',
+          left: side(512, 'dd'.repeat(32)),
+          right: null
         },
         {
-          name: 'vlan.dat',
           component: 'vlan.dat',
-          bytes: 128,
-          sha256: 'ee'.repeat(32),
-          status: 'added'
+          status: 'added',
+          left: null,
+          right: side(128, 'ee'.repeat(32))
         },
         {
-          name: 'private-config',
           component: 'private-config',
-          bytes: 64,
-          sha256: 'ff'.repeat(32),
-          status: 'unchanged'
+          status: 'unchanged',
+          left: side(64, 'ff'.repeat(32)),
+          right: side(64, 'ff'.repeat(32))
         }
       ]
     };
@@ -306,13 +303,23 @@ describe('nvramRecoveryPoints client (#796)', () => {
     expect(result.left).toEqual(payload.left);
     expect(result.right).toEqual(payload.right);
     expect(result.components).toEqual(payload.components);
+    const [changed, removed, added] = result.components;
+    // A changed entry exposes both sides' hashes; added/removed use null.
+    expect(changed.left?.sha256).toBe('c1'.repeat(32));
+    expect(changed.right?.sha256).toBe('c2'.repeat(32));
+    expect(removed.right).toBeNull();
+    expect(removed.left?.sha256).toBe('dd'.repeat(32));
+    expect(added.left).toBeNull();
+    expect(added.right?.sha256).toBe('ee'.repeat(32));
     for (const entry of result.components) {
-      // The backend flattens each entry to one side's facts plus its status;
-      // per-side objects must not exist or be read.
-      // @ts-expect-error per-side fields do not exist on flattened entries
-      expect(entry.left).toBeUndefined();
-      // @ts-expect-error per-side fields do not exist on flattened entries
-      expect(entry.right).toBeUndefined();
+      // The backend emits per-side objects only; flattened side-picking
+      // fields must not exist or be read.
+      // @ts-expect-error flattened fields do not exist on per-side entries
+      expect(entry.bytes).toBeUndefined();
+      // @ts-expect-error flattened fields do not exist on per-side entries
+      expect(entry.sha256).toBeUndefined();
+      // @ts-expect-error flattened fields do not exist on per-side entries
+      expect(entry.name).toBeUndefined();
     }
   });
 

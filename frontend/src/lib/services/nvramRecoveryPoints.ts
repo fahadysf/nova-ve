@@ -52,19 +52,25 @@ export interface NvramComparisonSide {
 
 export type NvramCompareStatus = 'added' | 'removed' | 'changed' | 'unchanged';
 
-/**
- * One flattened component entry of a `compare` result (`compare_component_sets`):
- * the surviving side's identity facts plus its status against the other side.
- * The backend never emits per-entry `left`/`right` objects — the absent side
- * is expressed solely through the status (`added` = right-only, `removed` =
- * left-only).
- */
-export interface NvramComparisonComponent {
+/** One side's facts for a component: identity, byte count and digest. */
+export interface NvramComparisonComponentSide {
   name: string | null;
   component: string;
   bytes: number;
   sha256: string;
+}
+
+/**
+ * One per-side component entry of a `compare` result (`compare_component_sets`):
+ * the component key, its status against the other side, and each side's
+ * facts. `left` is `null` for `added` entries, `right` is `null` for
+ * `removed` entries; `changed` exposes both hashes. No payload.
+ */
+export interface NvramComparisonComponent {
+  component: string;
   status: NvramCompareStatus;
+  left: NvramComparisonComponentSide | null;
+  right: NvramComparisonComponentSide | null;
 }
 
 /** The `compare` result: two identities plus a hash-only component diff. */
@@ -76,18 +82,18 @@ export interface NvramComparison {
 
 /**
  * Compile-time guard (#796): `compare` entries are exactly the backend's
- * flattened `{name, component, bytes, sha256, status}` — reintroducing a
- * fabricated per-side field fails `npm run check` here instead of drifting
- * from `compare_component_sets`.
+ * per-side `{component, status, left, right}` — reintroducing a flattened
+ * single-side field fails `npm run check` here instead of drifting from
+ * `compare_component_sets`.
  */
 type ExactKeys<T, K extends PropertyKey> = Exclude<keyof T, K> extends never
   ? Exclude<K, keyof T> extends never
     ? true
     : never
   : never;
-const _FLATTENED_COMPARE_ENTRY: ExactKeys<
+const _PER_SIDE_COMPARE_ENTRY: ExactKeys<
   NvramComparisonComponent,
-  'name' | 'component' | 'bytes' | 'sha256' | 'status'
+  'component' | 'status' | 'left' | 'right'
 > = true;
 
 /** Point identity as carried by restore reviews and results. */

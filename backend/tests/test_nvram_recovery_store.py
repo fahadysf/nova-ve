@@ -527,6 +527,33 @@ def test_publish_keeps_existing_points_on_failure(tmp_path, monkeypatch):
     assert list((tmp_path / "nvram-recovery" / "points").glob(".*.tmp")) == []
 
 
+def test_read_rejects_archive_name_manifest_name_mismatch(tmp_path):
+    """A validly signed, hash-consistent archive whose manifest name differs
+    from the filename it is read under is refused (#796 spec §4)."""
+    manifest = iol_manifest()
+    payload = raw_archive(manifest_bytes(manifest), [("files/nvram_00001", b"test")])
+    planted = "20261224T120100Z-imposter.tar"
+    drop_point(tmp_path, planted, payload)
+    store = NvramRecoveryStore(tmp_path)
+    with pytest.raises(NvramRecoveryError, match="name") as excinfo:
+        store.read(planted)
+    assert excinfo.value.code == "invalid_archive"
+
+
+def test_publish_binds_manifest_name_to_the_filename(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    manifest = iol_manifest()
+    manifest["name"] = "20261224T120100Z-other.tar"
+    published = store.publish(
+        "20261224T120000Z-base.tar",
+        manifest,
+        (NativeComponent("nvram_00001", "nvram", b"test"),),
+    )
+    assert published["name"] == "20261224T120000Z-base.tar"
+    with store.read(published["name"]) as point:
+        assert point.manifest["name"] == published["name"]
+
+
 def test_read_rejects_payload_before_manifest_member_order(tmp_path):
     manifest = iol_manifest()
     payload = raw_archive(

@@ -237,11 +237,14 @@ first-class citizens:
 `POST .../nvram-recovery-points/compare` with `{"left", "right"}` diffs two
 points **by verified component metadata only**: each component in either
 point appears once as `added`, `removed`, `changed` (different content
-digest) or `unchanged`. Entries are flat — `name`, `component`, `bytes`,
-`sha256`, `status` — with the byte count and digest taken from the side that
-holds the component. There is no text diff and **no component payload ever
-leaves the archive** — comparison, like every other read, is hash-and-size
-metadata.
+digest) or `unchanged`. Every entry carries per-side `left` and `right`
+objects — each with the component's `name`, `component` role, byte count and
+SHA-256 on that side. `left`/`right` entries carry `null` when the side does
+not hold the component (`added` = left is `null`, `removed` = right is
+`null`), so a `changed` entry exposes both hashes while the status alone
+identifies the absent side. There is no text diff and **no component payload
+ever leaves the archive** — comparison, like every other read, is
+hash-and-size metadata.
 
 ### Restore review and selection
 

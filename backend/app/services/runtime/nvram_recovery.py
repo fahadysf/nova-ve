@@ -531,6 +531,10 @@ class NvramRecoveryStore:
                     for index, native in enumerate(natives)
                 )
                 validate_manifest(manifest, components)
+                if manifest["name"] != name:
+                    raise _invalid(
+                        "The recovery point name does not match the archive filename."
+                    )
                 if [member.name for member in members[1:]] != [entry["member"] for entry in entries]:
                     raise _invalid("The NVRAM recovery member order is invalid.")
             handle.seek(0)
