@@ -8,8 +8,17 @@ cpu: 2
 ram: 4096
 ethernet: 6
 console_type: vnc
+second_console: https
 qemu_nic: virtio-net-pci
 qemu_options: -machine type=pc,accel=kvm -vga std -usbdevice tablet -boot order=cd
+extras:
+  mgmt_access: "true"
+  mgmt_nic_position: first
+  mgmt_mode: static
+  mgmt_static_cidr: 192.168.0.1/24
+  port_forwards:
+    - console_role: second
+      target_port: 8443
 capabilities:
   machine: pc
   hotplug: false

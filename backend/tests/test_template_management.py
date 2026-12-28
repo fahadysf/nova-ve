@@ -16,6 +16,7 @@ from app.main import app
 from app.routers import labs, listing
 from app.schemas.node import NodeBatchCreate, NodeCreate, NodeFromTemplate, NodeUpdate
 from app.services.lab_service import LabService
+from app.services.node_runtime_service import NodeRuntimeService
 from app.services.template_service import (
     TemplateError,
     TemplateService,
@@ -537,7 +538,7 @@ def test_builtin_fortinet_template_matches_fgt_image_aliases(
     assert set(images) == set(image_names[:4])
 
 
-def test_builtin_arubacx_template_puts_the_management_nic_first_and_adds_an_https_console(
+def test_templates_without_a_default_web_panel_leave_management_ports_available(
     monkeypatch, template_settings
 ):
     template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
@@ -545,12 +546,75 @@ def test_builtin_arubacx_template_puts_the_management_nic_first_and_adds_an_http
         "app.services.template_service.get_settings", lambda: template_settings
     )
 
-    template = TemplateService().list_templates("qemu")["arubacx"]
+    templates = TemplateService().list_templates("qemu")
+    for key in (
+        "arubacx", "mikrotik", "vsrxng", "vtsmart", "vtbond", "vtedge",
+        "asav", "vsrx", "vsrx30", "vtmgmt", "c9800cl", "aruba",
+    ):
+        template = templates[key]
+        assert template["second_console"] is None, key
+        assert "mgmt_access" not in template["extras"], key
 
-    assert template["console_type"] == "telnet"
-    assert template["second_console"] == "https"
-    assert template["extras"]["mgmt_access"] == "true"
-    assert template["extras"]["mgmt_nic_position"] == "first"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "template, image, primary, scheme, port, static_ip",
+    [
+        ("opnsense", "opnsense-26.7", "telnet", "https", 443, "192.168.1.1"),
+        ("cpsg", "cpsg-R81.20", "telnet", "https", 443, "10.0.0.111"),
+        ("fortiadc", "fortinet-FAD-v700-build0347", "telnet", "https", 443, "192.168.1.99"),
+        ("fortianalyzer", "fortinet-FAZ-v8.0.0.F-build0105", "telnet", "https", 443, None),
+        ("fortimanager", "fortinet-FMG-v8.0.0.F-build0105", "telnet", "https", 443, None),
+        ("fortiweb", "fortinet-FWB-v700-build0638", "telnet", "https", 443, None),
+        ("huaweiusg6kv", "huaweiusg6kv-V500R005C10SPC300", "vnc", "https", 8443, "192.168.0.1"),
+        ("vwlc", "vwlc-8.10.196", "telnet", "http", 80, "192.168.1.1"),
+    ],
+)
+async def test_builtin_web_console_routes_through_the_first_mgmt_nic(
+    monkeypatch, prepared_template_data, template, image, primary, scheme, port, static_ip
+):
+    settings = prepared_template_data
+    settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    monkeypatch.setattr("app.services.node_runtime_service.get_settings", lambda: settings)
+    instance_id = settings.TMP_DIR / "instance_id"
+    _write_text(instance_id, "web-console-template-test")
+    monkeypatch.setenv("NOVA_VE_INSTANCE_ID_FILE", str(instance_id))
+    _write_text(settings.IMAGES_DIR / "qemu" / image / "virtioa.qcow2", "image")
+
+    response = await labs.create_node(
+        "demo.json",
+        NodeCreate(name=template, type="qemu", template=template, image=image),
+        current_user=SimpleNamespace(username="admin", role="admin"),
+    )
+
+    assert response["code"] == 200, response
+    lab = LabService.read_lab_json_static("demo.json")
+    node = lab["nodes"][str(response["data"]["id"])]
+    assert (node["console"], node["second_console"]) == (primary, scheme)
+
+    service = NodeRuntimeService()
+    mgmt = service._qemu_mgmt_plan(lab["id"], node)
+    assert mgmt is not None
+    assert mgmt["index"] == 0
+    if static_ip:
+        assert mgmt["mode"] == "static"
+        assert node["extras"]["mgmt_static_cidr"] == f"{static_ip}/24"
+    else:
+        assert mgmt["mode"] == "dhcp_client"
+        mgmt.update(bridge="novemgmtc0de", gateway_cidr="172.16.4.1/24", ip="172.16.4.9")
+
+    [forward] = service._plan_qemu_port_forwards(
+        node=node, attachments=[], mgmt=mgmt, allocate_ports=False
+    )
+
+    assert (forward["console_role"], forward["protocol"], forward["target_port"]) == ("second", "tcp", port)
+    assert (forward["interface_index"], forward["target_ip"]) == (0, static_ip or "172.16.4.9")
+    if static_ip:
+        assert (forward["mode"], forward["oob_netns"], forward["oob_dhcp_lease"]) == (
+            "oob_netns", mgmt["netns"], False
+        )
+    else:
+        assert (forward["mode"], forward["bind_bridge"]) == ("proxy", mgmt["bridge"])
 
 
 def test_builtin_iol_template_matches_imported_i86bi_linux_folders(

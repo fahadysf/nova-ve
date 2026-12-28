@@ -8,6 +8,12 @@ cpu: 2
 ram: 2048
 ethernet: 2
 console_type: telnet
+second_console: https
+extras:
+  mgmt_access: "true"
+  mgmt_nic_position: first
+  mgmt_mode: static
+  mgmt_static_cidr: 192.168.1.1/24
 qemu_nic: virtio-net-pci
 qemu_options: -machine type=pc,accel=kvm -usbdevice tablet -boot order=dc
 capabilities:
