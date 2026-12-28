@@ -53,6 +53,12 @@ DISK_WRITE_TOOLS = {
 }
 #: The disk operations that discard data, so the destructive hint is set.
 DISK_DESTRUCTIVE_TOOLS = {"detach_node_disk", "delete_node_disk"}
+#: #782: folders, sharing, rename and ownership (their behaviour: test_mcp_folder_tools.py).
+FOLDER_TOOLS = {
+    "list_folders", "list_shared_labs", "create_folder", "rename_folder", "request_folder_deletion",
+    "get_folder_deletion_approval", "delete_folder", "rename_lab", "share_lab", "unshare_lab",
+    "transfer_lab_owner", "transfer_folder_owner",
+}
 #: Every tool the registry offered before these three, for any scope.
 EXISTING_TOOLS = {
     "whoami", "host_capacity", "list_labs", "get_lab", "plan_auto_layout", "list_lab_annotations", "list_templates",
@@ -170,7 +176,7 @@ def as_token(monkeypatch):
 
 
 def test_the_new_tools_need_labs_write_and_the_rest_of_the_registry_is_unchanged():
-    assert set(mcp_tools.TOOLS) == EXISTING_TOOLS | NEW_TOOLS | DISK_TOOLS | DISK_WRITE_TOOLS
+    assert set(mcp_tools.TOOLS) == EXISTING_TOOLS | NEW_TOOLS | DISK_TOOLS | DISK_WRITE_TOOLS | FOLDER_TOOLS
     for scope in ("labs:read", "nodes:run", "console:config"):
         assert NEW_TOOLS.isdisjoint(tool["name"] for tool in mcp_tools.list_tools(principal(scope)))
         assert DISK_WRITE_TOOLS.isdisjoint(tool["name"] for tool in mcp_tools.list_tools(principal(scope)))

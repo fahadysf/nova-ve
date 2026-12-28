@@ -2,12 +2,13 @@
 
 A console profile describes how nova-ve drives one platform family's serial console, and which ad hoc commands may run on it. The [lab assistant](../user-guides/lab-assistant.md) and the [console command tools](mcp.md#run-commands-on-a-console) use it. The server checks every command against the profile before it types anything, so neither a model nor a browser decides that a command is safe.
 
-Profiles ship with nova-ve as YAML files in `backend/console_profiles/`. Two ship today:
+Profiles ship with nova-ve as YAML files in `backend/console_profiles/`. Three ship today:
 
-| Profile id | Platforms |
-| --- | --- |
-| `ios` | Cisco IOS, IOS-XE, IOL and IOSv |
-| `vyos` | VyOS |
+| Profile id | Platforms | Allows |
+| --- | --- | --- |
+| `ios` | Cisco IOS, IOS-XE, IOL and IOSv | Commands and configuration lines |
+| `paloalto` | Palo Alto PAN-OS | Commands only, [read-only](#pan-os) |
+| `vyos` | VyOS | Commands and configuration lines |
 
 ## Name a profile in a template
 
@@ -18,7 +19,7 @@ console_type: telnet
 console_profile: vyos
 ```
 
-The value must match `^[a-z0-9][a-z0-9-]{0,63}$`. A malformed value rejects the template. An id that names no shipped profile is logged and kept, and the node is treated as having no profile. Running commands requires a supported profile and its declared text console. Reading your own open primary console works without a profile. The profile comes from the server-side template, never from the node's own data or the caller.
+The value must match `^[a-z0-9][a-z0-9-]{0,63}$`. A malformed value rejects the template. An id that names no shipped profile is logged and kept, and the node is treated as having no profile. Running commands requires a supported profile and a telnet console, first or second. The server picks the node's telnet console; a node's two consoles differ in type, so there is at most one. Reading your own open telnet console works without a profile. The profile comes from the server-side template, never from the node's own data or the caller.
 
 An imported or edited template that overrides a shipped template of the same type and name keeps the shipped template's `console_profile` unless it sets the key itself. Set `console_profile:` with no value to turn console commands off for the override.
 
@@ -31,7 +32,7 @@ A profile is a strict, versioned document: unknown keys are errors, and lists an
 | `version` | yes | The schema version, `1`. |
 | `id` | yes | The profile id, as above. |
 | `name` | yes | A display name, up to 80 characters. |
-| `console` | yes | Which declared console the profile drives: `primary` or `second`. |
+| `console` | yes | `primary` or `second`. Still required, but it no longer selects anything: every run uses the node's telnet console, whichever it is. |
 | `prompt` | yes | The idle prompt that means the console is ready to take a command. |
 | `modes` | yes | One to 16 named console states, each a pattern for its last line. Names match `^[a-z][a-z0-9_-]{0,31}$`; `prompt` is reserved. Flow steps refer to these names. Typical modes are `exec`, `config`, `login`, `password` and `setup`. A mode's pattern may name a capture group `host`: the part of a sign-in prompt that names the device's host, which binds a saved sign-in to the node (see the `login` flow). |
 | `pager` | no | A pattern for the "more" prompt of a pager. |
@@ -39,6 +40,8 @@ A profile is a strict, versioned document: unknown keys are errors, and lists an
 | `flows` | yes | The keystrokes that move the console between states. See below. |
 | `verbs` | yes | Which commands may run. See below. |
 | `redact` | no | Up to 32 patterns for secrets in output. See [Redaction](#redaction). |
+| `redact_local` | no | Up to 16 more such patterns, applied only to nodes that use this profile. For words that are ordinary output on other platforms. |
+| `keyless_json` | no | `true` when the platform prints JSON values on lines of their own. See step 2 of [Redaction](#redaction). Default `false`. |
 | `limits` | yes | `step_timeout` (1 to 300 seconds), `run_timeout` (1 to 900 seconds, at least `step_timeout`), `max_output_bytes` (4096 to 4194304) and `per_command_chars` (256 to 262144). |
 | `defaults` | no | A documented `username`, `password` or `enable_secret` to try when the user saved none. Printable ASCII, up to 64 characters. |
 | `config` | no | Which configuration lines may be typed, and how a configuration run commits and backs out. See [Configuration lines](#configuration-lines). Without it, the profile allows no configuration. |
@@ -51,7 +54,7 @@ A profile is a strict, versioned document: unknown keys are errors, and lists an
 | Flow | Form | Use |
 | --- | --- | --- |
 | `ready` | Steps | Bring the console to the idle `prompt`, for example by answering a setup dialog or entering privileged mode. |
-| `login` | Steps | Sign in at a login prompt. Where the profile's `login` mode extracts the prompt's host (a `host` group, VyOS `<hostname> login:`), a sign-in that would type a saved field is typed only at a prompt that names the node itself; a prompt for another device is refused with nothing typed. A profile whose sign-in prompt carries no host (IOS `Username:`) is not bound. The profile's public `defaults` are typed wherever the prompt matches. |
+| `login` | Steps | Sign in at a login prompt. Where the profile's `login` mode extracts the prompt's host (a `host` group, VyOS and PAN-OS `<hostname> login:`), a sign-in that would type a saved field is typed only at a prompt that names the node itself; a prompt for another device is refused with nothing typed. A profile whose sign-in prompt carries no host (IOS `Username:`) is not bound. The profile's public `defaults` are typed wherever the prompt matches. |
 | `paging_off`, `paging_restore` | Commands | Turn paging off before a run and back on after it. |
 | `config_enter`, `config_exit` | Commands with `expect` | Enter configuration mode from the idle prompt, and return to it. |
 | `save` | Commands with `expect` | Save the running configuration, starting and ending at the idle prompt. |
@@ -102,7 +105,35 @@ The shipped profiles deny these commands:
 | Profile | Denied |
 | --- | --- |
 | `ios` | `show tech-support`, `show crypto isakmp key`, `show snmp community`, `show snmp host`, `show snmp group`, `show vtp password`, `show archive config differences` or `incremental-diffs` with a file argument, any command with the word `to-file`, `redirect`, `append`, `tee` or `format`, and any command with a URL (`tftp://…`) or file system prefix (`flash:`, `nvram:…`). |
+| `paloalto` | `show config`, `show system state`, `show system resources follow`, `show netstat`, `show user group-selection`, `show user group-mapping naming-context`, anything with `cookie` before the pipe, and `show system setting ssl-decrypt`. |
 | `vyos` | `show log tail`, `show log follow`, `show log file` with a path that contains `/` or `..`, `show tech-support`, `show snmp community` and `show snmp community-mapping`, `show pki … private`, `show pki openvpn shared-secret`, `show wireguard keypairs privkey`, `show vpn ike secrets` and `show configuration json`. In JSON, SNMP community names are object keys on lines of their own, where redaction cannot recognize them. |
+
+## PAN-OS
+
+The `paloalto` profile runs operational commands only. It has no `config` or `snapshot` section, so no configuration line is typed and no save, restore or practice fault is offered. It was checked against PAN-OS 11.2.
+
+**Scripting mode.** In its default CLI mode PAN-OS redraws what is typed and completes abbreviated words, so every run first types `set cli scripting-mode on` and ends with `set cli scripting-mode off`. In scripting mode the echo is literal, `?` and Tab do nothing, abbreviations are rejected and the pager is off.
+
+**Read-only commands.** Only the named `show` forms below are allowed, each with at most one `| match <word>` or `| except <word>`. Any other command, including one a later PAN-OS release adds, is refused.
+
+| Subject | Allowed |
+| --- | --- |
+| System | `show clock`, `show ntp`, `show jobs all\|pending\|processed\|id <n>`, `show system info\|resources\|logdb-quota\|software status\|disk-space [files]\|environmentals [fans\|power\|thermal]` |
+| Network | `show interface\|arp\|mac\|vlan\|virtual-wire <name>`; `show neighbor`, `lldp`, `lacp`, `zone-protection`, `dhcp client\|server` and `counter global\|interface` with their arguments |
+| Routing, HA and VPN | `show routing …`, `show advanced-routing …`, `show high-availability …`, `show vpn gateway\|tunnel\|ike-sa\|ipsec-sa …` |
+| Sessions and policy | `show session info\|meter\|id <n>\|all [filter …]`; `show running` with `security-policy`, `nat-policy` and the other rule bases, `ippool`, `resource-monitor` or `rule-use` |
+| User-ID | `show user ip-user-mapping all [option count\|detail] [type <t>]`, `… ip <address>`, `show user group list`, `group name <name>`, `group-mapping statistics` and `group-mapping state <name>` |
+| Logs | `show log system\|config\|traffic\|threat [direction equal backward\|forward] receive_time in last-60-seconds\|15-minutes\|hour`, with up to four filters from a fixed list |
+
+`show user` is limited to named forms because other forms take a server address and credentials on the line and connect to it.
+
+**Diagnostics.** `ping` requires `count` 1 to 20 (with `interval` 1 or 2 if given) and ends with `host <name or address>`. `traceroute` accepts `max-ttl` up to 30 and `wait` up to 5, and is interrupted when it reaches the 60 second step timeout.
+
+**Sign-in.** The profile has no default account: save a sign-in for the node. A saved sign-in is typed only at a `<hostname> login:` prompt that names the node, so set the firewall's host name to the node's name; a new VM shows `PA-VM login:`. The forced password change at first sign-in and `(y or n)` or `(y/n)` questions are never answered. A console left in configuration mode is refused.
+
+**Redaction.** Encrypted values (`-AQ==…`), password hashes, and passwords, keys, pre-shared keys and SNMP communities in curly-brace, `set`, XML, JSON and `Name: value` forms are replaced, as are the SCEP fixed challenge, the value of an HTTP server profile header and the password in `ftp export … to user:password@host`. On a node that uses this profile, anything PAN-OS calls `value` is treated as a header value, and in JSON output a string on a line of its own is replaced when no key on screen accounts for it, as after `| match` or when its key line has scrolled out of the console tail. These remain visible:
+
+- a value typed in default mode when the line wraps at the screen edge next to two or more spaces, or when the line is edited or recalled so that PAN-OS redraws only part of it.
 
 ## Configuration lines
 
@@ -206,12 +237,13 @@ The checkpoint file name is masked as `nova-[redacted]` in the run record and wh
 
 ## Redaction
 
-The assistant can read the tail of the caller's own open console even when the node has no profile. Running commands requires a profile. Console text the assistant reads is processed in two steps:
+The assistant can read the tail of the caller's own open console even when the node has no profile. Running commands requires a profile. Terminal framing is removed first: escape sequences, control characters, and the space and carriage return or backspace a console writes where a typed line wraps at the screen edge, so a keyword split by the wrap is whole again. The carriage return form counts as a wrap only after at least 40 characters, so a prompt drawn after a bare carriage return keeps its own line. Console text the assistant reads is then processed in three steps:
 
 1. Every private key block becomes one `[redacted private key]` line, from its `-----BEGIN … PRIVATE KEY-----` line (any key type) or `-----BEGIN OpenVPN Static key V1-----` line through the matching END line. A block without its END line is withheld to the end of the text. An END line whose BEGIN line is missing, for example because it scrolled out of a console tail, withholds every line before it. This pass applies to every profile and needs no pattern.
-2. The `redact` patterns run on each line on its own. Each pattern replaces every match on the line: group 1 is kept, and the rest of the match becomes `[redacted]`. A line longer than 2048 characters is withheld whole.
+2. A JSON object under a secret key that spans several lines, as PAN-OS prints an uncommitted change (`"snmp-community-string":`, `{`, `"@dirtyId":"1",`, `"…"}`), keeps its braces, keys and `@` attributes; every other line of it becomes `[redacted]`, up to the closing brace or the next prompt. This pass applies to every profile and needs no pattern. For a profile with `keyless_json`, `value` also counts as a secret key, and a string alone on a line is replaced too unless a key above accounts for it; after a `| match` or `| except` filter, every such string is replaced.
+3. The `redact` patterns run on each line on its own. Each pattern replaces every match on the line: group 1 is kept, and the rest of the match becomes `[redacted]`. A line longer than 2048 characters is withheld whole. A profile's `redact_local` patterns run with them on that profile's own nodes.
 
-Where the node's profile is unknown, and on top of the node's own profile everywhere the assistant reads console text, the server applies the patterns of every shipped profile together, plus built-in patterns: the name of a [snapshot](#snapshots) checkpoint file, and, for Linux and container consoles, `NAME=value` and `export NAME=value` where a `_`-separated part of the name is a secret word (`DB_PASSWORD`, `AWS_SECRET_ACCESS_KEY`, `psk`, `wpa_passphrase`, but not `KEYBOARD`), `/etc/shadow` password hashes, and JSON keys with underscores such as `"pre_shared_key"`. Those shared patterns and private-key block withholding provide best-effort redaction on a node without a profile. Unrecognized device-specific secret formats can remain visible. If redaction fails, the screen read returns `redaction_unavailable` without its text.
+Where the node's profile is unknown, and on top of the node's own profile everywhere the assistant reads console text, the server applies the `redact` patterns of every shipped profile together (never `redact_local` or `keyless_json`), plus built-in patterns: the name of a [snapshot](#snapshots) checkpoint file, and, for Linux and container consoles, `NAME=value` and `export NAME=value` where a `_`-separated part of the name is a secret word (`DB_PASSWORD`, `AWS_SECRET_ACCESS_KEY`, `psk`, `wpa_passphrase`, but not `KEYBOARD`), `/etc/shadow` password hashes, and JSON keys with underscores such as `"pre_shared_key"`. Those shared patterns and private-key block withholding provide best-effort redaction on a node without a profile. Unrecognized device-specific secret formats can remain visible. For a node that has since been removed from the lab, its platform is unknown, so the lab assistant's recording tools also apply every profile's `redact_local` and `keyless_json` rules. If redaction fails, the screen read returns `redaction_unavailable` without its text.
 
 Write patterns that do not depend on where a line starts, so they also catch echoed commands such as `R1(config)#snmp-server community …` and prefixed lines such as the `+` and `-` lines of a configuration diff. These four forms appear in the shipped profiles.
 
@@ -224,7 +256,7 @@ Write patterns that do not depend on where a line starts, so they also catch ech
 
 IOS accepts abbreviated commands, so a command echoed at a configuration prompt, such as `pass …` or `snmp-server comm …`, escapes keyword patterns. The shipped profiles keep the prompt and the first word of such a line and redact the rest. The `ios` profile does the same for the command column of `show archive log config`, the `CMD: '…'` lines of `show history all` and `logged command:` log messages.
 
-Redaction runs on the server for every line of output, so keep patterns linear. Anchor a pattern at the line start where you can, use possessive quantifiers (`*+`, `++`) where backtracking cannot help, and put a cheap lookahead in front of a long list of keywords, such as `(?=[cps])` for words that start with `c`, `p` or `s`. A shipped test checks that every pattern handles a hostile 2048-character line in under 0.5 ms.
+Redaction runs on the server for every line of output, so keep patterns linear. Anchor a pattern at the line start where you can, use possessive quantifiers (`*+`, `++`) where backtracking cannot help, and put a cheap lookahead in front of a long list of keywords, such as `(?=[cps])` for words that start with `c`, `p` or `s`. A shipped test checks that every pattern handles a hostile 2048-character line in under 2 ms.
 
 When a command prints secrets that no line pattern can recognize, such as a table of pre-shared keys, add the command to `deny` instead.
 

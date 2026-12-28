@@ -63,8 +63,12 @@ __all__ = [
     "GuestfishProcessRunner",
     "QmpBlockBackup",
     "QmpSocketTransport",
+    "VerifiedBackup",
+    "VerifiedBackupFile",
     "list_config_backup_archives",
     "open_config_backup_archive",
+    "read_config_backup_archive",
+    "resolve_single_effective_disk",
 ]
 
 #: Fallback overlay name for legacy single-disk nodes; a node's real boot disk
@@ -92,6 +96,14 @@ _ARCHIVE_NAME_RE = re.compile(r"\d{8}T\d{6}Z-(stopped|running)(-\d+)?\.tar")
 #: Members of a published archive: the manifest plus the captured files.
 _ARCHIVE_MEMBER_RE = re.compile(r"files/\d+/[A-Za-z0-9][A-Za-z0-9._-]*")
 _MANIFEST_MEMBER = "manifest.json"
+
+#: Verified-reading caps (#767): one captured file, the whole payload set and
+#: the raw manifest may never exceed these. Declared sizes are checked
+#: before any payload byte is read, so a tampered archive cannot make the
+#: loader allocate (or hash) an unchecked giant member.
+MAX_BACKUP_FILE_BYTES = 16 * 1024 * 1024
+MAX_BACKUP_PAYLOAD_BYTES = 64 * 1024 * 1024
+MAX_MANIFEST_BYTES = 1024 * 1024
 
 
 class ConfigBackupError(Exception):
@@ -136,6 +148,57 @@ def _node_boot_disk(node: dict[str, Any], work_dir: Path) -> Path | None:
     from app.services.node_runtime_service import qemu_boot_disk_overlay  # local: avoid cycles
 
     return qemu_boot_disk_overlay(node, work_dir, get_settings().IMAGES_DIR)
+
+
+def resolve_single_effective_disk(node: dict[str, Any], work_dir: Path) -> Path:
+    """The one attached disk a restore may target (#767, task 6).
+
+    A managed ``extras.disks`` layout must have exactly one attached disk; a
+    legacy node's image media must plan exactly one. Zero attached disks
+    raise ``no_disk``; more than one refuses with ``multi_disk_unsupported``
+    (422): a restore writes one boot disk and never guesses which. With
+    exactly one, the effective disk mirrors capture and diff: the boot
+    overlay/presentation file when it exists, else the resolved base image,
+    else ``no_disk``. The read-only diff of a stopped multi-disk node stays
+    supported; only restore is restricted to a single disk. Factored here so
+    the restore execution path can reuse the exact same resolution.
+    """
+    from app.services.node_runtime_service import (  # local: avoid cycles
+        discover_qemu_media,
+        disk_layout_from_extras,
+        plan_disks_from_layout,
+        plan_qemu_disks,
+    )
+
+    images_dir = get_settings().IMAGES_DIR
+    layout = disk_layout_from_extras(node)
+    if layout is not None:
+        attached = len(plan_disks_from_layout(layout, work_dir, images_dir))
+    else:
+        image_name = str(node.get("image", "")).strip()
+        disks, _ = discover_qemu_media(images_dir, image_name)
+        attached = len(plan_qemu_disks(node, disks))
+    if attached == 0:
+        raise ConfigBackupError(
+            "no_disk", "The node has no disk to restore its configuration onto."
+        )
+    if attached > 1:
+        raise ConfigBackupError(
+            "multi_disk_unsupported",
+            f"The node has {attached} attached disks; restoring a "
+            "configuration backup writes exactly one boot disk.",
+            status=422,
+        )
+
+    overlay = _node_boot_disk(node, work_dir) or work_dir / _OVERLAY_NAME
+    image = _resolve_node_image(node)
+    if overlay.is_file():
+        return overlay
+    if image is not None and image.is_file():
+        return image
+    raise ConfigBackupError(
+        "no_disk", "The node has no disk to restore its configuration onto."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -289,7 +352,9 @@ class GuestfishProcessRunner:
     wildcard) mounts every filesystem read-only and lists the wildcard
     directories, unique ``echo`` markers separating the listings in the
     combined stdout/stderr stream; a final boot mounts them again and
-    downloads every candidate.
+    downloads every candidate. The restore writer subclasses this runner
+    and reuses the enumeration, session and resolution machinery; its
+    writable sessions live in :mod:`app.services.node_config_restore`.
     """
 
     def extract(
@@ -391,15 +456,20 @@ class GuestfishProcessRunner:
         return mounts
 
     @staticmethod
-    def _mount_script(mounts: list[tuple[str, str]]) -> list[str]:
-        """The mount prologue shared by the resolve and download sessions.
+    def _mount_script(
+        mounts: list[tuple[str, str]], read_only: bool = True
+    ) -> list[str]:
+        """The mount prologue shared by the resolve, download and write sessions.
 
         Every command carries guestfish's ignore-errors prefix (``-``): a
         swap partition that slipped through, an unreadable filesystem or
-        a failed mount must never abort the session.
+        a failed mount must never abort the session. The capture always
+        mounts read-only; the restore writer (#767) passes
+        ``read_only=False`` to mount its target filesystems writable.
         """
+        verb = "mount-ro" if read_only else "mount"
         return [f"-mkmountpoint {mountpoint}" for _, mountpoint in mounts] + [
-            f"-mount-ro {device} {mountpoint}" for device, mountpoint in mounts
+            f"-{verb} {device} {mountpoint}" for device, mountpoint in mounts
         ]
 
     def _resolve_wildcards(
@@ -994,6 +1064,31 @@ class ConfigBackupEngine:
 # ---------------------------------------------------------------------------
 
 
+def _published_archive_path(work_dir: Path, name: str) -> Path:
+    """Resolve a published archive name to its file, applying the name,
+    symlink and permission rules shared by every reader.
+
+    Raises :class:`ConfigBackupError` ``invalid_backup_name`` for names
+    outside the published pattern and ``backup_not_found`` (404) for a
+    missing archive; a permission violation raises ``ValueError`` for the
+    caller to map.
+    """
+    if not isinstance(name, str) or not _ARCHIVE_NAME_RE.fullmatch(name):
+        raise ConfigBackupError(
+            "invalid_backup_name", "Invalid configuration backup name."
+        )
+    path = work_dir / _BACKUP_DIR_NAME / name
+    if path.is_symlink() or not path.is_file():
+        raise ConfigBackupError(
+            "backup_not_found",
+            f"No configuration backup named {name} is available for this node.",
+            status=404,
+        )
+    if stat.S_IMODE(path.stat().st_mode) & 0o077:
+        raise ValueError("invalid archive permissions")
+    return path
+
+
 def _manifest_of(path: Path) -> dict[str, Any] | None:
     try:
         with tarfile.open(path, "r:") as archive:
@@ -1002,7 +1097,7 @@ def _manifest_of(path: Path) -> dict[str, Any] | None:
                 return None
             manifest = json.loads(member.read())
         return manifest if isinstance(manifest, dict) else None
-    except (OSError, ValueError, tarfile.TarError):
+    except (OSError, ValueError, RecursionError, tarfile.TarError):
         return None
 
 
@@ -1041,62 +1136,33 @@ def list_config_backup_archives(work_dir: Path) -> list[dict[str, Any]]:
 
 
 def open_config_backup_archive(work_dir: Path, name: str) -> BinaryIO:
-    """Open one archive for streaming after validating it end to end.
+    """Open one archive for streaming after verifying it end to end.
 
-    The name must be a published archive name (no traversal), and the tar
-    must contain exactly the manifest plus the recipe's file members. The
-    caller owns the returned handle.
+    The published-name, symlink and permission rules apply, and the same
+    full verification as :func:`read_config_backup_archive` — manifest
+    contract, member set, per-file byte counts and SHA-256 digests — runs
+    before anything streams: a payload tampered after publication raises
+    ``invalid_backup`` instead of reaching the caller. The returned handle
+    is caller-owned and rewound to offset 0.
     """
-    if not isinstance(name, str) or not _ARCHIVE_NAME_RE.fullmatch(name):
-        raise ConfigBackupError(
-            "invalid_backup_name", "Invalid configuration backup name."
-        )
-    path = work_dir / _BACKUP_DIR_NAME / name
-    if path.is_symlink() or not path.is_file():
-        raise ConfigBackupError(
-            "backup_not_found",
-            f"No configuration backup named {name} is available for this node.",
-            status=404,
-        )
     handle = None
     try:
-        if stat.S_IMODE(path.stat().st_mode) & 0o077:
-            raise ValueError("invalid archive permissions")
+        path = _published_archive_path(work_dir, name)
         handle = open(path, "rb")
         with tarfile.open(fileobj=handle, mode="r:") as archive:
-            members = archive.getmembers()
-            manifest_members = [m for m in members if m.name == _MANIFEST_MEMBER]
-            if len(manifest_members) != 1 or not manifest_members[0].isreg():
-                raise ValueError("invalid manifest member")
-            for member in members:
-                if member.name == _MANIFEST_MEMBER:
-                    continue
-                if not member.isreg() or not _ARCHIVE_MEMBER_RE.fullmatch(member.name):
-                    raise ValueError("invalid archive member")
-            manifest_file = archive.extractfile(manifest_members[0])
-            if manifest_file is None:
-                raise ValueError("missing manifest payload")
-            manifest = json.loads(manifest_file.read())
-            if not isinstance(manifest, dict) or manifest.get("version") != 1:
-                raise ValueError("invalid manifest version")
-            declared = {
-                str(entry.get("member"))
-                for entry in manifest.get("files") or []
-                if isinstance(entry, dict)
-            }
-            present = {m.name for m in members} - {_MANIFEST_MEMBER}
-            if declared != present:
-                raise ValueError("manifest does not match archive members")
+            _read_verified_members(archive, archive.getmembers(), name)
         handle.seek(0)
         result, handle = handle, None
         return result
+    except ConfigBackupError:
+        raise
     except OSError as exc:
         raise ConfigBackupError(
             "backup_not_found",
             f"No configuration backup named {name} is available for this node.",
             status=404,
         ) from exc
-    except (ValueError, tarfile.TarError) as exc:
+    except (ValueError, RecursionError, tarfile.TarError) as exc:
         raise ConfigBackupError(
             "invalid_backup",
             f"The configuration backup {name} is not a valid archive.",
@@ -1104,3 +1170,267 @@ def open_config_backup_archive(work_dir: Path, name: str) -> BinaryIO:
     finally:
         if handle is not None:
             handle.close()
+
+
+# ---------------------------------------------------------------------------
+# Verified reading (the strict loader for diff and restore, #767)
+# ---------------------------------------------------------------------------
+
+#: Capture labels a published archive can carry; anything else means the
+#: manifest did not come from this engine.
+_BACKUP_METHODS = frozenset({"guestfish-ro", "qmp-blockdev-backup"})
+_BACKUP_CONSISTENCIES = frozenset({"stopped-clean", "crash-consistent"})
+#: The capture stamps ``captured_at`` in strict UTC form.
+_CAPTURED_AT_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+#: The manifest the capture writes, key for key: unknown or missing fields
+#: mean the archive was not produced by this engine (or was tampered with).
+_MANIFEST_KEYS = frozenset(
+    {
+        "version", "lab", "node_id", "node_name", "template", "image",
+        "method", "consistency", "source_disk", "captured_at", "recipe",
+        "files", "notes",
+    }
+)
+_FILE_ENTRY_KEYS = frozenset({"path", "member", "bytes", "sha256", "fs", "disk_path"})
+
+
+@dataclass(frozen=True)
+class VerifiedBackupFile:
+    """One verified file of a configuration backup archive.
+
+    ``path`` is the declared recipe path, ``member`` the archive member it
+    was read from, and ``fs``/``disk_path`` the provenance recorded at
+    capture time (the disk's filesystem device and the path inside it).
+    ``payload`` is only present after every check passed: the byte count
+    and SHA-256 recorded in the manifest were re-computed over it.
+    """
+
+    path: str
+    member: str
+    fs: str
+    disk_path: str
+    payload: bytes
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(self.payload).hexdigest()
+
+    @property
+    def size(self) -> int:
+        return len(self.payload)
+
+
+@dataclass(frozen=True)
+class VerifiedBackup:
+    """A fully verified configuration backup, ready for diff or restore.
+
+    ``files`` is keyed by the declared recipe path. ``manifest_sha256``
+    is the digest over the raw manifest bytes, as published by the capture.
+    """
+
+    name: str
+    manifest: dict[str, Any]
+    manifest_sha256: str
+    files: dict[str, VerifiedBackupFile]
+
+
+def _validate_backup_manifest(manifest: Any, name: str) -> tuple[ConfigBackupRecipe, list[dict[str, Any]]]:
+    """Validate the parsed manifest against the capture's contract.
+
+    Returns ``(recipe, entries)`` — the recipe re-validated through the
+    template service's own rules (a local import: that module already
+    imports this one) and the normalized file entries. Every failure is a
+    ``ValueError`` naming the problem, never a payload.
+    """
+    if not isinstance(manifest, dict) or set(manifest) != _MANIFEST_KEYS:
+        raise ValueError("manifest fields do not match the published shape")
+    if manifest["version"] != 1:
+        raise ValueError("unsupported manifest version")
+    for key in ("lab", "node_name", "template", "image", "source_disk"):
+        if not isinstance(manifest[key], str) or not manifest[key]:
+            raise ValueError(f"manifest field {key} is not a non-empty string")
+    if not isinstance(manifest["node_id"], int) or isinstance(manifest["node_id"], bool):
+        raise ValueError("manifest field node_id is not an integer")
+    if manifest["method"] not in _BACKUP_METHODS:
+        raise ValueError("manifest field method is not a capture method")
+    if manifest["consistency"] not in _BACKUP_CONSISTENCIES:
+        raise ValueError("manifest field consistency is not a capture consistency")
+    captured_at = manifest["captured_at"]
+    if not isinstance(captured_at, str) or not _CAPTURED_AT_RE.fullmatch(captured_at):
+        raise ValueError("manifest field captured_at is not a UTC stamp")
+    notes = manifest["notes"]
+    if not isinstance(notes, list) or any(not isinstance(note, str) for note in notes):
+        raise ValueError("manifest field notes is not a list of strings")
+
+    from app.services.template_service import (  # local: avoid cycles
+        TemplateError,
+        _validate_config_backup,
+    )
+
+    try:
+        recipe = _validate_config_backup(manifest["recipe"], source=f"config backup {name}")
+    except TemplateError as exc:
+        raise ValueError(f"manifest recipe is invalid: {exc}") from exc
+    if recipe is None:
+        raise ValueError("manifest carries no recipe")
+
+    raw_entries = manifest["files"]
+    if not isinstance(raw_entries, list):
+        raise ValueError("manifest field files is not a list")
+    declared_paths = {spec.path for spec in recipe.files}
+    entries: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    seen_members: set[str] = set()
+    for raw in raw_entries:
+        if not isinstance(raw, dict) or set(raw) != _FILE_ENTRY_KEYS:
+            raise ValueError("a manifest file entry has unexpected fields")
+        path = raw["path"]
+        if not isinstance(path, str) or path not in declared_paths or path in seen_paths:
+            raise ValueError("a manifest file entry declares an unknown or duplicate path")
+        seen_paths.add(path)
+        member = raw["member"]
+        if (
+            not isinstance(member, str)
+            or not _ARCHIVE_MEMBER_RE.fullmatch(member)
+            or member in seen_members
+        ):
+            raise ValueError("a manifest file entry declares an invalid or duplicate member")
+        seen_members.add(member)
+        size = raw["bytes"]
+        if (
+            not isinstance(size, int)
+            or isinstance(size, bool)
+            or size < 0
+            or size > MAX_BACKUP_FILE_BYTES
+        ):
+            raise ValueError("a manifest file entry declares an invalid size")
+        digest = raw["sha256"]
+        if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+            raise ValueError("a manifest file entry declares an invalid digest")
+        fs, disk_path = raw["fs"], raw["disk_path"]
+        if not isinstance(fs, str) or not fs or not isinstance(disk_path, str):
+            raise ValueError("a manifest file entry declares invalid provenance")
+        entries.append(
+            {
+                "path": path,
+                "member": member,
+                "bytes": size,
+                "sha256": digest,
+                "fs": fs,
+                "disk_path": disk_path,
+            }
+        )
+    for spec in recipe.files:
+        if not spec.optional and spec.path not in seen_paths:
+            raise ValueError("a required recipe file is missing from the manifest")
+    return recipe, entries
+
+
+def _read_verified_members(
+    archive: tarfile.TarFile, members: list[tarfile.TarInfo], name: str
+) -> VerifiedBackup:
+    """Read and verify every member of an already-open archive."""
+    if len(members) > MAX_RECIPE_FILES + 1:
+        raise ValueError("the archive declares too many members")
+    by_name: dict[str, tarfile.TarInfo] = {}
+    manifest_member: tarfile.TarInfo | None = None
+    for member in members:
+        if member.name in by_name:
+            raise ValueError("the archive declares a member more than once")
+        by_name[member.name] = member
+        if member.name == _MANIFEST_MEMBER:
+            if not member.isreg():
+                raise ValueError("the manifest member is not a regular file")
+            manifest_member = member
+            continue
+        if not member.isreg() or not _ARCHIVE_MEMBER_RE.fullmatch(member.name):
+            raise ValueError("the archive declares a member outside the allowlist")
+    if manifest_member is None:
+        raise ValueError("the archive has no manifest")
+
+    # The manifest itself is bounded before a single byte is read.
+    if manifest_member.size > MAX_MANIFEST_BYTES:
+        raise ValueError("the manifest is larger than the published limit")
+    manifest_handle = archive.extractfile(manifest_member)
+    if manifest_handle is None:
+        raise ValueError("the manifest payload cannot be read")
+    raw_manifest = manifest_handle.read(MAX_MANIFEST_BYTES + 1)
+    if len(raw_manifest) > MAX_MANIFEST_BYTES:
+        raise ValueError("the manifest is larger than the published limit")
+    try:
+        manifest = json.loads(raw_manifest)
+    except ValueError as exc:
+        raise ValueError("the manifest is not valid JSON") from exc
+    _recipe, entries = _validate_backup_manifest(manifest, name)
+
+    declared_members = {entry["member"] for entry in entries}
+    if declared_members != set(by_name) - {_MANIFEST_MEMBER}:
+        raise ValueError("the manifest does not match the archive members")
+    if sum(entry["bytes"] for entry in entries) > MAX_BACKUP_PAYLOAD_BYTES:
+        raise ValueError("the declared payloads exceed the published limit")
+
+    files: dict[str, VerifiedBackupFile] = {}
+    for entry in entries:
+        member = by_name[entry["member"]]
+        # The tar header's size is checked against the manifest before the
+        # payload is read: a tampered member can never make the loader
+        # allocate (or hash) more than the verified cap.
+        if member.size != entry["bytes"]:
+            raise ValueError("a member's size does not match the manifest")
+        payload_handle = archive.extractfile(member)
+        if payload_handle is None:
+            raise ValueError("a member payload cannot be read")
+        payload = payload_handle.read(MAX_BACKUP_FILE_BYTES + 1)
+        if len(payload) != entry["bytes"]:
+            raise ValueError("a payload's byte count does not match the manifest")
+        if hashlib.sha256(payload).hexdigest() != entry["sha256"]:
+            raise ValueError("a payload's digest does not match the manifest")
+        files[entry["path"]] = VerifiedBackupFile(
+            path=entry["path"],
+            member=entry["member"],
+            fs=entry["fs"],
+            disk_path=entry["disk_path"],
+            payload=payload,
+        )
+    return VerifiedBackup(
+        name=name,
+        manifest=manifest,
+        manifest_sha256=hashlib.sha256(raw_manifest).hexdigest(),
+        files=files,
+    )
+
+
+def read_config_backup_archive(work_dir: Path, name: str) -> VerifiedBackup:
+    """Read one archive into memory, verifying every byte before returning it.
+
+    Beyond the published-name, symlink and permission rules, the tar must
+    hold exactly one regular manifest and the manifest's declared members
+    — no more, no duplicates — the manifest must match the capture's
+    contract (identity, method, consistency, a recipe that passes the
+    template service's own validation, per-file provenance), every payload
+    must fit the per-file and aggregate caps with byte counts and SHA-256
+    digests matching the manifest, and every required recipe file must be
+    present. The result is what a diff or a restore may consume.
+
+    Failures are :class:`ConfigBackupError` ``invalid_backup`` naming the
+    archive (missing archives stay 404, invalid names keep their own
+    reason); no error message ever carries configuration payload text.
+    """
+    try:
+        path = _published_archive_path(work_dir, name)
+        with tarfile.open(path, "r:") as archive:
+            return _read_verified_members(archive, archive.getmembers(), name)
+    except ConfigBackupError:
+        raise
+    except OSError as exc:
+        raise ConfigBackupError(
+            "backup_not_found",
+            f"No configuration backup named {name} is available for this node.",
+            status=404,
+        ) from exc
+    except (ValueError, RecursionError, tarfile.TarError) as exc:
+        raise ConfigBackupError(
+            "invalid_backup",
+            f"The configuration backup {name} failed verification: {exc}",
+        ) from exc

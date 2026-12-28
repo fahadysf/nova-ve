@@ -19,7 +19,7 @@ New labs, node removal, node wipes, actions that connect the lab to external net
 With console access enabled and HTML5 console permission, the assistant can use these console tools in any mode.
 
 - `read_console` reads a redacted screen tail from your own open console, even on a node without a console profile.
-- `open_console` opens or reconnects a running node's local built-in text console in the current lab page. It requires console snippets and defaults to the primary console. Select `second` to use a supported secondary console. On a newly attached, blank console it may press Enter up to three times, stopping when a line appears. If the console is already attached, it reads the screen without opening a tab or sending keys.
+- `open_console` opens or reconnects a running node's local built-in text console in the current lab page. It requires console snippets and picks the node's telnet console, first or second. On a newly attached, blank console it may press Enter up to three times, stopping when a line appears. If the console is already attached, it reads the screen without opening a tab or sending keys.
 - `run_console_command` and `run_console_commands` run allowed commands using a supported console profile. They can connect in the background when you have no console open.
 - `get_console_profile` shows which commands and console operations a profile supports.
 - `probe_console_prompt` observes the device's idle prompt for a snippet draft.

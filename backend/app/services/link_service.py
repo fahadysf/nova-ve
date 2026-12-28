@@ -306,34 +306,73 @@ def _runtime_mutex_lab_id(lab_data: Optional[dict], normalized: str) -> str:
 
 
 
-def _remove_implicit_bridge(lab_id: str, network: dict) -> None:
-    """Best-effort removal of a garbage-collected implicit network's bridge.
+def collect_implicit_orphans(data: dict, removed_links: list[dict]) -> tuple[list[dict], list[dict]]:
+    """An implicit node-to-node bridge cannot survive with only one half."""
+    networks = data.get("networks") or {}
+    remaining: dict[str, list[dict]] = {}
+    for link in removed_links:
+        for endpoint in (link.get("from") or {}, link.get("to") or {}):
+            if "network_id" not in endpoint:
+                continue
+            key = str(int(endpoint["network_id"]))
+            network = networks.get(key)
+            if isinstance(network, dict) and network.get("implicit") is True:
+                remaining.setdefault(key, [])
+    if not remaining:
+        return [], []
 
-    Runs after the JSON write, so a failure only leaves an empty bridge for
-    a network that no longer exists (network ids are never reused, #332).
-    Removing it also unplugs any IOL/Dynamips TAP still enslaved to it,
-    since those runtimes have no hot-detach path. A bridge fingerprinted
-    by another lab is never touched.
-    """
-    try:
-        network_id = int(network.get("id"))
-        runtime = network.get("runtime") or {}
-        bridge = runtime.get("bridge_name") if isinstance(runtime, dict) else None
-        if not bridge:
-            bridge = host_net.bridge_name(*bridge_identity(lab_id, network_id, network))
-        if not host_net.bridge_exists(bridge):
-            return
-        if host_net.bridge_fingerprint_check(bridge, lab_id, network_id) == "mismatch":
-            return
-        host_net.bridge_del(bridge)
-    except host_net.HostNetEINVAL:
-        pass  # already gone
-    except Exception as exc:  # noqa: BLE001 — best-effort; the delete already committed
-        _logger.warning(
-            "delete_link: could not remove implicit bridge for network %s (%s)",
-            network.get("id"),
-            exc,
-        )
+    for link in data["links"]:
+        for endpoint in (link.get("from") or {}, link.get("to") or {}):
+            if "network_id" in endpoint:
+                key = str(int(endpoint["network_id"]))
+                if key in remaining:
+                    remaining[key].append(link)
+
+    removed_networks = []
+    orphaned_links = []
+    for key, links in remaining.items():
+        if len(links) > 1:
+            continue
+        if links:
+            link = links[0]
+            if not any("node_id" in (link.get(end) or {}) for end in ("from", "to")):
+                continue
+            orphaned_links.append(link)
+        network = networks.pop(key)
+        network["id"] = int(key)
+        removed_networks.append(network)
+    if orphaned_links:
+        orphans = {id(link) for link in orphaned_links}
+        data["links"] = [link for link in data["links"] if id(link) not in orphans]
+    return removed_networks, orphaned_links
+
+
+def remove_implicit_bridges(lab_id: str, networks: list[dict]) -> None:
+    """Unplug the remaining host interfaces after the topology write commits."""
+    for network in networks:
+        if is_member(network):
+            continue
+        try:
+            network_id = network["id"]
+            runtime = network.get("runtime")
+            bridge = runtime.get("bridge_name") if isinstance(runtime, dict) else None
+            if not bridge:
+                bridge = host_net.bridge_name(lab_id, network_id)
+            if host_net.cluster_claim(bridge) is not None or not host_net.bridge_exists(bridge):
+                continue
+            if host_net.bridge_fingerprint_check(bridge, lab_id, network_id) == "mismatch":
+                continue
+            host_net.bridge_del(bridge)
+        except host_net.HostNetEINVAL:
+            continue  # another cleanup removed the bridge
+        except (host_net.HostNetError, host_net.HostNetInstanceIdMissing, OSError) as exc:
+            _logger.warning(
+                "Could not remove implicit bridge for lab %s network %s (%s)",
+                lab_id,
+                network["id"],
+                exc,
+            )
+
 
 class LinkService:
     """Stateful service handling links + implicit-bridge state machine."""
@@ -1408,7 +1447,6 @@ class LinkService:
             JSON cleanup.
         """
         ws_events: List[Tuple[str, dict]] = []
-        deleted_implicit: Optional[dict] = None
 
         # ------------------------------------------------------------------
         # Phase 1 — probe lab.json (no mutation) to learn what to detach.
@@ -1608,7 +1646,6 @@ class LinkService:
                     return release_and_remove(True)
 
         def release_and_remove(lock_held: bool):
-            nonlocal deleted_implicit
             # ------------------------------------------------------------------
             # Phase 3 — release the IP via ``network_service._release_ip`` (its
             # own ``lab_lock``). Codex critic v2 MEDIUM: the canonical helper
@@ -1637,7 +1674,7 @@ class LinkService:
 
             # ------------------------------------------------------------------
             # Phase 4 — under ``lab_lock``: remove the link from lab.json + GC
-            # implicit networks at refcount 0. We re-read the JSON inside the
+            # orphaned implicit networks. We re-read the JSON inside the
             # lock because Phase 3 mutated it; the link record itself was not
             # changed by ``_release_ip`` so the original ``target_link`` is
             # still findable by id. Both phases run in one worker so
@@ -1649,7 +1686,6 @@ class LinkService:
             with delete_lab_lock_cm:
                 data = LabService.read_lab_json_static(normalized)
                 links = data.get("links", []) or []
-                networks = data.get("networks", {}) or {}
 
                 target_index = None
                 for index, link in enumerate(links):
@@ -1668,77 +1704,16 @@ class LinkService:
                 removed_link = links.pop(target_index)
                 data["links"] = links
 
-                referenced_network_ids: List[int] = []
-                for endpoint in (removed_link.get("from"), removed_link.get("to")):
-                    if isinstance(endpoint, dict) and "network_id" in endpoint:
-                        referenced_network_ids.append(int(endpoint["network_id"]))
+                removed_networks, orphaned_links = collect_implicit_orphans(data, [removed_link])
+                for link in orphaned_links:
+                    ws_events.append(("link_deleted", {"link_id": str(link.get("id"))}))
+                for network in removed_networks:
+                    ws_events.append(("network_deleted", {"network": network}))
 
-                # Cascade-delete orphaned implicit-bridge halves. An implicit
-                # bridge is paired (refcount==2) by construction; promotion only
-                # happens at refcount==3 (see ``_create_link_locked``). If
-                # removing this link drops an implicit network's refcount to 1,
-                # the surviving link is an orphan pointing at a now-dangling
-                # bridge — drop it too and let the network GC below remove the
-                # bridge in the same write. Kernel-side cleanup for the orphan
-                # half lands via the post-delete reconcile pass (QEMU) or the
-                # discovery loop (Docker).
-                for net_id in list(referenced_network_ids):
-                    network_record = networks.get(str(net_id))
-                    if not isinstance(network_record, dict):
-                        continue
-                    if network_record.get("implicit") is not True:
-                        continue
-                    if _refcount(data, net_id) != 1:
-                        continue
-                    orphan_index: Optional[int] = None
-                    orphan_link: Optional[dict] = None
-                    for index, candidate in enumerate(data["links"]):
-                        if not isinstance(candidate, dict):
-                            continue
-                        for ep in (candidate.get("from"), candidate.get("to")):
-                            if (
-                                isinstance(ep, dict)
-                                and "network_id" in ep
-                                and int(ep["network_id"]) == int(net_id)
-                            ):
-                                orphan_index = index
-                                orphan_link = candidate
-                                break
-                        if orphan_link is not None:
-                            break
-                    if orphan_link is not None and orphan_index is not None:
-                        data["links"].pop(orphan_index)
-                        ws_events.append(
-                            ("link_deleted", {"link_id": str(orphan_link.get("id"))})
-                        )
-                        _logger.info(
-                            "delete_link: cascade-removed orphan implicit-bridge half "
-                            "link=%s net=%s (primary=%s lab=%s)",
-                            orphan_link.get("id"),
-                            net_id,
-                            link_id,
-                            normalized,
-                        )
-
-                for net_id in referenced_network_ids:
-                    network_record = networks.get(str(net_id))
-                    if not isinstance(network_record, dict):
-                        continue
-                    if network_record.get("implicit") is True and _refcount(data, net_id) == 0:
-                        networks.pop(str(net_id), None)
-                        deleted_implicit = dict(network_record)
-                        ws_events.append(("network_deleted", {"network": dict(network_record)}))
-
-                data["networks"] = networks
                 data.pop("topology", None)
                 LabService.write_lab_json_static(normalized, data)
                 _recompute_mac_registry(normalized, data)
-
-                if deleted_implicit is not None:
-                    _remove_implicit_bridge(
-                        str(data.get("id") or normalized), deleted_implicit
-                    )
-
+                remove_implicit_bridges(str(data.get("id") or normalized), removed_networks)
                 ws_events.append(("link_deleted", {"link_id": str(link_id)}))
 
                 # Issue #174 / #175 (M2): bulletproof reconcile after delete.
@@ -1771,7 +1746,7 @@ class LinkService:
                         normalized,
                         link_id,
                     )
-            return False, deleted_implicit
+            return False, removed_networks[-1] if removed_networks else None
 
         result, cancelled = await run_mutation(finish_delete)
 

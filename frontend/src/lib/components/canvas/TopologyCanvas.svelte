@@ -6,6 +6,7 @@
   import { onMount } from 'svelte';
   import { writable, get } from 'svelte/store';
   import {
+    Archive,
     Check,
     ChevronLeft,
     Download,
@@ -55,6 +56,8 @@
   import ThemeToggle from '$lib/components/ThemeToggle.svelte';
   import CustomNode from '$lib/components/canvas/CustomNode.svelte';
   import NodeConfigModal from '$lib/components/canvas/NodeConfigModal.svelte';
+  import ConfigBackupsDialog from '$lib/components/canvas/ConfigBackupsDialog.svelte';
+  import NvramRecoveryDialog from '$lib/components/canvas/NvramRecoveryDialog.svelte';
   import NetworkNode from '$lib/components/canvas/NetworkNode.svelte';
   import LinkEdge from '$lib/components/canvas/LinkEdge.svelte';
   import AnnotationLayer from '$lib/components/canvas/AnnotationLayer.svelte';
@@ -113,6 +116,7 @@
     type DragLinkSnapshot,
   } from '$lib/stores/dragLink';
   import type {
+    ConfigCapabilities,
     LabDefaults,
     LabViewport,
     Link,
@@ -458,9 +462,11 @@
         x: number;
         y: number;
         targetId: string;
-        targetType: 'node' | 'network' | 'edge' | 'port';
+        targetType: 'node' | 'network' | 'edge' | 'port' | 'pane';
       }
     | null = null;
+  /** Flow position of the empty-pane context menu (#733), for placing new elements. */
+  let paneMenuPosition: { x: number; y: number } | null = null;
   let portMenuTarget: ConnectionPointTarget | null = null;
   /** Nodes awaiting delete confirmation (#338, #527); no DELETE is sent until confirmed. */
   let nodeDeleteConfirm: Array<{ id: number; name: string }> | null = null;
@@ -471,6 +477,9 @@
   /** Node awaiting config-backup purge confirmation (#694). */
   let nodePurgeConfirm: { id: number; name: string } | null = null;
   let nodePurgeBusy = false;
+  /** Node whose configuration backups the dialog is reviewing (#767). */
+  let configBackupsNode: NodeData | null = null;
+  let nvramRecoveryNode: NodeData | null = null;
 
   // #268 — the node the context menu currently targets. The Console entry
   // renders one pill per available console mode from this node's config.
@@ -1349,6 +1358,7 @@
     menu = null;
     menuReturnFocus = null;
     portMenuTarget = null;
+    paneMenuPosition = null;
   }
 
   function closeAddMenu() {
@@ -1365,14 +1375,21 @@
     closeAddMenu();
   }
 
+  function centerFlowPosition(): { x: number; y: number } {
+    return typeof window !== 'undefined'
+      ? screenToFlowPosition(
+          { x: Math.round(window.innerWidth * 0.5), y: Math.round(window.innerHeight * 0.5) },
+          { snapToGrid: true }
+        )
+      : { x: 200, y: 200 };
+  }
+
   function openCreateNodeModal() {
-    nodeCreateAnchor =
-      typeof window !== 'undefined'
-        ? screenToFlowPosition(
-            { x: Math.round(window.innerWidth * 0.5), y: Math.round(window.innerHeight * 0.5) },
-            { snapToGrid: true }
-          )
-        : { x: 200, y: 200 };
+    openCreateNodeModalAt(centerFlowPosition());
+  }
+
+  function openCreateNodeModalAt(anchor: { x: number; y: number }) {
+    nodeCreateAnchor = anchor;
     closeAddMenu();
     closeMenu();
     nodeModalMode = 'create';
@@ -1719,6 +1736,21 @@
     return node.type === 'iol' || node.type === 'iou';
   }
 
+  /** #767 — the node's own declared config capabilities win; otherwise the resolved template's. */
+  function resolveNodeConfigCapabilities(node: NodeData): ConfigCapabilities | null {
+    return (
+      node.config_capabilities ??
+      findNodeTemplate(nodeCatalog?.templates ?? [], node)?.config ??
+      null
+    );
+  }
+
+  /** Disk config backups (#428) and their comparison exist only for QEMU nodes whose resolved capabilities declare a disk snapshot. */
+  function supportsConfigBackups(node: NodeData) {
+    if (node.type !== 'qemu') return false;
+    return resolveNodeConfigCapabilities(node)?.snapshot === 'disk';
+  }
+
   function nvramSnapshotPath(labId: string, nodeId: number, node: NodeData) {
     const legacyIol = node.type === 'iol' || node.type === 'iou';
     return legacyIol
@@ -1967,7 +1999,7 @@
   }
 
   async function handleNodeAction(
-    action: NodeLifecycleAction | 'iol-snapshot' | 'iol-export' | 'purge-backups' | 'delete' | 'console' | 'recordings' | 'snippets' | 'run-snippet',
+    action: NodeLifecycleAction | 'iol-snapshot' | 'iol-export' | 'nvram-recovery' | 'purge-backups' | 'delete' | 'console' | 'recordings' | 'snippets' | 'run-snippet',
     targetId: string,
     consoleMode: 'primary' | 'second' = 'primary'
   ) {
@@ -2029,6 +2061,13 @@
 
     if (action === 'iol-export') {
       await exportIolSnapshot(node);
+      return;
+    }
+
+    if (action === 'nvram-recovery') {
+      // #796 — the versioned NVRAM recovery history dialog, for nodes whose
+      // declared capabilities use NVRAM snapshots (IOL/IOU, Dynamips).
+      if (supportsIolSnapshots(node)) nvramRecoveryNode = node;
       return;
     }
 
@@ -2193,6 +2232,61 @@
     openEditNodeModal(targetId);
   }
 
+  // #767 — a reviewed config restore rewrote the node's stopped disk behind
+  // the dialog. Re-read the node so the canvas adopts the server's current
+  // runtime/disk-derived state instead of keeping pre-restore data.
+  async function handleConfigRestored(event: CustomEvent<{ nodeId: number; outcome: string }>) {
+    const { nodeId, outcome } = event.detail;
+    try {
+      const response = await apiRequest<NodeData>(`/labs/${labId}/nodes/${nodeId}`, {
+        suppressToast: true
+      });
+      if (canvasDestroyed || !response.data) return;
+      labState.upsertNode(response.data.id, response.data);
+      publishFlowState();
+      dispatchCanvasChange('config-restore', { nodeId, node: deepClone(response.data) });
+      toastStore.push(`Configuration restore ${outcome} on node ${nodeId}.`, 'success');
+    } catch {
+      // Best-effort refresh; the next lab load reconciles the node's state.
+    }
+  }
+
+  // #796 — selecting an NVRAM recovery point moved the node's active NVRAM
+  // pointer behind the dialog. Re-read the node exactly like a config restore
+  // so the canvas adopts the server's current runtime-derived state.
+  async function handleNvramRestored(event: CustomEvent<{ nodeId: number; outcome: string }>) {
+    const { nodeId, outcome } = event.detail;
+    try {
+      const response = await apiRequest<NodeData>(`/labs/${labId}/nodes/${nodeId}`, {
+        suppressToast: true
+      });
+      if (canvasDestroyed || !response.data) return;
+      labState.upsertNode(response.data.id, response.data);
+      publishFlowState();
+      dispatchCanvasChange('nvram-restore', { nodeId, node: deepClone(response.data) });
+      toastStore.push(`NVRAM recovery point ${outcome} on node ${nodeId}.`, 'success');
+    } catch {
+      // Best-effort refresh; the next lab load reconciles the node's state.
+    }
+  }
+
+  // #796 — a captured NVRAM recovery point can reconcile the node's runtime
+  // record; adopt the server's re-read node exactly like a restore.
+  async function handleNvramCaptured(event: CustomEvent<{ nodeId: number; name: string }>) {
+    const { nodeId } = event.detail;
+    try {
+      const response = await apiRequest<NodeData>(`/labs/${labId}/nodes/${nodeId}`, {
+        suppressToast: true
+      });
+      if (canvasDestroyed || !response.data) return;
+      labState.upsertNode(response.data.id, response.data);
+      publishFlowState();
+      dispatchCanvasChange('nvram-capture', { nodeId, node: deepClone(response.data) });
+    } catch {
+      // Best-effort refresh; the next lab load reconciles the node's state.
+    }
+  }
+
   function handleNetworkInfo(targetId: string) {
     closeMenu();
     const decoded = decodeId(targetId);
@@ -2318,15 +2412,12 @@
   }
 
   function addPaletteItem(item: PaletteItem) {
-    const viewport = typeof window !== 'undefined'
-      ? screenToFlowPosition(
-          { x: Math.round(window.innerWidth * 0.5), y: Math.round(window.innerHeight * 0.5) },
-          { snapToGrid: true }
-        )
-      : { x: 200, y: 200 };
+    addPaletteItemAt(item, centerFlowPosition());
+  }
 
+  function addPaletteItemAt(item: PaletteItem, position: { x: number; y: number }) {
     if (item.kind === 'network') {
-      pendingNetworkPosition = viewport;
+      pendingNetworkPosition = position;
       editingNetwork = null;
       networkSaveError = null;
       networkModalDefaultName = nextAvailableNetworkName();
@@ -2334,6 +2425,7 @@
       networkModalOpen = true;
       if (zenMode) zenDialog = 'network';
       closeAddMenu();
+      closeMenu();
       return;
     }
 
@@ -3080,6 +3172,8 @@
     }}
     on:edgecontextmenu={(event: CustomEvent<{ edge: Edge; event: MouseEvent | TouchEvent }>) => {
       event.detail.event.preventDefault();
+      // Keep the pane's own context menu (#733) out of edge right-clicks.
+      event.detail.event.stopPropagation();
       if (zenMode) return;
       const point = eventPoint(event.detail.event);
       selectedEdgeId = event.detail.edge.id;
@@ -3095,6 +3189,8 @@
     }}
     on:nodecontextmenu={(event: CustomEvent<{ node: Node; event: MouseEvent | TouchEvent }>) => {
       event.detail.event.preventDefault();
+      // Keep the pane's own context menu (#733) out of node right-clicks.
+      event.detail.event.stopPropagation();
       const point = eventPoint(event.detail.event);
       closeAddMenu();
       menu = {
@@ -3118,6 +3214,33 @@
       selectedEdgeId = null;
       closeMenu();
       closeAddMenu();
+    }}
+    on:panecontextmenu={(event: CustomEvent<{ event: MouseEvent | TouchEvent }>) => {
+      const domEvent = event.detail.event;
+      const point = eventPoint(domEvent);
+      // Right-clicks on nodes/edges keep their own context menus (#733).
+      // Native hit-testing can report the pane itself over a node card, so
+      // also check the point against node wrapper geometry.
+      const target = domEvent.target;
+      if (target instanceof Element && target.closest('.svelte-flow__node, .svelte-flow__edge')) {
+        return;
+      }
+      for (const el of document.querySelectorAll('.svelte-flow__node')) {
+        const rect = el.getBoundingClientRect();
+        if (point.x >= rect.left && point.x <= rect.right && point.y >= rect.top && point.y <= rect.bottom) {
+          return;
+        }
+      }
+      domEvent.preventDefault();
+      closeAddMenu();
+      menuReturnFocus = null;
+      paneMenuPosition = screenToFlowPosition(point, { snapToGrid: true });
+      menu = {
+        x: point.x,
+        y: point.y,
+        targetId: '',
+        targetType: 'pane'
+      };
     }}
   >
     <Background patternColor="var(--canvas-grid)" gap={20} />
@@ -3565,7 +3688,7 @@
     </div>
   {/if}
 
-  {#if menu && (!zenMode || menu.targetType === 'node' || menu.targetType === 'network')}
+  {#if menu && (!zenMode || menu.targetType === 'node' || menu.targetType === 'network' || menu.targetType === 'pane')}
     <div
       role="menu"
       tabindex="-1"
@@ -3577,8 +3700,36 @@
       on:click|stopPropagation
     >
       <div class="px-1.5 py-0.5 text-[9px] uppercase tracking-[0.22em] text-gray-500">
-        {menu.targetType === 'node' ? 'Node actions' : menu.targetType === 'network' ? 'Network actions' : menu.targetType === 'port' ? 'Connection point' : 'Link actions'}
+        {menu.targetType === 'node' ? 'Node actions' : menu.targetType === 'network' ? 'Network actions' : menu.targetType === 'port' ? 'Connection point' : menu.targetType === 'pane' ? 'Add to canvas' : 'Link actions'}
       </div>
+      {#if menu?.targetType === 'pane'}
+        <button
+          type="button"
+          class="menu-item"
+          data-testid="pane-menu-add-node"
+          on:click|preventDefault|stopPropagation={() => {
+            if (paneMenuPosition) openCreateNodeModalAt(paneMenuPosition);
+          }}
+        >
+          <span>Add node here</span>
+          <Plus class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
+        </button>
+        <div class="px-1.5 pt-1.5 text-[10px] uppercase tracking-[0.22em] text-gray-500">
+          Add network here
+        </div>
+        {#each networkPaletteItems as item}
+          <button
+            type="button"
+            class="menu-item"
+            data-testid={`pane-menu-add-network-${item.networkType}`}
+            on:click|preventDefault|stopPropagation={() => {
+              if (paneMenuPosition) addPaletteItemAt(item, paneMenuPosition);
+            }}
+          >
+            <span>{item.title}</span>
+          </button>
+        {/each}
+      {/if}
       {#if menu?.targetType === 'node'}
         <button type="button" class="menu-item" data-testid="node-menu-focus" on:click|preventDefault|stopPropagation={() => setExplicitFocus(menu?.targetId ?? null)}>
           <span>Focus</span><LocateFixed class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
@@ -3626,6 +3777,16 @@
             {/if}
           </button>
         {/if}
+        {#if menuNode && supportsIolSnapshots(menuNode)}
+          <button
+            type="button"
+            class="menu-item"
+            data-testid="node-menu-nvram-recovery"
+            on:click|preventDefault|stopPropagation={() => handleNodeAction('nvram-recovery', menu?.targetId ?? '')}
+          >
+            <span>NVRAM recovery…</span><Archive class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
+          </button>
+        {/if}
         <button type="button" class="menu-item" on:click|preventDefault|stopPropagation={() => handleNodeAction('wipe', menu?.targetId ?? '')}>
           <span>Wipe</span><Eraser class="h-3.5 w-3.5 text-gray-400" />
         </button>
@@ -3638,6 +3799,19 @@
             on:click|preventDefault|stopPropagation={() => handleNodeAction('purge-backups', menu?.targetId ?? '')}
           >
             <span>Purge backups…</span><Trash2 class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
+          </button>
+        {/if}
+        {#if menuNode && supportsConfigBackups(menuNode)}
+          <button
+            type="button"
+            class="menu-item"
+            data-testid="node-menu-config-backups"
+            on:click|preventDefault|stopPropagation={() => {
+              configBackupsNode = menuNode;
+              closeMenu();
+            }}
+          >
+            <span>Config backups…</span><Archive class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
           </button>
         {/if}
         <!-- #268: one clickable row per console session — the primary, plus
@@ -3808,7 +3982,7 @@
         <div class="px-2 pt-1 pb-0.5 text-[10px] uppercase tracking-widest text-gray-500">
           Auto-positioned
         </div>
-      {:else}
+      {:else if menu?.targetType === 'edge'}
         <button
           type="button"
           class="menu-item"
@@ -3949,6 +4123,27 @@
       testId="node-purge-confirm"
       on:confirm={confirmNodePurge}
       on:cancel={() => (nodePurgeConfirm = null)}
+    />
+  {/if}
+  {#if configBackupsNode}
+    <ConfigBackupsDialog
+      labId={labId}
+      nodeId={configBackupsNode.id}
+      nodeName={configBackupsNode.name || `node ${configBackupsNode.id}`}
+      nodeStopped={configBackupsNode.status === 0 && !configBackupsNode.transientStatus}
+      on:close={() => (configBackupsNode = null)}
+      on:restored={handleConfigRestored}
+    />
+  {/if}
+  {#if nvramRecoveryNode}
+    <NvramRecoveryDialog
+      labId={labId}
+      nodeId={nvramRecoveryNode.id}
+      nodeName={nvramRecoveryNode.name || `node ${nvramRecoveryNode.id}`}
+      nodeStopped={nvramRecoveryNode.status === 0 && !nvramRecoveryNode.transientStatus}
+      on:close={() => (nvramRecoveryNode = null)}
+      on:captured={handleNvramCaptured}
+      on:restored={handleNvramRestored}
     />
   {/if}
   <div hidden={hideNetworkModal} inert={hideNetworkModal}>

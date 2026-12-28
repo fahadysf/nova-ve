@@ -11,6 +11,10 @@ import { dragLinkStore } from '$lib/stores/dragLink';
 import { selectedPortInfoStore } from '$lib/stores/portInfo';
 import type { Link, NetworkData, NodeCatalog, NodeData, TemplateCapabilities } from '$lib/types';
 
+const { flowPositionCalls } = vi.hoisted(() => ({
+  flowPositionCalls: [] as Array<{ point: { x: number; y: number }; options: unknown }>,
+}));
+
 vi.mock('@xyflow/svelte', async () => {
   const SvelteFlow = (await import('./mocks/SvelteFlowMock.svelte')).default;
   const SlotStub = (await import('./mocks/SlotStub.svelte')).default;
@@ -25,7 +29,10 @@ vi.mock('@xyflow/svelte', async () => {
     Panel: SlotStub,
     useSvelteFlow: () => ({
       fitView: vi.fn(async () => {}),
-      screenToFlowPosition: vi.fn(() => ({ x: 200, y: 200 })),
+      screenToFlowPosition: vi.fn((point: { x: number; y: number }, options?: unknown) => {
+        flowPositionCalls.push({ point, options });
+        return { x: 200, y: 200 };
+      }),
       zoomIn: vi.fn(async () => {}),
       zoomOut: vi.fn(async () => {}),
     }),
@@ -261,6 +268,81 @@ async function openNetworkMenu() {
   }));
 }
 
+async function openPaneMenu(point = { x: 321, y: 213 }) {
+  await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+    detail: {
+      type: 'panecontextmenu',
+      detail: {
+        event: new MouseEvent('contextmenu', { clientX: point.x, clientY: point.y, bubbles: true }),
+      },
+    },
+  }));
+}
+
+it('opens the add-to-canvas menu on empty-pane right-click and converts with grid snap (#733)', async () => {
+  renderCanvas({});
+  await openPaneMenu();
+
+  expect(screen.getByText('Add to canvas')).toBeTruthy();
+  expect(screen.getByTestId('pane-menu-add-node')).toBeTruthy();
+  expect(screen.getByTestId('pane-menu-add-network-linux_bridge')).toBeTruthy();
+  expect(screen.getByTestId('pane-menu-add-network-nat_cloud')).toBeTruthy();
+  expect(screen.queryByTestId('edge-menu-link-settings')).toBeNull();
+  expect(flowPositionCalls).toContainEqual({
+    point: { x: 321, y: 213 },
+    options: { snapToGrid: true },
+  });
+});
+
+it('adds a node at the right-clicked point from the pane menu (#733)', async () => {
+  renderCanvas({});
+  await openPaneMenu();
+  await fireEvent.click(screen.getByTestId('pane-menu-add-node'));
+
+  expect(screen.getByRole('dialog', { name: 'Add node' })).toBeVisible();
+  expect(screen.queryByTestId('pane-menu-add-node')).toBeNull();
+});
+
+it('adds a network at the right-clicked point from the pane menu (#733)', async () => {
+  renderCanvas({});
+  await openPaneMenu();
+  await fireEvent.click(screen.getByTestId('pane-menu-add-network-linux_bridge'));
+  expect(screen.getByTestId('network-config-modal')).toBeVisible();
+
+  await fireEvent.input(screen.getByTestId('network-name-input'), { target: { value: 'pane-net' } });
+  vi.mocked(apiRequest).mockResolvedValueOnce({
+    network: makeSharingNetwork({ name: 'pane-net', left: 200, top: 200 }), revision: 7,
+  } as never);
+  await fireEvent.click(screen.getByTestId('network-confirm-button'));
+
+  await waitFor(() => expect(screen.queryByTestId('network-config-modal')).toBeNull());
+  const createCall = vi.mocked(apiRequest).mock.calls.find(
+    ([path, options]) => String(path).includes('/networks') && options?.method === 'POST',
+  );
+  expect(createCall?.[1]?.body).toMatchObject({ left: 200, top: 200 });
+});
+
+it('ignores pane right-clicks that land on a node, leaving its menu intact (#733)', async () => {
+  renderCanvas({});
+  const nodeEl = document.createElement('div');
+  nodeEl.className = 'svelte-flow__node';
+  const inner = document.createElement('span');
+  nodeEl.appendChild(inner);
+  document.body.appendChild(nodeEl);
+  try {
+    const event = new MouseEvent('contextmenu', { clientX: 10, clientY: 10, bubbles: true });
+    Object.defineProperty(event, 'target', { value: inner });
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: { type: 'panecontextmenu', detail: { event } },
+    }));
+
+    expect(screen.queryByTestId('pane-menu-add-node')).toBeNull();
+    expect(screen.queryByRole('menu')).toBeNull();
+  } finally {
+    nodeEl.remove();
+  }
+});
+
 function driveConfirm(source: DragEndpoint, target: DragEndpoint) {
   dragLinkStore.start({ source, pointer: { x: 24, y: 24 } });
   dragLinkStore.move({ pointer: { x: 80, y: 80 } });
@@ -269,6 +351,7 @@ function driveConfirm(source: DragEndpoint, target: DragEndpoint) {
 }
 
 afterEach(() => {
+  flowPositionCalls.length = 0;
   dragLinkStore.cancel();
   selectedPortInfoStore.set(null);
   labState.reset();
@@ -1053,6 +1136,217 @@ describe('TopologyCanvas lab controls', () => {
     const menu = within(screen.getByRole('menu'));
     expect(menu.queryByRole('button', { name: 'Save snapshot' })).toBeNull();
     expect(menu.queryByRole('button', { name: 'Export snapshot' })).toBeNull();
+  });
+
+  it.each([
+    { snapshot: 'disk' as const, visible: true },
+    { snapshot: 'nvram' as const, visible: false },
+    { snapshot: 'none' as const, visible: false },
+  ])('shows Config backups… for QEMU disk-snapshot nodes only (snapshot $snapshot, #767)', async ({ snapshot, visible }) => {
+    const node = {
+      ...makeNode(1, 'edge-a', 0, capabilities),
+      type: 'qemu' as const,
+      config_capabilities: { save: 'console' as const, snapshot, checkpoint: 'none' as const },
+    };
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: { type: 'nodecontextmenu', detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') } },
+    }));
+    const menu = within(screen.getByRole('menu'));
+    if (visible) {
+      await fireEvent.click(menu.getByTestId('node-menu-config-backups'));
+      expect(await screen.findByRole('dialog', { name: 'Config backups for edge-a' })).toBeTruthy();
+      await waitFor(() => expect(apiMock).toHaveBeenCalledWith(`${nodesPath}/1/config-backups`, expect.anything()));
+    } else {
+      expect(menu.queryByTestId('node-menu-config-backups')).toBeNull();
+    }
+  });
+
+  it('hides Config backups… for non-QEMU nodes and closes the dialog on request (#767)', async () => {
+    const iol = { ...makeNode(1, 'edge-a', 0, capabilities), type: 'iol' as const };
+    const first = renderCanvas({ '1': iol });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: { type: 'nodecontextmenu', detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') } },
+    }));
+    expect(within(screen.getByRole('menu')).queryByTestId('node-menu-config-backups')).toBeNull();
+    first.unmount();
+
+    const qemu = {
+      ...makeNode(1, 'edge-a', 0, capabilities),
+      config_capabilities: { save: 'console' as const, snapshot: 'disk' as const, checkpoint: 'none' as const },
+    };
+    const view = renderCanvas({ '1': qemu });
+    await view.rerender({ labId: 'Shared/folder/nested' });
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: { type: 'nodecontextmenu', detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') } },
+    }));
+    await fireEvent.click(within(screen.getByRole('menu')).getByTestId('node-menu-config-backups'));
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(
+      '/labs/Shared/folder/nested/nodes/1/config-backups',
+      expect.anything()
+    ));
+    expect(await screen.findByText('No configuration backups for this node yet.')).toBeTruthy();
+
+    await fireEvent.click(screen.getByTestId('config-backups-close'));
+    expect(screen.queryByRole('dialog', { name: 'Config backups for edge-a' })).toBeNull();
+  });
+
+  it('opens the NVRAM recovery dialog from the node menu for NVRAM-snapshot nodes (#796)', async () => {
+    const node = {
+      ...makeNode(1, 'edge-a', 0, capabilities),
+      type: 'iol' as const,
+      config_capabilities: { save: 'native-nvram' as const, snapshot: 'nvram' as const, checkpoint: 'none' as const },
+    };
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: { type: 'nodecontextmenu', detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') } },
+    }));
+    await fireEvent.click(within(screen.getByRole('menu')).getByTestId('node-menu-nvram-recovery'));
+    expect(await screen.findByRole('dialog', { name: 'NVRAM recovery points for edge-a' })).toBeTruthy();
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(
+      `${nodesPath}/1/nvram-recovery-points`, expect.anything()
+    ));
+
+    await fireEvent.click(screen.getByTestId('nvram-recovery-close'));
+    expect(screen.queryByRole('dialog', { name: 'NVRAM recovery points for edge-a' })).toBeNull();
+  });
+
+  it.each([
+    { snapshot: 'disk' as const, visible: false },
+    { snapshot: 'nvram' as const, visible: true },
+    { snapshot: 'none' as const, visible: false },
+  ])('shows NVRAM recovery… only when capabilities declare NVRAM snapshots (snapshot $snapshot, #796)', async ({ snapshot, visible }) => {
+    const node = {
+      ...makeNode(1, 'edge-a', 0, capabilities),
+      config_capabilities: { save: 'console' as const, snapshot, checkpoint: 'none' as const },
+    };
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: { type: 'nodecontextmenu', detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') } },
+    }));
+    const menu = within(screen.getByRole('menu'));
+    if (visible) {
+      expect(menu.getByTestId('node-menu-nvram-recovery')).toBeTruthy();
+      // The existing snapshot shortcuts stay alongside it.
+      expect(menu.getByRole('button', { name: 'Save snapshot' })).toBeTruthy();
+      expect(menu.getByRole('button', { name: 'Export snapshot' })).toBeTruthy();
+    } else {
+      expect(menu.queryByTestId('node-menu-nvram-recovery')).toBeNull();
+    }
+  });
+
+  it('re-reads the node and reports when the NVRAM recovery dialog restores (#796)', async () => {
+    const node = {
+      ...makeNode(1, 'edge-a', 0, capabilities),
+      type: 'iol' as const,
+      config_capabilities: { save: 'native-nvram' as const, snapshot: 'nvram' as const, checkpoint: 'none' as const },
+    };
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    const pointRow = {
+      name: '20261220T120000Z-pre-change.tar',
+      label: 'pre-change',
+      valid: true,
+      active: false,
+    };
+    const meta = {
+      name: '20261220T120000Z-pre-change.tar',
+      label: 'pre-change',
+      captured_at: '2026-12-20T12:00:00Z',
+      bytes: 4096,
+      sha256: 'aa'.repeat(32),
+      manifest_sha256: 'bb'.repeat(32),
+      legacy_source: false,
+    };
+    const review = {
+      selected: meta,
+      active: null,
+      current_files: [],
+      components: [
+        { name: 'nvram', member: 'files/nvram', component: 'nvram', bytes: 2048, sha256: 'cc'.repeat(32), action: 'create', omitted: false },
+      ],
+      mismatches: [],
+      provenance: {},
+      acknowledged: false,
+      next_boot: 'Saved',
+      downtime: 'Keep the node stopped while the selection changes; the selected recovery point is applied on the next Saved boot.',
+      acknowledge_required: false,
+      review_digest: 'dd'.repeat(32),
+    };
+    apiMock
+      .mockResolvedValueOnce({ data: { points: [pointRow] } } as never)
+      .mockResolvedValueOnce({ data: review } as never)
+      .mockResolvedValueOnce({ data: { outcome: 'selected', active: { ...meta, active: true }, next_boot: 'Saved' } } as never)
+      .mockResolvedValueOnce({ data: { ...node, status: 0 } } as never);
+
+    const toast = vi.spyOn(toastStore, 'push').mockImplementation(() => {});
+    try {
+      await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+        detail: { type: 'nodecontextmenu', detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') } },
+      }));
+      await fireEvent.click(within(screen.getByRole('menu')).getByTestId('node-menu-nvram-recovery'));
+      const dialog = await screen.findByRole('dialog', { name: 'NVRAM recovery points for edge-a' });
+
+      await fireEvent.click(within(dialog).getByRole('button', { name: 'Review pre-change' }));
+      await screen.findByTestId('nvram-restore-review');
+      await fireEvent.click(within(dialog).getByRole('button', { name: 'Select for next Saved boot' }));
+
+      await waitFor(() => expect(apiMock).toHaveBeenCalledWith(`${nodesPath}/1`, { suppressToast: true }));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith('NVRAM recovery point selected on node 1.', 'success'));
+      expect(get(labState).nodes['1'].status).toBe(0);
+    } finally {
+      toast.mockRestore();
+    }
+  });
+
+  it('re-reads the node when the NVRAM recovery dialog captures a point (#796)', async () => {
+    const node = {
+      ...makeNode(1, 'edge-a', 0, capabilities),
+      type: 'iol' as const,
+      config_capabilities: { save: 'native-nvram' as const, snapshot: 'nvram' as const, checkpoint: 'none' as const },
+    };
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    const captured = {
+      name: '20261226T100000Z-before upgrade.tar',
+      label: 'before upgrade',
+      valid: true,
+      active: false,
+    };
+    // Dialog mount list, capture POST, the canvas's node re-read, then the
+    // dialog's own history reload falls back to the default empty response.
+    apiMock
+      .mockResolvedValueOnce({ data: { points: [] } } as never)
+      .mockResolvedValueOnce({ data: captured } as never)
+      .mockResolvedValueOnce({ data: { ...node, status: 0 } } as never);
+
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: { type: 'nodecontextmenu', detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') } },
+    }));
+    await fireEvent.click(within(screen.getByRole('menu')).getByTestId('node-menu-nvram-recovery'));
+    const dialog = await screen.findByRole('dialog', { name: 'NVRAM recovery points for edge-a' });
+
+    await fireEvent.input(within(dialog).getByTestId('nvram-capture-label'), {
+      target: { value: 'before upgrade' },
+    });
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Capture recovery point' }));
+
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(
+      `${nodesPath}/1/nvram-recovery-points`,
+      expect.objectContaining({ method: 'POST', body: { label: 'before upgrade' } })
+    ));
+    // The canvas adopts the server's re-read node, exactly like a restore.
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(`${nodesPath}/1`, { suppressToast: true }));
+    expect(get(labState).nodes['1'].status).toBe(0);
   });
 
   it.each([

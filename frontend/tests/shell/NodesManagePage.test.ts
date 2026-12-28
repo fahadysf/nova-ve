@@ -159,13 +159,11 @@ describe('Running nodes page (#263, live)', () => {
 
   it('opens running http/https consoles via /external-console in a pre-opened browser tab', async () => {
     externalConsoleStore.setMode('off');
-    const replace = vi.fn();
-    const close = vi.fn();
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     const popup = {
       opener: window,
       closed: false,
-      location: { replace },
-      close,
+      close: vi.fn(),
       document: document.implementation.createHTMLDocument(''),
     } as unknown as Window;
     const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup);
@@ -217,7 +215,7 @@ describe('Running nodes page (#263, live)', () => {
       // Pre-open happens synchronously before the API resolves.
       expect(openSpy).toHaveBeenCalledWith('about:blank', '_blank');
       expect(popup.opener).toBeNull();
-      expect(replace).not.toHaveBeenCalled();
+      expect(click).not.toHaveBeenCalled();
 
       pending.resolve({
         code: 200,
@@ -225,9 +223,11 @@ describe('Running nodes page (#263, live)', () => {
         message: '',
         data: { mode: 'primary', scheme: 'https', host: '10.0.0.5', port: 30443, console: 'https' },
       });
-      await waitFor(() => expect(replace).toHaveBeenCalledWith('https://10.0.0.5:30443'));
-      expect(close).not.toHaveBeenCalled();
+      await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
+      expect(click.mock.contexts[0]).toMatchObject({ href: 'https://10.0.0.5:30443/', ownerDocument: popup.document });
+      expect(popup.close).not.toHaveBeenCalled();
     } finally {
+      click.mockRestore();
       externalConsoleStore.setMode('off');
       openSpy.mockRestore();
     }
@@ -238,13 +238,11 @@ describe('Running nodes page (#263, live)', () => {
     const unsubscribe = toastStore.subscribe((items) => {
       messages.splice(0, messages.length, ...items.map((item) => item.message));
     });
-    const replace = vi.fn();
-    const close = vi.fn();
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     const popup = {
       opener: window,
       closed: false,
-      location: { replace },
-      close,
+      close: vi.fn(),
       document: document.implementation.createHTMLDocument(''),
     } as unknown as Window;
     const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup);
@@ -276,9 +274,10 @@ describe('Running nodes page (#263, live)', () => {
       await waitFor(() =>
         expect(messages.some((message) => message.includes('No externally reachable console host.'))).toBe(true)
       );
-      expect(close).toHaveBeenCalledTimes(1);
-      expect(replace).not.toHaveBeenCalled();
+      expect(popup.close).toHaveBeenCalledTimes(1);
+      expect(click).not.toHaveBeenCalled();
     } finally {
+      click.mockRestore();
       unsubscribe();
       openSpy.mockRestore();
     }

@@ -58,7 +58,7 @@ from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
 )
 from tests.test_lab_build_api import labs  # noqa: F401 - fixture
 from tests.test_lab_console_commands import cmd_env, make_env  # noqa: F401 - fixtures
-from tests.test_lab_console_commands import ADMIN, EVENT_KEY, LAB_ID, NODE_ID, OTHER, lease_events
+from tests.test_lab_console_commands import ADMIN, EVENT_KEY, LAB_ID, NODE_ID, OTHER, lease_events, second_telnet_console
 from tests.test_console_snippets import until
 from tests.test_lab_assistant import event
 
@@ -634,6 +634,22 @@ async def test_the_profile_route_shows_what_may_run_and_which_sign_in_fields_are
 
 
 @pytest.mark.asyncio
+async def test_the_profile_route_shows_panos_examples(api, session, monkeypatch):
+    session(ALICE)
+    monkeypatch.setattr(console_profiles, "profile_for_node", lambda node: console_profiles.get_profile("paloalto"))
+
+    response = await api.get(PROFILE_URL)
+
+    data = response.json()["data"]
+    assert (data["supported"], data["id"], data["name"]) == (True, "paloalto", "Palo Alto PAN-OS")
+    # Every example of the platform's own list is one the profile allows.
+    shown = data["read_only_examples"] + data["diagnostic_examples"]
+    assert sorted(shown) == sorted(router._PLATFORM_EXAMPLES["paloalto"])
+    assert data["diagnostic_examples"] == ["ping count 3 host 10.0.0.1", "traceroute host 10.0.0.1"]
+    assert "configure" in data["never_allowed_first_words"]
+
+
+@pytest.mark.asyncio
 async def test_a_node_without_a_profile_says_commands_are_unsupported(api, session):
     session(ALICE)
 
@@ -984,6 +1000,31 @@ async def test_stop_route_authorizes_the_live_run_owner_and_admin(shared_console
         assert fail(await http.post(url, params=params), 404)["reason"] == "no_active_run"
 
     assert env.fake.aborts == 1 and env.fake.submitted[-1] == "set terminal length 24"
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_stop_without_a_console_stops_a_run_on_the_telnet_second_console(
+    shared_console_env, monkeypatch, session,
+):
+    lab_path, env = shared_console_env
+    second_telnet_console(env, monkeypatch, "https")
+    env.fake.pause["show vrrp"] = 30
+    monkeypatch.setattr(router, "get_console_command_service", lambda: env.service)
+    monkeypatch.setattr(router.audit_service, "record", _drop)
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: None)
+    run = asyncio.create_task(env.run(["show vrrp"], user=OTHER))
+    assert await until(lambda: "show vrrp" in env.fake.submitted)
+    url = f"/api/labs/{lab_path}/nodes/{NODE_ID}/console/stop"
+    params = {"lease_id": env.service._live[OTHER.username].lease.id}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as http:
+        session(OTHER)
+        response = await http.post(url, params=params)
+
+    assert response.status_code == 200, response.text
+    assert (response.json()["data"]["console"], response.json()["data"]["stopped"]) == ("second", True)
+    assert (await run).status == "cancelled"
     await env.settled()
 
 

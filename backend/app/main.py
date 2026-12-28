@@ -16,6 +16,7 @@ from app.routers import (
     cluster,
     docker_images,
     dynamips,
+    folder_approvals,
     folders,
     lab_assistant,
     lab_build,
@@ -23,6 +24,7 @@ from app.routers import (
     lab_console_commands,
     lab_edits,
     lab_link_runtime,
+    lab_nvram_recovery,
     lab_operations,
     lab_startup_config,
     lab_faults,
@@ -127,6 +129,8 @@ app.include_router(cluster.router)
 app.include_router(capture.router)
 app.include_router(docker_images.router)
 app.include_router(dynamips.router)
+# Ahead of the folder routes, whose ``/{folder_path:path}`` would take these.
+app.include_router(folder_approvals.router)
 app.include_router(folders.router)
 # v2 per-resource routers must be included BEFORE labs.router so they take
 # precedence on shared verbs (POST /networks, GET /networks, DELETE /networks).
@@ -150,6 +154,9 @@ app.include_router(lab_startup_config.router)
 # #564: /tasks suffix routes must precede the labs catch-all.
 app.include_router(lab_tasks.router)
 app.include_router(lab_faults.router)
+# #796: the /nodes/{node_id}/nvram-recovery-points suffix routes must precede
+# the labs catch-all.
+app.include_router(lab_nvram_recovery.router)
 # #701: the /nodes/{node_id}/disks suffix route must precede the labs catch-all.
 app.include_router(node_disks.router)
 app.include_router(labs.router)

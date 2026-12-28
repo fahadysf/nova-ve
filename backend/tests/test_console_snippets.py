@@ -2051,6 +2051,69 @@ def test_console_text_cleaning_preserves_whitespace_and_lines():
     assert cs.tail_line("a\nb\n") == "" and cs.tail_line("") is None
 
 
+def test_console_text_cleaning_drops_keypad_mode_sequences():
+    # A pager switches the keypad mode with ESC= and ESC>.
+    assert cs.clean_console_text("\x1b[?1h\x1b=\r\r\nrow\r\n\r\x1b[K\x1b[?1l\x1b>u@h> ") == "\n\nrow\n\nu@h> "
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    # A typed line wraps at the screen edge with " \b" or " \r", also inside a word.
+    ("set x snm \x08p-community-string v", "set x snmp-community-string v"),
+    ("set x " + "y" * 60 + " snm \rp-community-string v", "set x " + "y" * 60 + " snmp-community-string v"),
+    ("set x " + "y" * 60 + " a-very-long-name \r bind-password v",
+     "set x " + "y" * 60 + " a-very-long-name bind-password v"),
+    ("set x " + "y" * 60 + " source  \r10.0.0.1", "set x " + "y" * 60 + " source 10.0.0.1"),
+    ("y" * 40 + "> \rz", "y" * 40 + ">z"),
+])
+def test_console_text_cleaning_joins_wrapped_lines(raw, expected):
+    assert cs.clean_console_text(raw) == expected
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("end \r\nr1# ", "end \nr1# "),
+    ("exit\r\n\r\r\nlogin: ", "exit\n\n\nlogin: "),
+    ("u@h> show x \r\x1b[Ku@h> ", "u@h> show x \nu@h> "),
+    # A short prompt redrawn after a bare CR stays on a line of its own.
+    ("u@h:~$ \ru@h:~$ ", "u@h:~$ \nu@h:~$ "),
+    ("r1# \rr1# ", "r1# \nr1# "),
+    # No screen edge is this close: a prompt drawn after a bare CR keeps its own line.
+    ("Press RETURN to get started. \rRouter>", "Press RETURN to get started. \nRouter>"),
+    ("Building configuration \rR1#", "Building configuration \nR1#"),
+    # A pager erasing its own line, with backspaces or with spaces and CR.
+    ("\n --More-- " + "\x08" * 9 + " " * 8 + "\x08" * 9 + "next", "\n --More-- " + " " * 8 + "next"),
+    ("\n --More-- \r        \rnext", "\n --More-- \n        \nnext"),
+    ("ab \x08 \x08c", "ab  c"),
+])
+def test_console_text_cleaning_leaves_other_redraws_alone(raw, expected):
+    assert cs.clean_console_text(raw) == expected
+
+
+def test_clipped_console_text_loses_its_first_line():
+    assert cs.clean_clipped_text("cret 0 x\r\nr1# ") == "r1# "
+    # Cut just before the CR of a wrap: the rest of the word is still the first line.
+    assert cs.clean_clipped_text("\rp-community-string v\r\nu@h> ") == "u@h> "
+    assert cs.clean_clipped_text(" \rp-community-string v\r\nu@h> ") == "u@h> "
+    # Cut shortly before a wrap: what follows it still belongs to the first line.
+    assert cs.clean_clipped_text("rd snm \rp-community-string v\r\nu@h> ") == "u@h> "
+
+
+@pytest.mark.parametrize("wrap", [" \r", " \x08"])
+def test_stream_joins_a_wrap_that_two_reads_split(wrap):
+    raw = "set x " + "y" * 60 + " snm" + wrap + "p-community-string v\r\nu@h> "
+    whole = cs.clean_console_text(raw)
+    assert "snmp-community-string" in whole
+
+    async def scenario():
+        for first in range(1, len(raw)):
+            for second in (first + 1, len(raw)):
+                stream = cs._Stream()
+                for chunk in (raw[:first], raw[first:second], raw[second:]):
+                    stream.feed(chunk)
+                assert stream.text == whole, (first, second)
+
+    asyncio.run(scenario())
+
+
 def test_stream_holds_back_partial_escape_sequences_and_wakes_on_cancel():
     async def scenario():
         stream = cs._Stream()

@@ -578,6 +578,30 @@ async def test_content_strips_ansi(api_client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("clipped", [False, True])
+async def test_content_joins_screen_edge_wraps(api_client, recordings_dir, monkeypatch, clipped):
+    from app.routers import recordings
+
+    wrapped = "set x " + "y" * 60 + " pass \rword Fake1\r\nu@h> "
+    if clipped:
+        # The window starts just before the CR of an earlier wrap.
+        wrapped = " \rcret Fake0\r\n" + wrapped
+        monkeypatch.setattr(recordings, "CONTENT_TAIL_BYTES", len(wrapped))
+        wrapped = "z" * 9 + wrapped
+    log = next(recordings_dir.rglob("20261122-120000-abcd1234.log"))
+    log.write_bytes(wrapped.encode())
+    async with api_client as client:
+        response = await client.get(
+            "/api/labs/test-lab.json/recordings/3--20261122-120000-abcd1234.cast/content"
+        )
+    text = response.json()["data"]["text"]
+    assert response.json()["data"]["truncated"] is clipped
+    assert " password Fake1\n" in text
+    if clipped:
+        assert text.startswith("cret Fake0\n")
+
+
+@pytest.mark.asyncio
 async def test_download_cast_and_log(api_client):
     async with api_client as client:
         cast = await client.get(

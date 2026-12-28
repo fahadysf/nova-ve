@@ -475,6 +475,8 @@ async def test_the_header_reaches_each_route(user_client, env, method, suffix, b
 @pytest.mark.parametrize("method, path", [
     ("PUT", "/api/labs/{lab_path}/meta"),
     ("POST", "/api/labs/_/{lab_path}/move"),
+    ("POST", "/api/labs/_/{lab_path}/rename"),
+    ("PUT", "/api/labs/_/{lab_path}/owner"),
     ("POST", "/api/labs/{lab_path}/links"),
     ("DELETE", "/api/labs/{lab_path}/links/{link_id}"),
     ("GET", "/api/labs/{lab_path}/nodes/{node_id}/start"),

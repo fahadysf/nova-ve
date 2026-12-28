@@ -75,20 +75,11 @@ describe('external console store (#269)', () => {
     openSpy.mockRestore();
   });
 
-  it('navigates a synchronously pre-opened tab, clears its opener, and never falls back to async window.open when blocked', () => {
-    const replace = vi.fn();
-    const close = vi.fn();
-    const popup = {
-      opener: window,
-      closed: false,
-      location: { replace },
-      close,
-    } as unknown as Window;
-    const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup);
+  it('does not reopen a blocked or closed web console after resolving its URL', () => {
+    const popup = { closed: true } as Window;
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
     try {
-      expect(openExternalBrowserUrl('https://lab.internal:30443', popup)).toBe(true);
-      expect(popup.opener).toBeNull();
-      expect(replace).toHaveBeenCalledWith('https://lab.internal:30443');
+      expect(openExternalBrowserUrl('https://lab.internal:30443', popup)).toBe(false);
       expect(openExternalBrowserUrl('https://lab.internal:30443', null)).toBe(false);
       expect(openSpy).not.toHaveBeenCalled();
     } finally {

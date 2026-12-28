@@ -188,6 +188,10 @@ class ClusterService:
     def is_starting(self, lab_id: str, node_id: int) -> bool:
         return (str(lab_id), int(node_id)) in self._starting
 
+    def starting_node_ids(self, lab_id: str) -> set[int]:
+        # Copied first: callers may be off the event loop that changes the set.
+        return {node_id for lab, node_id in tuple(self._starting) if lab == str(lab_id)}
+
     @staticmethod
     def _busy() -> ClusterError:
         return ClusterError(

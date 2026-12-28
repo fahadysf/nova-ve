@@ -124,6 +124,24 @@ class ClusterRegistry:
                 if lab == lab_id and self.target(entry) not in (None, self.local_id)
             }
 
+    def lab_node_ids(self, lab_id: str) -> set[int]:
+        with self.lock:
+            return {node_id for lab, node_id in self.placements if lab == lab_id}
+
+    def relocate_lab(self, lab_id: str, old_path: str, lab_path: str) -> bool:
+        """Point the placements of the lab file at ``old_path`` at ``lab_path``; whether any changed.
+
+        Another file may carry the same id: its placements stay.
+        """
+        changed = False
+        with self.lock:
+            for key, entry in self.placements.items():
+                if key[0] == lab_id and entry.get("lab_path") in (old_path, "", None):
+                    entry["lab_path"] = lab_path
+                    self.dirty.add(key)
+                    changed = True
+        return changed
+
     def remote_active(self, owner: str | None = None) -> list[dict[str, Any]]:
         """Reservations that local runtime records do not account for.
 
@@ -193,10 +211,12 @@ class ClusterRegistry:
             changes["data_host_id"] = None
         self.update(key, **changes)
         if not succeeded:
+            # A recorded status (today: a config_restore's typed refusal)
+            # answers with the agent's HTTP status; anything else keeps 400.
             raise ClusterError(
                 result.get("reason") or "operation_failed",
                 f"Host {self.host_name(host_id)}: {result.get('error') or 'operation failed'}",
-                status=400,
+                status=int(result.get("status") or 400),
             )
         return result
 
@@ -221,6 +241,28 @@ class ClusterRegistry:
         return self.agent(self.target(entry)).open_config_backup(
             lab, entry["node_id"], name
         )
+
+    def nvram_recovery_operation(
+        self, lab: dict[str, Any], entry: dict[str, Any], action: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        """One NVRAM recovery action on the owning host; metadata only.
+
+        The agent's typed refusal (stale_review, node_running, …) propagates
+        unchanged — no remapping to a generic failure.
+        """
+        host_id = self.target(entry)
+        try:
+            return self.agent(host_id).nvram_recovery_operation(lab, entry, action, **kwargs)
+        except HostUnreachable as exc:
+            raise ClusterError(
+                "host_unreachable", f"Host {self.host_name(host_id)} is unreachable.", status=503
+            ) from exc
+
+    def open_nvram_recovery_point(
+        self, lab: dict[str, Any], entry: dict[str, Any], name: str
+    ) -> tuple[BinaryIO, str]:
+        """The verified archive stream of one named point, planned filename included."""
+        return self.agent(self.target(entry)).open_nvram_recovery_point(lab, entry, name)
 
     def console(self, lab: dict[str, Any], entry: dict[str, Any], mode: str) -> dict[str, Any]:
         """Console details of a remote node, as ports on the controller.

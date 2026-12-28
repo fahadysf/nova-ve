@@ -10,6 +10,7 @@ ethernet: 15
 console_type: telnet
 architecture: i386
 qemu_nic: virtio-net-pci
+disk_bus: ide
 qemu_options: -machine type=pc,accel=kvm -cpu host
 capabilities:
   machine: pc

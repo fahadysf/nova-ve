@@ -65,8 +65,17 @@ from app.services.node_config_backup import (
     ConfigBackupError,
     list_config_backup_archives,
     open_config_backup_archive,
+    read_config_backup_archive,
+    resolve_single_effective_disk,
+)
+from app.services.node_config_diff import (
+    ConfigDiffEngine,
+    build_restore_review,
+    diff_sources,
+    verified_backup_source,
 )
 from app.services.console_recording import RECORDINGS_FOLDER
+from app.services.runtime.nvram_recovery import NvramRecoveryError, NvramRecoveryStore
 from app.services.runtime_mutex import RuntimeMutexContention, runtime_mutex
 from app.services.mac_address import is_unicast_mac
 from app.services.cloud_inventory_service import bridge_dhcp_enabled
@@ -163,15 +172,7 @@ _QEMU_BUS_ORDER: tuple[str, ...] = (
     "megasas",
 )
 _QEMU_BUS_RANK = {bus: idx for idx, bus in enumerate(_QEMU_BUS_ORDER)}
-_QEMU_DISK_BUS_TO_SPEC: dict[str, tuple[str, str]] = {
-    "virtio": ("virtio", "virtioa.qcow2"),
-    "sata": ("sata", "sataa.qcow2"),
-    "ide": ("hd", "hda.qcow2"),
-    "scsi": ("scsi", "scsia.qcow2"),
-    "lsi": ("lsi", "lsia.qcow2"),
-    "megasas": ("megasas", "megasasa.qcow2"),
-    "virtide": ("virtide", "virtidea.qcow2"),
-}
+_QEMU_DISK_BUS_TO_SPEC = {("ide" if bus == "hd" else bus): bus for bus in _QEMU_BUS_ORDER}
 # Issue #700: buses whose single-disk storage attaches through an explicit controller
 # ``-device`` rather than a ``-drive if=`` option. That storage follows the NICs, like
 # multi-disk storage, so the NICs keep the PCI addresses QEMU auto-places for them.
@@ -260,18 +261,18 @@ def has_valid_qemu_media(directory: Path) -> bool:
 def plan_qemu_disks(node: dict[str, Any], disks: list[QemuDiskSpec]) -> list[tuple[QemuDiskSpec, str]]:
     """``(spec, overlay file name)`` for each disk of a node.
 
-    One disk, or none behind an ISO, shares the ``virtioa.qcow2`` overlay and takes its bus
-    from ``disk_bus``. With several disks every overlay carries its disk's file name, the
-    boot disk still takes ``disk_bus``, and the others take their bus from their file name.
+    Auto keeps the discovered buses. A concrete bus overrides only the boot disk.
+    A single disk or a blank install disk always uses the ``virtioa.qcow2`` overlay.
     A disk never silently changes bus: when another disk already holds the ``disk_bus`` slot
     the boot disk would move to, the plan refuses (#700), before any overlay is touched.
     """
-    bus = _qemu_boot_bus(node)
+    bus = _qemu_disk_bus_setting(node)
     if len(disks) < 2:
+        image_bus = disks[0].bus if disks else "virtio"
         return [
             (
                 QemuDiskSpec(
-                    bus=bus,
+                    bus=image_bus if bus == "auto" else _QEMU_DISK_BUS_TO_SPEC[bus],
                     slot_letter="a",
                     slot_index=0,
                     base_path=disks[0].base_path if disks else Path(_QEMU_SINGLE_OVERLAY_NAME),
@@ -280,8 +281,11 @@ def plan_qemu_disks(node: dict[str, Any], disks: list[QemuDiskSpec]) -> list[tup
                 _QEMU_SINGLE_OVERLAY_NAME,
             )
         ]
+    if bus == "auto":
+        return [(spec, spec.filename) for spec in disks]
+
     boot = _qemu_boot_disk(disks)
-    spec_bus = _QEMU_DISK_BUS_TO_SPEC[bus][0]
+    spec_bus = _QEMU_DISK_BUS_TO_SPEC[bus]
     clash = next(
         (d for d in disks if d != boot and (d.bus, d.slot_index) == (spec_bus, boot.slot_index)),
         None,
@@ -295,15 +299,39 @@ def plan_qemu_disks(node: dict[str, Any], disks: list[QemuDiskSpec]) -> list[tup
     return [(replace(spec, bus=spec_bus) if spec == boot else spec, spec.filename) for spec in disks]
 
 
-def _qemu_boot_bus(node: dict[str, Any]) -> str:
-    """The ``disk_bus`` of a node, ``virtio`` when unset or unknown."""
+def _qemu_disk_bus_setting(node: dict[str, Any]) -> str:
     bus = _extra_str(_node_extras(node), "disk_bus").lower()
-    return bus if bus in _QEMU_DISK_BUS_TO_SPEC else "virtio"
+    return bus if bus == "auto" or bus in _QEMU_DISK_BUS_TO_SPEC else "virtio"
 
 
 def _qemu_boot_disk(disks: list[QemuDiskSpec]) -> QemuDiskSpec:
     """``hda.qcow2``, else the first slot-``a`` disk by file name, else the first disk by file name."""
     return min(disks, key=lambda spec: (spec.filename != "hda.qcow2", spec.slot_index != 0, spec.filename))
+
+
+def resolve_template_disk_bus(images_dir: Path, image_name: str, template_bus: Any) -> str:
+    """Effective ``disk_bus`` for a node created from a template that pins one (#741).
+
+    EVE-NG imports name disks after their bus, so the actual image outranks the
+    template pin: when the boot disk's file name carries a canonical bus prefix
+    that disagrees with the pin, the node gets ``auto`` and the planner keeps the
+    discovered buses. A boot disk without a canonical prefix (or no media yet)
+    keeps the pin as the fallback. Callers apply this only to the template's own
+    declared bus, never to an explicit per-node choice or the schema default.
+    """
+    bus = str(template_bus or "").strip().lower()
+    if bus == "auto" or bus not in _QEMU_DISK_BUS_TO_SPEC or not image_name:
+        return bus
+    try:
+        disks, _ = discover_qemu_media(images_dir, image_name)
+    except NodeRuntimeError:
+        return bus
+    if not disks:
+        return bus
+    boot = _qemu_boot_disk(disks)
+    if _QEMU_DISK_PATTERN.match(boot.filename) is None:
+        return bus
+    return bus if boot.bus == _QEMU_DISK_BUS_TO_SPEC[bus] else "auto"
 
 
 # -- managed disk layout (#701) --------------------------------------------
@@ -2135,79 +2163,41 @@ class NodeRuntimeService:
         self._delete_runtime(lab_id, node_id)
 
     def capture_iol_snapshot(self, lab_data: dict[str, Any], node_id: int) -> None:
-        from app.services.runtime.iol import IolError, IolLauncher
-
         lab_id = self._lab_id(lab_data)
         entry = self._routed(lab_data, node_id)
         if entry is not None:
             with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
                 self._cluster().run_operation("iol_snapshot", lab_data, entry)
             return
-        with self._node_lifecycle_lock(lab_id, node_id):
-            node = self._node_data(lab_data, node_id)
-            if node.get("type") not in ("iol", "iou"):
-                raise NodeRuntimeError("IOL snapshots are available only for IOL/IOU nodes.")
-            runtime = self._runtime_record(
-                lab_id, node_id, include_stopped=True, require_valid=True
-            )
-            if runtime and runtime.get("lab_cleanup_pending"):
-                raise NodeRuntimeError("Retry the pending lab deletion before capturing this node.")
-            if runtime and runtime.get("iol_start_incomplete"):
-                raise NodeRuntimeError(
-                    "A previous IOL launch did not complete. Stop the node to confirm "
-                    "cleanup before capturing a snapshot."
-                )
-            if runtime:
-                self._ensure_iol_capture_stopped(
-                    runtime.get("pid"), runtime.get("pid_create_time")
-                )
-            work_dir = self._work_dir(lab_id, node_id)
-            try:
-                if (
-                    runtime
-                    and runtime.get("kind") == "iol"
-                    and runtime.get("work_dir") is not None
-                ):
-                    source = self._reconcile_iol_runtime_source(work_dir, runtime)
-                else:
-                    source = IolLauncher.read_source(work_dir)
-                self._ensure_iol_capture_stopped(source.pid, source.pid_create_time)
-                IolLauncher.capture_snapshot(work_dir, source)
-            except IolError as exc:
-                raise NodeRuntimeError(str(exc)) from exc
+        node = self._node_data(lab_data, node_id)
+        if node.get("type") not in ("iol", "iou"):
+            raise NodeRuntimeError("IOL snapshots are available only for IOL/IOU nodes.")
+        try:
+            self.capture_nvram_recovery_point(lab_data, node_id)
+        except NvramRecoveryError as exc:
+            raise NodeRuntimeError(str(exc)) from exc
 
     def open_iol_snapshot(self, lab_data: dict[str, Any], node_id: int) -> BinaryIO:
-        from app.services.runtime.iol import IolError, IolLauncher
-
         lab_id = self._lab_id(lab_data)
         entry = self._routed(lab_data, node_id)
         if entry is not None:
             with self._cluster_errors():
                 return self._cluster().open_iol_snapshot(lab_data, entry)
-        with self._node_lifecycle_lock(lab_id, node_id):
-            node = self._node_data(lab_data, node_id)
-            if node.get("type") not in ("iol", "iou"):
-                raise NodeRuntimeError("IOL snapshots are available only for IOL/IOU nodes.")
-            try:
-                handle, _ = IolLauncher.open_snapshot(self._work_dir(lab_id, node_id))
-                return handle
-            except IolError as exc:
-                raise NodeRuntimeError(
-                    "No valid IOL snapshot is available. Capture a snapshot while the node is stopped."
-                ) from exc
+        node = self._node_data(lab_data, node_id)
+        if node.get("type") not in ("iol", "iou"):
+            raise NodeRuntimeError("IOL snapshots are available only for IOL/IOU nodes.")
+        try:
+            with self._node_lifecycle_lock(lab_id, node_id):
+                return self._local_nvram_engine(lab_data, node_id).open_legacy_active()
+        except NvramRecoveryError as exc:
+            raise NodeRuntimeError(
+                "No valid IOL snapshot is available. Capture a snapshot while the node is stopped."
+            ) from exc
 
     # -- node configuration snapshots (#695) ----------------------------
 
     def capture_config_snapshot(self, lab_data: dict[str, Any], node_id: int) -> None:
         """Capture a stopped node's NVRAM snapshot (IOL/IOU or Dynamips)."""
-        from app.services.runtime import dynamips as dynamips_mod
-        from app.services.runtime.dynamips import DynamipsError, DynamipsLauncher
-        from app.services.runtime.dynamips_snapshot import (
-            DynamipsSnapshotError,
-            DynamipsSnapshotStore,
-            DynamipsSource,
-        )
-
         node = self._node_data(lab_data, node_id)
         node_type = node.get("type")
         if node_type in ("iol", "iou"):
@@ -2222,71 +2212,13 @@ class NodeRuntimeService:
             with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
                 self._cluster().run_operation("nvram_snapshot", lab_data, entry)
             return
-        with self._node_lifecycle_lock(lab_id, node_id):
-            runtime = self._runtime_record(lab_id, node_id, include_stopped=True, require_valid=True)
-            if runtime and runtime.get("lab_cleanup_pending"):
-                raise NodeRuntimeError("Retry the pending lab deletion before capturing this node.")
-            work_dir = self._work_dir(lab_id, node_id)
-            launcher = DynamipsLauncher.instance()
-            try:
-                source = DynamipsSnapshotStore.read_source(work_dir)
-                if runtime and runtime.get("vm_name"):
-                    anchor = runtime
-                else:
-                    anchor = self._dynamips_sidecar(
-                        lab_id, node_id, source.vm_name if source else None
-                    )
-                if anchor and anchor.get("vm_name"):
-                    platform = str(anchor["platform"])
-                    vm_name = str(anchor["vm_name"])
-                    vm_id = int(anchor["vm_id"]) if anchor.get("vm_id") is not None else None
-                    workspace = str(anchor.get("workspace") or (source.workspace if source else "."))
-                    port = anchor.get("hypervisor_port")
-                    pid = anchor.get("hypervisor_pid")
-                    if port is not None and launcher.vm_running_state(vm_name, port, pid) is not False:
-                        raise DynamipsSnapshotError("The Dynamips node must be stopped before capturing a snapshot.")
-                elif source is not None:
-                    platform, vm_name, vm_id = source.platform, source.vm_name, source.vm_id
-                    workspace = source.workspace
-                    if (
-                        source.hypervisor_port is not None
-                        and launcher.vm_running_state(vm_name, source.hypervisor_port, source.hypervisor_pid) is not False
-                    ):
-                        raise DynamipsSnapshotError("The Dynamips node must be stopped before capturing a snapshot.")
-                else:
-                    if runtime and launcher.quota_liveness(runtime) is not False:
-                        raise DynamipsSnapshotError("The Dynamips node must be stopped before capturing a snapshot.")
-                    platform = DynamipsLauncher._resolve_platform(self._dynamips_template_for_node(node))
-                    vm_name = DynamipsLauncher._vm_name(lab_id, node_id)
-                    vm_id = None
-                    workspace = "."
-                reconciled = DynamipsSource(
-                    workspace=workspace,
-                    platform=platform,
-                    vm_name=vm_name,
-                    vm_id=vm_id,
-                    hypervisor_port=int(anchor.get("hypervisor_port")) if anchor and anchor.get("hypervisor_port") else source.hypervisor_port if source else None,
-                    hypervisor_pid=int(anchor.get("hypervisor_pid")) if anchor and anchor.get("hypervisor_pid") else source.hypervisor_pid if source else None,
-                )
-                if source != reconciled:
-                    DynamipsSnapshotStore.publish_source(work_dir, reconciled)
-                DynamipsSnapshotStore.capture(
-                    work_dir,
-                    vm_root=dynamips_mod._DYNAMIPS_VM_ROOT,
-                    platform=platform,
-                    vm_name=vm_name,
-                    vm_id=vm_id,
-                )
-            except (DynamipsError, DynamipsSnapshotError) as exc:
-                raise NodeRuntimeError(str(exc)) from exc
+        try:
+            self.capture_nvram_recovery_point(lab_data, node_id)
+        except NvramRecoveryError as exc:
+            raise NodeRuntimeError(str(exc)) from exc
 
     def open_config_snapshot(self, lab_data: dict[str, Any], node_id: int) -> tuple[BinaryIO, str]:
         """Open a node's NVRAM snapshot for streaming; returns (handle, filename)."""
-        from app.services.runtime.dynamips_snapshot import (
-            DynamipsSnapshotError,
-            DynamipsSnapshotStore,
-        )
-
         node = self._node_data(lab_data, node_id)
         node_type = node.get("type")
         if node_type in ("iol", "iou"):
@@ -2299,12 +2231,333 @@ class NodeRuntimeService:
             with self._cluster_errors():
                 handle = self._cluster().open_config_snapshot(lab_data, entry)
             return handle, f"node-{node_id}-dynamips-snapshot.tar"
+        try:
+            with self._node_lifecycle_lock(lab_id, node_id):
+                handle = self._local_nvram_engine(lab_data, node_id).open_legacy_active()
+        except NvramRecoveryError as exc:
+            if exc.code in ("point_not_found", "invalid_archive"):
+                raise NodeRuntimeError(
+                    "No valid Dynamips snapshot is available. Capture a snapshot while the node is stopped."
+                ) from exc
+            raise NodeRuntimeError(str(exc)) from exc
+        return handle, f"node-{node_id}-dynamips-snapshot.tar"
+
+    # -- NVRAM recovery point history (#796) ----------------------------
+
+    @staticmethod
+    def _lab_revision(lab_data: dict[str, Any]) -> int:
+        """Machine-owned optimistic-concurrency revision (``meta.revision``, #245)."""
+        meta = lab_data.get("meta")
+        if not isinstance(meta, dict):
+            return 0
+        try:
+            return int(meta.get("revision") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def capture_nvram_recovery_point(
+        self, lab_data: dict[str, Any], node_id: int, label: str | None = None
+    ) -> dict[str, Any]:
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                return self._cluster().nvram_recovery_operation(
+                    lab_data, entry, "capture", label=label
+                )
         with self._node_lifecycle_lock(lab_id, node_id):
-            try:
-                handle = DynamipsSnapshotStore.open_snapshot(self._work_dir(lab_id, node_id))
-            except DynamipsSnapshotError as exc:
-                raise NodeRuntimeError(str(exc)) from exc
-            return handle, f"node-{node_id}-dynamips-snapshot.tar"
+            engine = self._local_nvram_engine(
+                lab_data, node_id, require_stopped=True, write_source=True
+            )
+            return engine.capture(label)
+
+    def list_nvram_recovery_points(self, lab_data: dict[str, Any], node_id: int) -> list[dict[str, Any]]:
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                result = self._cluster().nvram_recovery_operation(lab_data, entry, "list")
+            return result["points"]
+        with self._node_lifecycle_lock(lab_id, node_id):
+            return self._local_nvram_engine(lab_data, node_id).list()
+
+    def open_nvram_recovery_point(
+        self, lab_data: dict[str, Any], node_id: int, name: str
+    ) -> tuple[BinaryIO, str]:
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            # The agent spools the bounded stream before answering, so the
+            # lock is released before the caller reads a single byte.
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                return self._cluster().open_nvram_recovery_point(lab_data, entry, name)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            opened = self._local_nvram_engine(lab_data, node_id).open(name)
+        # Engine opens return the verified point wrapper; hand the caller the
+        # raw archive stream they own and close.
+        return getattr(opened, "handle", opened), f"node-{node_id}-nvram-recovery-{name}"
+
+    def delete_nvram_recovery_point(self, lab_data: dict[str, Any], node_id: int, name: str) -> None:
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                self._cluster().nvram_recovery_operation(lab_data, entry, "delete", name=name)
+            return
+        with self._node_lifecycle_lock(lab_id, node_id):
+            self._local_nvram_engine(lab_data, node_id).delete(name)
+
+    def compare_nvram_recovery_points(
+        self, lab_data: dict[str, Any], node_id: int, left: str, right: str
+    ) -> dict[str, Any]:
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                return self._cluster().nvram_recovery_operation(
+                    lab_data, entry, "compare", left=left, right=right
+                )
+        with self._node_lifecycle_lock(lab_id, node_id):
+            return self._local_nvram_engine(lab_data, node_id).compare(left, right)
+
+    def review_nvram_recovery_restore(
+        self, lab_data: dict[str, Any], node_id: int, name: str, acknowledge_mismatch: bool = False
+    ) -> dict[str, Any]:
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                return self._cluster().nvram_recovery_operation(
+                    lab_data, entry, "review", name=name,
+                    acknowledge_mismatch=acknowledge_mismatch,
+                )
+        with self._node_lifecycle_lock(lab_id, node_id):
+            engine = self._local_nvram_engine(lab_data, node_id, require_stopped=True)
+            return engine.review(name, acknowledge_mismatch=acknowledge_mismatch)
+
+    def restore_nvram_recovery_point(
+        self,
+        lab_data: dict[str, Any],
+        node_id: int,
+        name: str,
+        review_digest: str,
+        acknowledge_mismatch: bool = False,
+    ) -> dict[str, Any]:
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                return self._cluster().nvram_recovery_operation(
+                    lab_data, entry, "restore", name=name, review_digest=review_digest,
+                    acknowledge_mismatch=acknowledge_mismatch,
+                )
+        with self._node_lifecycle_lock(lab_id, node_id):
+            engine = self._local_nvram_engine(lab_data, node_id, require_stopped=True)
+            return engine.restore(
+                name, review_digest, acknowledge_mismatch=acknowledge_mismatch
+            )
+
+    def _local_nvram_engine(
+        self,
+        lab_data: dict[str, Any],
+        node_id: int,
+        require_stopped: bool = False,
+        write_source: bool = False,
+    ) -> "NvramRecoveryEngine":
+        """Build the local NVRAM recovery engine for one node.
+
+        Resolves the runtime record and reconciles the launch source,
+        refusing running/incomplete state before any mutation when
+        ``require_stopped``. ``write_source`` publishes the reconciled
+        source marker (capture only); every other operation reconciles
+        read-only.
+        """
+        from app.services.node_nvram_recovery import NvramRecoveryEngine
+
+        lab_id = self._lab_id(lab_data)
+        node = {**self._node_data(lab_data, node_id), "id": node_id}
+        # Raw nodes may predate templates; the node type is the stable fallback identity.
+        if not str(node.get("template") or "").strip():
+            node["template"] = str(node.get("type") or "").strip() or "default"
+        work_dir = self._work_dir(lab_id, node_id)
+        runtime = self._runtime_record(
+            lab_id, node_id, include_stopped=True, require_valid=True
+        )
+        node_type = node.get("type")
+        if node_type in ("iol", "iou"):
+            adapter = self._iol_nvram_adapter(work_dir, runtime, require_stopped, write_source)
+        elif node_type == "dynamips":
+            adapter = self._dynamips_nvram_adapter(
+                lab_id, node_id, work_dir, node, runtime, require_stopped, write_source
+            )
+        else:
+            raise NvramRecoveryError(
+                "unsupported",
+                "NVRAM recovery points are available only for IOL/IOU or Dynamips nodes.",
+                status=422,
+            )
+        return NvramRecoveryEngine(
+            work_dir,
+            lab_id,
+            node,
+            adapter,
+            lab_revision=self._lab_revision(lab_data),
+        )
+
+    def _iol_nvram_adapter(
+        self,
+        work_dir: Path,
+        runtime: dict[str, Any] | None,
+        require_stopped: bool,
+        write_source: bool,
+    ) -> "IolNvramAdapter":
+        from app.services.runtime.iol import IolError, IolLauncher
+        from app.services.runtime.iol_nvram_adapter import IolNvramAdapter
+
+        if require_stopped and runtime and runtime.get("lab_cleanup_pending"):
+            raise NvramRecoveryError(
+                "lab_cleanup_pending",
+                "Retry the pending lab deletion before capturing this node.",
+                status=409,
+            )
+        if require_stopped and runtime and runtime.get("iol_start_incomplete"):
+            raise NvramRecoveryError(
+                "iol_start_incomplete",
+                "A previous IOL launch did not complete. Stop the node to confirm "
+                "cleanup before capturing a snapshot.",
+                status=409,
+            )
+        if require_stopped and runtime and self._iol_pid_running(
+            runtime.get("pid"), runtime.get("pid_create_time")
+        ):
+            raise NvramRecoveryError(
+                "node_running",
+                "The IOL node must be stopped before capturing a snapshot.",
+                status=409,
+            )
+        try:
+            if (
+                runtime
+                and runtime.get("kind") == "iol"
+                and runtime.get("work_dir") is not None
+            ):
+                if write_source:
+                    source, _ = IolLauncher.publish_runtime_source(work_dir, runtime)
+                else:
+                    source = IolLauncher.runtime_source(work_dir, runtime)
+            else:
+                source = IolLauncher.read_source(work_dir)
+        except IolError as exc:
+            raise NvramRecoveryError("source_unavailable", str(exc)) from exc
+        if require_stopped and self._iol_pid_running(source.pid, source.pid_create_time):
+            raise NvramRecoveryError(
+                "node_running",
+                "The IOL node must be stopped before capturing a snapshot.",
+                status=409,
+            )
+        return IolNvramAdapter(work_dir, source)
+
+    def _iol_pid_running(self, pid: int | None, pid_create_time: float | None) -> bool:
+        if not pid:
+            return False
+        # Verification failures (NodeRuntimeError/psutil.Error) propagate
+        # unchanged; only a confirmed live process means "running".
+        return self._cleanup_process(pid, pid_create_time) is not None
+
+    def _dynamips_nvram_adapter(
+        self,
+        lab_id: str,
+        node_id: int,
+        work_dir: Path,
+        node: dict[str, Any],
+        runtime: dict[str, Any] | None,
+        require_stopped: bool,
+        write_source: bool,
+    ) -> "DynamipsNvramAdapter":
+        """Resolve (and optionally publish) the Dynamips launch source."""
+        from app.services.runtime import dynamips as dynamips_mod
+        from app.services.runtime.dynamips import DynamipsError, DynamipsLauncher
+        from app.services.runtime.dynamips_snapshot import (
+            DynamipsSnapshotError,
+            DynamipsSnapshotStore,
+            DynamipsSource,
+        )
+        from app.services.runtime.dynamips_nvram_adapter import DynamipsNvramAdapter
+
+        launcher = DynamipsLauncher.instance()
+        try:
+            source = DynamipsSnapshotStore.read_source(work_dir)
+            if runtime and runtime.get("vm_name"):
+                anchor = runtime
+            else:
+                anchor = self._dynamips_sidecar(
+                    lab_id, node_id, source.vm_name if source else None
+                )
+            if anchor and anchor.get("vm_name"):
+                platform = str(anchor["platform"])
+                vm_name = str(anchor["vm_name"])
+                vm_id = int(anchor["vm_id"]) if anchor.get("vm_id") is not None else None
+                workspace = str(anchor.get("workspace") or (source.workspace if source else "."))
+                port = anchor.get("hypervisor_port")
+                pid = anchor.get("hypervisor_pid")
+                if (
+                    require_stopped
+                    and port is not None
+                    and launcher.vm_running_state(vm_name, port, pid) is not False
+                ):
+                    raise NvramRecoveryError(
+                        "node_running",
+                        "The Dynamips node must be stopped before capturing a snapshot.",
+                        status=409,
+                    )
+            elif source is not None:
+                platform, vm_name, vm_id = source.platform, source.vm_name, source.vm_id
+                workspace = source.workspace
+                if (
+                    require_stopped
+                    and source.hypervisor_port is not None
+                    and launcher.vm_running_state(
+                        vm_name, source.hypervisor_port, source.hypervisor_pid
+                    )
+                    is not False
+                ):
+                    raise NvramRecoveryError(
+                        "node_running",
+                        "The Dynamips node must be stopped before capturing a snapshot.",
+                        status=409,
+                    )
+            else:
+                if (
+                    require_stopped
+                    and runtime
+                    and launcher.quota_liveness(runtime) is not False
+                ):
+                    raise NvramRecoveryError(
+                        "node_running",
+                        "The Dynamips node must be stopped before capturing a snapshot.",
+                        status=409,
+                    )
+                platform = DynamipsLauncher._resolve_platform(
+                    self._dynamips_template_for_node(node)
+                )
+                vm_name = DynamipsLauncher._vm_name(lab_id, node_id)
+                vm_id = None
+                workspace = "."
+            reconciled = DynamipsSource(
+                workspace=workspace,
+                platform=platform,
+                vm_name=vm_name,
+                vm_id=vm_id,
+                hypervisor_port=int(anchor.get("hypervisor_port")) if anchor and anchor.get("hypervisor_port") else source.hypervisor_port if source else None,
+                hypervisor_pid=int(anchor.get("hypervisor_pid")) if anchor and anchor.get("hypervisor_pid") else source.hypervisor_pid if source else None,
+            )
+            if write_source and source != reconciled:
+                DynamipsSnapshotStore.publish_source(work_dir, reconciled)
+        except (DynamipsError, DynamipsSnapshotError) as exc:
+            raise NvramRecoveryError("source_unavailable", str(exc)) from exc
+        return DynamipsNvramAdapter(
+            work_dir, dynamips_mod._DYNAMIPS_VM_ROOT, reconciled
+        )
 
     # -- node configuration backups (#428) ------------------------------
 
@@ -2320,6 +2573,18 @@ class NodeRuntimeService:
             template_type = "iol"
         caps = capabilities_map.get((template_type, template_key), ConfigCapabilities())
         return caps.as_dict()
+
+    def _config_backup_node(self, lab_data: dict[str, Any], node_id: int) -> dict[str, Any]:
+        """The node for a config-backup operation, refusing unsupported types."""
+        node = self._node_data(lab_data, node_id)
+        if str(node.get("type") or "") != "qemu":
+            raise ConfigBackupError(
+                "config_backup_unsupported",
+                "Configuration backups are not supported for this node type: "
+                "its configuration does not live on a disk the platform can read.",
+                status=422,
+            )
+        return node
 
     def _config_backup_recipe(self, node: dict[str, Any]) -> "ConfigBackupRecipe | None":
         """The recipe the node's CURRENT template declares, or ``None``.
@@ -2358,14 +2623,7 @@ class NodeRuntimeService:
                 key: result[key] for key in keys if isinstance(result, dict) and key in result
             }
         with self._node_lifecycle_lock(lab_id, node_id):
-            node = self._node_data(lab_data, node_id)
-            if str(node.get("type") or "") != "qemu":
-                raise ConfigBackupError(
-                    "config_backup_unsupported",
-                    "Configuration backups are not supported for this node type: "
-                    "its configuration does not live on a disk the platform can read.",
-                    status=422,
-                )
+            node = self._config_backup_node(lab_data, node_id)
             recipe = self._config_backup_recipe(node)
             if recipe is None:
                 raise ConfigBackupError(
@@ -2395,14 +2653,7 @@ class NodeRuntimeService:
         if entry is not None:
             with self._cluster_errors():
                 return self._cluster().query("config_backups", entry, lab=lab_data)
-        node = self._node_data(lab_data, node_id)
-        if str(node.get("type") or "") != "qemu":
-            raise ConfigBackupError(
-                "config_backup_unsupported",
-                "Configuration backups are not supported for this node type: "
-                "its configuration does not live on a disk the platform can read.",
-                status=422,
-            )
+        node = self._config_backup_node(lab_data, node_id)
         return list_config_backup_archives(self._work_dir(lab_id, node_id))
 
     def open_config_backup(self, lab_data: dict[str, Any], node_id: int, name: str) -> BinaryIO:
@@ -2413,15 +2664,321 @@ class NodeRuntimeService:
             with self._cluster_errors():
                 return self._cluster().open_config_backup(lab_data, entry, name)
         with self._node_lifecycle_lock(lab_id, node_id):
-            node = self._node_data(lab_data, node_id)
-            if str(node.get("type") or "") != "qemu":
+            self._config_backup_node(lab_data, node_id)
+            return open_config_backup_archive(self._work_dir(lab_id, node_id), name)
+
+    def diff_config_backups(
+        self,
+        lab_data: dict[str, Any],
+        node_id: int,
+        left_archive: str,
+        right_archive: str | None = None,
+    ) -> dict[str, Any]:
+        """Compare a verified backup archive against a second source (#767).
+
+        With ``right_archive``, both sides are published archives — each is
+        read with the strict verified loader and compared as-is. Without it,
+        the right side is the node's own disk, read with a read-only
+        guestfish session on its stopped effective disk; no archive is
+        written. A running node is refused before anything touches its disk.
+
+        A node owned by another compute host routes the whole comparison to
+        that host — both archive/archive and archive/disk — before anything
+        local is read (#767, task 5).
+        """
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._cluster_errors():
+                return self._cluster().query(
+                    "config_backup_diff", entry,
+                    left_archive=left_archive, right_archive=right_archive,
+                )
+        node = self._config_backup_node(lab_data, node_id)
+        work_dir = self._work_dir(lab_id, node_id)
+        left = verified_backup_source(read_config_backup_archive(work_dir, left_archive))
+        if right_archive is not None:
+            right = verified_backup_source(
+                read_config_backup_archive(work_dir, right_archive)
+            )
+            return diff_sources(left, right)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            if self.is_node_running(lab_id, node_id):
+                raise ConfigBackupError(
+                    "node_running",
+                    "Stop the node before comparing its disk against a backup.",
+                    status=409,
+                )
+            recipe = self._config_backup_recipe(node)
+            if recipe is None:
                 raise ConfigBackupError(
                     "config_backup_unsupported",
-                    "Configuration backups are not supported for this node type: "
-                    "its configuration does not live on a disk the platform can read.",
+                    f"Template {node.get('template') or '<none>'} declares no "
+                    "config_backup recipe, so the node's persisted configuration "
+                    "cannot be compared.",
                     status=422,
                 )
-            return open_config_backup_archive(self._work_dir(lab_id, node_id), name)
+            right = ConfigDiffEngine().disk_source(node, work_dir, recipe)
+            return diff_sources(left, right)
+
+    def _locked_restore_review(
+        self,
+        lab_id: str,
+        node_id: int,
+        node: dict[str, Any],
+        work_dir: Path,
+        archive_name: str,
+        acknowledge_mismatch: bool,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Recompute the current restore review for ``archive_name``.
+
+        The caller must hold the node's lifecycle lock: a running node is
+        refused before anything touches its disk, QEMU-type and recipe
+        resolution mirror capture, and the node must resolve to exactly one
+        attached effective disk (``multi_disk_unsupported`` otherwise). The
+        archive is read with the strict verified loader and the stopped disk
+        with a read-only guestfish session. Returns ``(archive, review)``.
+        """
+        if self.is_node_running(lab_id, node_id):
+            raise ConfigBackupError(
+                "node_running",
+                "Stop the node before reviewing or restoring a configuration backup.",
+                status=409,
+            )
+        recipe = self._config_backup_recipe(node)
+        if recipe is None:
+            raise ConfigBackupError(
+                "config_backup_unsupported",
+                f"Template {node.get('template') or '<none>'} declares no "
+                "config_backup recipe, so the node's persisted configuration "
+                "cannot be restored.",
+                status=422,
+            )
+        archive = read_config_backup_archive(work_dir, archive_name)
+        resolve_single_effective_disk(node, work_dir)
+        current = ConfigDiffEngine().disk_source(node, work_dir, recipe)
+        return archive, build_restore_review(
+            current, archive, node, recipe, lab_id, acknowledge_mismatch
+        )
+
+    def review_config_backup_restore(
+        self,
+        lab_data: dict[str, Any],
+        node_id: int,
+        archive_name: str,
+        acknowledge_mismatch: bool = False,
+    ) -> dict[str, Any]:
+        """Preview exactly what restoring ``archive_name`` would change (#767).
+
+        The result is a preview: nothing is written to the guest, no archive
+        is published and nothing is restored. A node owned by another compute
+        host routes the whole preview there, before any local archive or disk
+        is read, and the agent's typed refusal keeps its reason and status
+        (#767, task 11).
+        """
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            from app.services.cluster.protocol import ClusterError
+
+            try:
+                return self._cluster().query(
+                    "config_backup_restore_review", entry,
+                    archive_name=archive_name, acknowledge_mismatch=acknowledge_mismatch,
+                )
+            except ClusterError as exc:
+                # The agent's typed refusal answers like a local one.
+                raise ConfigBackupError(exc.reason, exc.message, status=exc.status) from exc
+        node = self._config_backup_node(lab_data, node_id)
+        work_dir = self._work_dir(lab_id, node_id)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            _, review = self._locked_restore_review(
+                lab_id, node_id, node, work_dir, archive_name, acknowledge_mismatch
+            )
+        return review
+
+    # -- configuration restore execution (#767, task 10) -------------------
+
+    _REVIEW_DIGEST_RE = re.compile(r"[0-9a-fA-F]{64}")
+
+    @classmethod
+    def _require_review_digest(cls, review_digest: Any) -> str:
+        """A restore must name one executable review digest (422 otherwise)."""
+        if not isinstance(review_digest, str) or not cls._REVIEW_DIGEST_RE.fullmatch(
+            review_digest
+        ):
+            raise ConfigBackupError(
+                "review_required",
+                "Restoring needs a valid review_digest from a current restore "
+                "review; request the review first.",
+                status=422,
+            )
+        return review_digest.lower()
+
+    def restore_config_backup(
+        self,
+        lab_data: dict[str, Any],
+        node_id: int,
+        archive_name: str,
+        review_digest: str,
+        acknowledge_mismatch: bool = False,
+        engine: Any = None,
+        publisher: Any = None,
+    ) -> dict[str, Any]:
+        """Restore a reviewed configuration archive into the stopped node (#767).
+
+        A node owned by another compute host routes the whole restore to that
+        host as a ``config_restore`` operation, before anything local is read;
+        only the metadata/digest/count/outcome fields of the result come back
+        and a refusal keeps its typed reason and HTTP status (#767, task 11).
+        Locally, the supplied ``review_digest`` is checked
+        against a review recomputed under the node's lifecycle lock: a missing or
+        invalid digest is ``review_required`` (422), a digest that no longer
+        matches is ``stale_review`` (409), and an unacknowledged identity
+        mismatch stays ``mismatch_ack_required`` (409); running, recipe,
+        type and disk refusals mirror the preview. A review with nothing to
+        write is an idempotent ``unchanged`` outcome: no stage, no publish.
+
+        Otherwise the archive is staged through :class:`ConfigRestoreEngine`
+        for the node's actual #701 target — a managed layout's ``<disk-id>.qcow2``
+        data file, else the overlay path the node would start with; the base
+        image is only ever the creation backing of a not-yet-existing
+        overlay, never the target. Publication goes through the Task 7
+        publisher, whose confirmation callback recomputes the review digest
+        and the resolved target under the same publication lock after
+        journal convergence, so no start or disk mutation can change the
+        reviewed disk between the final check and the rename. The stage is
+        cleaned up on every pre-publication failure and on a failed
+        publication; ``restored_cleanup_pending`` is an explicit successful
+        published outcome. The result carries archive name and manifest
+        digest, review digest, action counts and per-file provenance
+        metadata only — never payload or diff text.
+        """
+        from app.services.node_config_restore import ConfigRestoreEngine
+        from app.services.node_disk_ops import DiskOpError, NodeDiskOperations
+        from app.services.node_config_backup import _resolve_node_image
+
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            from app.services.cluster.protocol import ClusterError
+
+            try:
+                with self._node_lifecycle_lock(lab_id, node_id):
+                    result = self._cluster().run_operation(
+                        "config_restore", lab_data, entry,
+                        archive_name=archive_name, review_digest=review_digest,
+                        acknowledge_mismatch=acknowledge_mismatch,
+                    )
+            except ClusterError as exc:
+                # The operation record carried the agent's typed refusal
+                # (#767): answer exactly like a local restore would.
+                raise ConfigBackupError(exc.reason, exc.message, status=exc.status) from exc
+            keys = ("archive", "review_digest", "counts", "files", "target", "outcome")
+            return {
+                key: result[key] for key in keys if isinstance(result, dict) and key in result
+            }
+        node = self._config_backup_node(lab_data, node_id)
+        work_dir = self._work_dir(lab_id, node_id)
+        digest = self._require_review_digest(review_digest)
+        engine = engine or ConfigRestoreEngine()
+        publisher = publisher or NodeDiskOperations(self)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            archive, review = self._locked_restore_review(
+                lab_id, node_id, node, work_dir, archive_name, acknowledge_mismatch
+            )
+            if not review["executable"]:
+                raise ConfigBackupError(
+                    "mismatch_ack_required",
+                    "The archive and the node no longer match; acknowledge the "
+                    "mismatch in a fresh review before restoring.",
+                    status=409,
+                )
+            if review["review_digest"] != digest:
+                raise ConfigBackupError(
+                    "stale_review",
+                    "The node's configuration changed since the review; request "
+                    "a fresh restore review and retry with its digest.",
+                    status=409,
+                )
+            actions = [
+                entry
+                for entry in review["files"]
+                if entry["action"] in ("create", "replace")
+            ]
+            identity = {
+                "archive": {
+                    "name": archive.name,
+                    "manifest_sha256": archive.manifest_sha256,
+                },
+                "review_digest": review["review_digest"],
+                "counts": review["counts"],
+            }
+            if not actions:
+                # Nothing to write: no clone, no publish, idempotent.
+                return {**identity, "files": [], "outcome": "unchanged"}
+            # The stage is built for the #701 publication target — the data
+            # file a managed layout's link points at, or the overlay path a
+            # legacy node would start with — never the Task 6 effective
+            # base image and never a presentation symlink.
+            target = publisher._resolve_restore_target(node, work_dir)
+            base_image = _resolve_node_image(node)
+            staged = engine.stage(work_dir, target, base_image, archive, review)
+
+        def confirm(resolved_target: Path) -> None:
+            # Runs under the publisher's lifecycle lock, after its journal
+            # convergence, running check and target resolution, before any
+            # rename: the same review must still digest identically against
+            # the same target, so nothing reviewed can have moved.
+            if Path(resolved_target) != Path(staged.target):
+                raise DiskOpError(
+                    409,
+                    "The node's disk changed since the restore was reviewed; "
+                    "request a fresh restore review.",
+                    reason="stale_review",
+                )
+            _, current_review = self._locked_restore_review(
+                lab_id, node_id, node, work_dir, archive_name, acknowledge_mismatch
+            )
+            if (
+                not current_review["executable"]
+                or current_review["review_digest"] != digest
+            ):
+                raise DiskOpError(
+                    409,
+                    "The node's configuration changed since the restore was "
+                    "reviewed; request a fresh restore review.",
+                    reason="stale_review",
+                )
+
+        try:
+            publication = publisher.publish_config_restore(
+                lab_data, node_id, staged.stage, confirm=confirm
+            )
+        except BaseException:
+            staged.cleanup()
+            raise
+        files = [
+            {
+                "path": entry.path,
+                "action": next(
+                    item["action"]
+                    for item in actions
+                    if item["path"] == entry.path
+                ),
+                "fs": entry.fs,
+                "disk_path": entry.disk_path,
+                "sha256": archive.files[entry.path].sha256,
+                "bytes": archive.files[entry.path].size,
+            }
+            for entry in staged.files
+        ]
+        return {
+            **identity,
+            "files": files,
+            "target": publication.get("target"),
+            "outcome": publication["outcome"],
+        }
 
     def _ensure_iol_capture_stopped(
         self, pid: int | None, expected_create_time: float | None
@@ -2448,6 +3005,10 @@ class NodeRuntimeService:
                     })
             except OSError:
                 pass
+        # One payload-free entry per versioned recovery point; enumeration
+        # never consults the active pointer, so corrupt pointers cannot hide
+        # history from wipe/purge accounting (#796, task 13).
+        artifacts.extend(NvramRecoveryStore(work_dir).artifact_summaries())
         for summary in list_config_backup_archives(work_dir):
             artifacts.append({"kind": "config-backup", **summary})
         return artifacts
@@ -2465,6 +3026,7 @@ class NodeRuntimeService:
         purged = cls._local_config_artifacts(work_dir)
         cls._remove_work_path(work_dir / "iol-snapshot.tar")
         cls._remove_work_path(work_dir / "dynamips-snapshot.tar")
+        cls._remove_work_path(work_dir / "nvram-recovery")
         cls._remove_work_path(work_dir / "config-backups")
         try:
             work_dir.rmdir()
@@ -2486,17 +3048,25 @@ class NodeRuntimeService:
             cls._remove_work_path(work_dir)
             return {"retained": [], "purged": purged}
         retained = cls._local_config_artifacts(work_dir)
-        if not retained:
-            cls._remove_work_path(work_dir)
-            return {"retained": [], "purged": []}
         keep_snapshots = {
             name
             for name in ("iol-snapshot.tar", "dynamips-snapshot.tar")
             if (work_dir / name).is_file() and not (work_dir / name).is_symlink()
         }
+        keep_recovery = (work_dir / "nvram-recovery").is_dir() and not (work_dir / "nvram-recovery").is_symlink()
+        if keep_recovery:
+            # The whole store root survives the wipe (every archive, the
+            # exact active pointer, and unknown files); only recognized
+            # private temporary files are swept (#796, task 13).
+            NvramRecoveryStore(work_dir).remove_temporary_files()
+        if not retained and not keep_recovery:
+            cls._remove_work_path(work_dir)
+            return {"retained": [], "purged": []}
         keep_backups = {item["name"] for item in retained if item["kind"] == "config-backup"}
         for entry in work_dir.iterdir():
             if entry.name in keep_snapshots:
+                continue
+            if keep_recovery and entry.name == "nvram-recovery":
                 continue
             if entry.name == "config-backups" and entry.is_dir() and not entry.is_symlink():
                 for child in entry.iterdir():
@@ -2679,6 +3249,44 @@ class NodeRuntimeService:
             # An unknown node may still be running; never treat it as stopped.
             return entry["state"] in ("running", "unknown", "reserved")
         return self._runtime_record(lab_id, node_id) is not None
+
+    def node_may_be_running(self, lab_id: str, node_id: int) -> bool:
+        """Whether this host's runtime record cannot prove the node stopped (#782).
+
+        Unlike ``is_node_running``, anything that cannot be verified counts as running.
+        """
+        try:
+            runtime = self._runtime_record(lab_id, node_id, include_stopped=True, require_valid=True)
+        except NodeRuntimeError:
+            return True
+        if not runtime:
+            return False
+        if runtime.get("kind") == "dynamips":
+            from app.services.runtime.dynamips import DynamipsLauncher
+
+            return DynamipsLauncher.instance().vm_running_state(
+                str(runtime.get("vm_name") or ""),
+                runtime.get("hypervisor_port"),
+                runtime.get("hypervisor_pid"),
+            ) is not False
+        if runtime.get("kind") != "docker":
+            return self._is_runtime_alive(runtime)
+        # ``_is_docker_running`` reads every failed inspect as stopped.
+        docker = self._resolve_binary("docker")
+        name = runtime.get("container_name")
+        if not docker or not name:
+            return True
+        try:
+            result = subprocess.run(
+                [docker, "--host", self.settings.DOCKER_HOST, "inspect", "-f", "{{.State.Running}}", name],
+                capture_output=True, text=True, timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return True
+        if not result.returncode:
+            return result.stdout.strip() != "false"
+        reason = result.stderr.lower()
+        return "no such object" not in reason and "no such container" not in reason
 
     def runtime_generation(self, lab_id: str, node_id: int) -> str | None:
         """Identity of the node's current runtime instance (#429).
@@ -4058,7 +4666,7 @@ class NodeRuntimeService:
                 "-drive", f"file={overlay},if=none,id=drive-sata-disk0,format=qcow2,cache=writeback",
                 "-device", "ide-hd,bus=ahci0.0,drive=drive-sata-disk0,id=drive-sata-disk0,bootindex=1",
             ]
-        if spec.bus == "ide":
+        if spec.bus == "hd":
             return ["-drive", f"file={overlay},if=ide,cache=writeback,format=qcow2"]
         if spec.bus == "virtio":
             return ["-drive", f"file={overlay},if=virtio,cache=writeback,format=qcow2"]
@@ -9891,6 +10499,13 @@ class NodeRuntimeService:
         disks: list[QemuDiskSpec],
         isos: list[Path],
     ) -> list[tuple[QemuDiskSpec, Path]]:
+        # #701 Lane 2 / #767: a mutating operation — disk layout or config
+        # restore — that crashed may have left a journal; converge it (files-
+        # only — the runtime never writes lab.json) before either legacy or
+        # managed disks are materialized.
+        from app.services.node_disk_ops import recover_disks_journal
+
+        recover_disks_journal(work_dir)
         # #701: a managed layout is authoritative; image media only supplies the ISOs.
         layout = disk_layout_from_extras(node)
         if layout is not None:
@@ -9923,14 +10538,10 @@ class NodeRuntimeService:
         resolved backing file, or blank when it has none — with a presentation
         symlink at the name its slot's argv has always used. An ISO-only managed
         node gets no implicit blank disk (called-out difference from legacy).
-        Nothing is touched before the whole layout validated.
+        Nothing is touched before the whole layout validated. The work-dir
+        journal is already converged by the common ``_ensure_qemu_overlays``
+        entry, before any disk is materialized.
         """
-        # #701 Lane 2: a mutating operation that crashed after its metadata
-        # write may have left destructive cleanup in the journal; converge it
-        # (files-only — the runtime never writes lab.json) before planning.
-        from app.services.node_disk_ops import recover_disks_journal
-
-        recover_disks_journal(work_dir)
         plan = plan_disks_from_layout(layout, work_dir, self.settings.IMAGES_DIR)
         for disk in plan:
             if disk.file_path.is_symlink() or (disk.file_path.exists() and not disk.file_path.is_file()):
@@ -10049,9 +10660,9 @@ class NodeRuntimeService:
                 f"Refusing to start the node on image {node.get('image')}: its existing disk "
                 f"overlay {legacy.name} {reason}. Wipe the node or move the overlay away first."
             )
-        bus = _qemu_boot_bus(node)
+        bus = _qemu_disk_bus_setting(node)
         planned = next(spec for spec, overlay_name in plan if overlay_name == target)
-        if planned.bus != _QEMU_DISK_BUS_TO_SPEC[bus][0]:
+        if bus != "auto" and planned.bus != _QEMU_DISK_BUS_TO_SPEC[bus]:
             raise NodeRuntimeError(
                 f"Refusing to start the node on image {node.get('image')}: another disk of the image "
                 f"holds the slot its boot disk needs on the {bus} bus. Change Disk bus or wipe the node."

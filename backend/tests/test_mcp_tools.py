@@ -88,7 +88,7 @@ async def test_scope_filters_discovery_and_direct_tool_invocation(authored_labs)
     assert denied["isError"]
     assert content(denied)["code"] == 403
     listed = await mcp_tools.call_tool(request(), read, "opaque", "list_labs", {})
-    assert content(listed)["labs"] == [{"path": "/alice/class/routing.json", "name": "routing"}]
+    assert content(listed)["labs"] == [{"path": "/alice/class/routing.json", "name": "routing", "owner": "alice"}]
 
 
 @pytest.mark.asyncio
