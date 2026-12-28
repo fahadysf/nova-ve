@@ -10,6 +10,7 @@ import json
 import subprocess
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -427,6 +428,129 @@ async def test_delete_explicit_no_attachments_204(
 
     types = [t for _, t, _ in ws_recorder]
     assert "network_deleted" in types
+
+
+@pytest.mark.asyncio
+async def test_delete_node_retires_its_implicit_pair_and_keeps_other_networks(
+    patched_route_settings, auth_override, ws_recorder, monkeypatch,
+):
+    from app.services import host_net
+    from app.services.node_runtime_service import NodeRuntimeService
+
+    monkeypatch.setattr(NodeRuntimeService, "wipe_node", Mock())
+    bridge = host_net.bridge_name("lab", 9)
+    monkeypatch.setattr(host_net, "bridge_exists", lambda name: name == bridge)
+    host_net.bridge_fingerprint_write(bridge, "lab", 9)
+    bridge_del = Mock()
+    monkeypatch.setattr(host_net, "bridge_del", bridge_del)
+    lab = _seed_lab(
+        patched_route_settings.LABS_DIR,
+        nodes={"1": _node(1, 2), "2": _node(2, 2), "3": _node(3)},
+        networks={"9": _implicit_network(9), "5": _implicit_network(5), "6": _explicit_network(6)},
+        links=[
+            {"id": "lnk_009", "from": {"node_id": 1, "interface_index": 0}, "to": {"network_id": 9}},
+            {"id": "lnk_010", "from": {"network_id": 9}, "to": {"node_id": 2, "interface_index": 0}},
+            {"id": "lnk_001", "from": {"node_id": 2, "interface_index": 1}, "to": {"network_id": 5}},
+            {"id": "lnk_002", "from": {"node_id": 3, "interface_index": 0}, "to": {"network_id": 5}},
+            {"id": "lnk_003", "from": {"node_id": 1, "interface_index": 1}, "to": {"network_id": 6}},
+        ],
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        resp = await client.delete(f"/api/labs/{lab}/nodes/1")
+
+    assert resp.json()["code"] == 200, resp.text
+    saved = json.loads((patched_route_settings.LABS_DIR / lab).read_text())
+    assert set(saved["nodes"]) == {"2", "3"}
+    assert set(saved["networks"]) == {"5", "6"}
+    assert [link["id"] for link in saved["links"]] == ["lnk_001", "lnk_002"]
+    assert saved["meta"]["last_network_id"] == 9
+    assert saved["meta"]["last_link_id"] == 10
+    assert saved["meta"]["revision"] == resp.json()["revision"] == 1
+    bridge_del.assert_called_once_with(bridge)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_links", [False, True], ids=["empty", "missing-nodes"])
+async def test_delete_orphan_implicit_network(
+    patched_route_settings, auth_override, ws_recorder, monkeypatch, stale_links,
+):
+    from app.services import host_net
+
+    bridge = host_net.bridge_name("lab", 9)
+    monkeypatch.setattr(host_net, "bridge_exists", lambda name: name == bridge)
+    if stale_links:
+        host_net.bridge_fingerprint_write(bridge, "another-lab", 9)
+    else:
+        host_net.bridge_fingerprint_write(bridge, "lab", 9)
+    bridge_del = Mock()
+    monkeypatch.setattr(host_net, "bridge_del", bridge_del)
+    unrelated_link = {
+        "id": "lnk_001", "from": {"node_id": 3, "interface_index": 0}, "to": {"network_id": 5},
+    }
+    links = [unrelated_link]
+    if stale_links:
+        links.extend([
+            {"id": "lnk_009", "from": {"node_id": 1, "interface_index": 0}, "to": {"network_id": 9}},
+            {"id": "lnk_010", "from": {"network_id": 9}, "to": {"node_id": 2, "interface_index": 0}},
+        ])
+    lab = _seed_lab(
+        patched_route_settings.LABS_DIR,
+        nodes={"3": _node(3)},
+        networks={"9": _implicit_network(9), "5": _explicit_network(5)},
+        links=links,
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        resp = await client.delete(f"/api/labs/{lab}/networks/9")
+        missing = await client.delete(f"/api/labs/{lab}/networks/9")
+
+    assert resp.status_code == 200, resp.text
+    assert missing.status_code == 404, missing.text
+    saved = json.loads((patched_route_settings.LABS_DIR / lab).read_text())
+    assert set(saved["networks"]) == {"5"}
+    assert saved["links"] == [unrelated_link]
+    assert saved["meta"]["last_network_id"] == 9
+    if stale_links:
+        assert saved["meta"]["last_link_id"] == 10
+        bridge_del.assert_not_called()
+    else:
+        bridge_del.assert_called_once_with(bridge)
+    assert saved["meta"]["revision"] == resp.json()["revision"] == 1
+    assert [payload["network"]["id"] for _, event, payload in ws_recorder if event == "network_deleted"] == [9]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("peer", [
+    {"node_id": 1, "interface_index": 0},
+    {"network_id": 5},
+], ids=["live-node", "other-network"])
+async def test_delete_implicit_network_preserves_live_attachments(
+    patched_route_settings, auth_override, ws_recorder, monkeypatch, peer,
+):
+    from app.services import host_net
+
+    bridge_del = Mock()
+    monkeypatch.setattr(host_net, "bridge_del", bridge_del)
+    lab = _seed_lab(
+        patched_route_settings.LABS_DIR,
+        nodes={"1": _node(1)},
+        networks={"9": _implicit_network(9), "5": _explicit_network(5)},
+        links=[
+            {"id": "lnk_009", "from": {"node_id": 2, "interface_index": 0}, "to": {"network_id": 9}},
+            {"id": "lnk_010", "from": {"network_id": 9}, "to": peer},
+        ],
+    )
+    path = patched_route_settings.LABS_DIR / lab
+    before = path.read_bytes()
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        resp = await client.delete(f"/api/labs/{lab}/networks/9")
+
+    assert resp.status_code == 409, resp.text
+    assert path.read_bytes() == before
+    bridge_del.assert_not_called()
+    assert not any(event == "network_deleted" for _, event, _ in ws_recorder)
 
 
 @pytest.mark.asyncio
