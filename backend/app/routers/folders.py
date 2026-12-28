@@ -1,16 +1,21 @@
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.dependencies import get_current_user
+from app.dependencies import get_current_user, may_act_as_admin
 from app.models.lab import LabMeta
+from app.models.user import User
 from app.openapi import COMMON_RESPONSES
 from app.schemas.folder import FolderCreateRequest, FolderRenameRequest
+from app.schemas.lab import OwnerTransferRequest
 from app.schemas.user import UserRead
 from app.services.async_utils import notify_after_mutation, run_mutation, wait_for_mutation
 from app.services.cloud_inventory_service import SharedCloudReferenceError
@@ -18,8 +23,15 @@ from app.services.shared_network_service import assert_no_external_members_for_s
 from app.services.cluster.protocol import ClusterError
 from app.services.cluster.registry import cluster_registry
 from app.services.cluster.service import cluster_service
-from app.services.folder_service import FolderService, _normalize_folder_path, folder_mutation_lock
+from app.services.folder_service import (
+    FolderService,
+    _normalize_folder_path,
+    _safe_folder_path,
+    account_folder,
+    folder_mutation_lock,
+)
 from app.services.guacamole_db_service import forget_passwords_later
+from app.services.lab_relocation import follow_moved_labs, relocation_lab_id, require_labs_stopped
 from app.services.node_runtime_service import NodeRuntimeError
 from app.services import audit_service
 from app.services.lab_service import LabService, cleanup_folder_lab_runtime, read_folder_labs
@@ -367,8 +379,12 @@ async def _require_folder_mutation_ownership(
     current_user: UserRead, folder: str, descendants: list[LabMeta],
 ) -> None:
     """A folder mutation must not change a lab the caller could not remove."""
-    if current_user.role == "admin":
-        return
+    if current_user.role != "admin":
+        await _require_sole_ownership(current_user, folder, descendants)
+
+
+async def _require_sole_ownership(current_user: UserRead, folder: str, descendants: list[LabMeta]) -> None:
+    """Refuse unless every lab in the folder is registered to the caller."""
     if folder in {"", "Shared"} or any(lab.owner != current_user.username for lab in descendants):
         raise PermissionError("Access denied.")
 
@@ -377,6 +393,182 @@ async def _require_folder_mutation_ownership(
     contents = await asyncio.to_thread(FolderService.list_folder, folder, recursive=True)
     if any(lab["path"] not in owned_paths for lab in contents["labs"]):
         raise PermissionError("Access denied.")
+
+
+async def _find_account(db: AsyncSession, username: str) -> tuple[str, str] | None:
+    """``(username, configured folder)`` of an account, or ``None``."""
+    user = (await db.execute(select(User).where(User.username == username))).scalar_one_or_none()
+    # Copied: a rollback or a failed commit expires the row.
+    return (user.username, user.folder) if user is not None else None
+
+
+async def _require_folder_stopped(prefix: str, descendants: list[LabMeta]) -> list[tuple[str, dict | None]]:
+    """Read the labs under a folder that is about to move and refuse unless all are stopped."""
+    row_ids = {lab.filename: getattr(lab, "id", None) for lab in descendants}
+    folder_labs = await asyncio.to_thread(read_folder_labs, prefix, unique_ids=False)
+    await require_labs_stopped(
+        [(filename, data, row_ids.get(filename)) for filename, data in folder_labs]
+    )
+    return folder_labs
+
+
+async def _move_folder_locked(
+    db: AsyncSession,
+    old_prefix: str,
+    new_prefix: str,
+    descendants: list[LabMeta],
+    folder_labs: list[tuple[str, dict | None]],
+    *,
+    owner: str | None = None,
+) -> None:
+    """Move a folder, its rows (to ``owner`` when given) and its placements; the caller holds the folder lock."""
+    row_ids = {lab.filename: getattr(lab, "id", None) for lab in descendants}
+    moved = [
+        (lab_id, filename, f"{new_prefix}/{filename[len(old_prefix) + 1:]}")
+        for filename, data in folder_labs
+        if (lab_id := relocation_lab_id(data, row_ids.get(filename)))
+    ]
+    FolderService.rename_folder(old_prefix, new_prefix)
+    try:
+        for lab in descendants:
+            suffix = lab.filename[len(old_prefix) :].lstrip("/")
+            lab.filename = "/".join(part for part in [new_prefix, suffix] if part)
+            lab.path = f"/{lab.filename}"
+            if owner is not None:
+                lab.owner = owner
+        await db.commit()
+    except BaseException:
+        try:
+            FolderService.rename_folder(new_prefix, old_prefix)
+        finally:
+            await db.rollback()
+        raise
+    await follow_moved_labs(db, moved)
+
+
+# Declared before ``PUT /{folder_path:path}``, which would take it.
+@router.put(
+    "/_/{folder_path:path}/owner",
+    summary="Transfer a folder and its labs to another user",
+    description="The folder moves into the new owner's folder, except under Shared/. Every node must be stopped.",
+)
+async def transfer_folder_owner(
+    folder_path: str,
+    request: OwnerTransferRequest,
+    http_request: Request,
+    current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    is_admin = may_act_as_admin(http_request, current_user)
+
+    def refused(code: int, message: str) -> tuple[dict, None]:
+        return {"code": code, "status": "fail", "message": message}, None
+
+    async def transfer_and_commit(folder: str) -> tuple[dict, dict | None]:
+        """The response, and the audit detail when something changed."""
+        if not _safe_folder_path(folder, for_mutation=True).is_dir():
+            raise FileNotFoundError(f"Folder not found: {folder}")
+        rows = await LabService(db).list_labs()
+        descendants = [lab for lab in rows if lab.filename.startswith(f"{folder}/")]
+        if not is_admin:
+            if not descendants:
+                raise PermissionError("Only an admin can transfer a folder that has no registered labs.")
+            try:
+                await _require_sole_ownership(current_user, folder, descendants)
+            except PermissionError:
+                raise PermissionError(
+                    "Transferring other users' labs needs an admin account and, for a token, the admin scope."
+                ) from None
+        account = await _find_account(db, request.owner)
+        if account is None:
+            return refused(404, "User not found.")
+        owner, configured = account
+        previous = sorted({lab.owner for lab in descendants})
+        new_folder = folder
+        if not folder.startswith("Shared/") and previous != [owner]:
+            try:
+                home = account_folder(owner, configured)
+            except ValueError as exc:
+                return refused(409, f"{owner} has no folder to move this into: {exc}")
+            if folder != home and not folder.startswith(f"{home}/"):
+                new_folder = f"{home}/{folder.rsplit('/', 1)[-1]}"
+
+        response = {
+            "code": 200,
+            "status": "success",
+            "message": "Folder owner unchanged." if previous == [owner] else "Folder owner changed.",
+            "data": {
+                "old_path": f"/{folder}", "new_path": f"/{new_folder}",
+                "owner": owner, "labs": len(descendants),
+            },
+        }
+        if previous == [owner]:
+            return response, None
+        if new_folder != folder:
+            if new_folder.startswith(f"{folder}/"):
+                return refused(409, "A folder cannot be moved into itself.")
+            # The path would tell a user another account's folder.
+            taken = "The new owner's folder already has a folder with this name."
+            if _safe_folder_path(new_folder, for_mutation=True).exists():
+                return refused(409, f"/{new_folder} already exists." if is_admin else taken)
+            if any(lab.filename.startswith(f"{new_folder}/") for lab in rows):
+                return refused(409, f"Labs are still registered under /{new_folder}." if is_admin else taken)
+        folder_labs = await _require_folder_stopped(folder, descendants)
+        if new_folder != folder:
+            # Without its parent, the rename would fall back to copying the folder.
+            parent = _safe_folder_path(new_folder.rpartition("/")[0], for_mutation=True)
+            parent.mkdir(parents=True, exist_ok=True)
+            await _move_folder_locked(db, folder, new_folder, descendants, folder_labs, owner=owner)
+        else:
+            try:
+                for lab in descendants:
+                    lab.owner = owner
+                await db.commit()
+            except BaseException:
+                await db.rollback()
+                raise
+        return response, {
+            "from": previous, "to": owner, "path_from": f"/{folder}", "path_to": f"/{new_folder}",
+            "labs": len(descendants),
+        }
+
+    try:
+        folder = _normalize_folder_path(_scoped_folder_path(current_user, folder_path, treat_as_absolute=True))
+        if folder in {"", "Shared"}:
+            return {"code": 400, "status": "fail", "message": "The labs root and Shared cannot be transferred."}
+        # The path stays, so the sender could still start a lab charged to the new owner.
+        if not is_admin and folder.startswith("Shared/"):
+            return {"code": 403, "status": "fail", "message": "An admin must transfer a folder under Shared/."}
+        await cluster_service.require_state(db)
+        async with folder_mutation_lock():
+            (response, detail), cancelled = await wait_for_mutation(
+                asyncio.create_task(transfer_and_commit(folder))
+            )
+    except FileNotFoundError as e:
+        return {"code": 404, "status": "fail", "message": str(e)}
+    except (FileExistsError, NotADirectoryError) as e:
+        return {"code": 409, "status": "fail", "message": str(e)}
+    except ValueError as e:
+        return {"code": 400, "status": "fail", "message": str(e)}
+    except PermissionError as e:
+        return {"code": 403, "status": "fail", "message": str(e)}
+    except IntegrityError:
+        return {"code": 409, "status": "fail", "message": "The new owner's account is gone. Nothing was changed."}
+
+    if detail is not None:
+        await notify_after_mutation(
+            audit_service.record(
+                "folder.owner",
+                actor=current_user.username,
+                target_type="folder",
+                target_id=response["data"]["new_path"],
+                detail=detail,
+            ),
+            cancelled,
+        )
+    elif cancelled:
+        raise asyncio.CancelledError
+    return response
 
 
 @router.put("/{folder_path:path}")
@@ -394,23 +586,13 @@ async def rename_folder(
         await _require_folder_mutation_ownership(current_user, old_prefix, descendants)
         if current_user.role != "admin" and new_prefix == "Shared":
             raise PermissionError("Access denied.")
-        FolderService.rename_folder(old_prefix, new_prefix)
-        try:
-            for lab in descendants:
-                suffix = lab.filename[len(old_prefix) :].lstrip("/")
-                lab.filename = "/".join(part for part in [new_prefix, suffix] if part)
-                lab.path = f"/{lab.filename}"
-            await db.commit()
-        except BaseException:
-            try:
-                FolderService.rename_folder(new_prefix, old_prefix)
-            finally:
-                await db.rollback()
-            raise
+        folder_labs = await _require_folder_stopped(old_prefix, descendants)
+        await _move_folder_locked(db, old_prefix, new_prefix, descendants, folder_labs)
 
     try:
         old_prefix = _normalize_folder_path(_scoped_folder_path(current_user, folder_path, treat_as_absolute=True))
         new_prefix = _normalize_folder_path(_scoped_folder_path(current_user, request.path, treat_as_absolute=False))
+        await cluster_service.require_state(db)
         async with folder_mutation_lock():
             _, cancelled = await wait_for_mutation(asyncio.create_task(rename_and_commit(old_prefix, new_prefix)))
     except FileNotFoundError as e:
@@ -456,13 +638,26 @@ async def rename_folder(
     }
 
 
-@router.delete("/{folder_path:path}")
-async def delete_folder(
+#: ``(folder_prefix, descendant rows, read_folder_labs pairs)`` to a refusal, or ``None``.
+FolderDeletePrecondition = Callable[
+    [str, list[LabMeta], list[tuple[str, dict | None]]], Awaitable[dict | None]
+]
+
+
+async def delete_folder_guarded(
     folder_path: str,
-    current_user: UserRead = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    async def delete_and_commit(folder_prefix: str) -> list[tuple[str, dict | None]]:
+    current_user: UserRead,
+    db: AsyncSession,
+    precondition: FolderDeletePrecondition | None = None,
+) -> dict:
+    """The folder delete, with an optional last check (#782).
+
+    ``precondition`` runs under the same locks that cover the deletion, so what
+    it verified is what gets deleted. Returning a response refuses the delete
+    and nothing is changed. ``SharedCloudReferenceError`` is left to the caller,
+    which decides how much of it the requester may read.
+    """
+    async def delete_and_commit(folder_prefix: str) -> tuple[dict | None, list[tuple[str, dict | None]]]:
         descendants = [
             lab for lab in await LabService(db).list_labs()
             if lab.filename == folder_prefix or lab.filename.startswith(f"{folder_prefix}/")
@@ -496,6 +691,10 @@ async def delete_folder(
                     node_ids = {int(i) for i in nodes if str(i).isdecimal()}
                     node_ids |= cluster_registry.remote_node_ids(lab_id)
                     await exclusives.enter_async_context(cluster_service.exclusive(lab_id, node_ids))
+                if precondition is not None:
+                    refusal = await precondition(folder_prefix, descendants, folder_labs)
+                    if refusal is not None:
+                        return refusal, []
                 async with FolderService.delete_folder(folder_prefix):
                     # #556: stop each lab's nodes and drop its host state
                     # before the files go, the way deleting that lab does.
@@ -511,27 +710,14 @@ async def delete_folder(
         finally:
             if cluster_registry.dirty:
                 await cluster_service.flush(db)
-        return folder_labs
+        return None, folder_labs
 
     try:
         folder_prefix = _normalize_folder_path(_scoped_folder_path(current_user, folder_path, treat_as_absolute=True))
         async with folder_mutation_lock():
-            deleted_labs, cancelled = await wait_for_mutation(
+            (refusal, deleted_labs), cancelled = await wait_for_mutation(
                 asyncio.create_task(delete_and_commit(folder_prefix))
             )
-    except SharedCloudReferenceError as e:
-        if current_user.role != "admin":
-            return {
-                "code": 409,
-                "status": "fail",
-                "message": "Cannot delete: a shared network is used by another lab.",
-            }
-        return {
-            "code": 409,
-            "status": "fail",
-            "message": e.message,
-            "data": {"references": e.references},
-        }
     except ClusterError as e:
         return e.envelope()
     except NodeRuntimeError as e:
@@ -558,6 +744,10 @@ async def delete_folder(
             "status": "fail",
             "message": str(e),
         }
+    if refusal is not None:
+        if cancelled:
+            raise asyncio.CancelledError
+        return refusal
 
     # #556: forget what each deleted lab saved for its consoles, the way
     # deleting that lab does. The Guacamole clear is a background task, so a
@@ -591,3 +781,26 @@ async def delete_folder(
         "status": "success",
         "message": "Folder deleted successfully.",
     }
+
+
+@router.delete("/{folder_path:path}")
+async def delete_folder(
+    folder_path: str,
+    current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        return await delete_folder_guarded(folder_path, current_user, db)
+    except SharedCloudReferenceError as e:
+        if current_user.role != "admin":
+            return {
+                "code": 409,
+                "status": "fail",
+                "message": "Cannot delete: a shared network is used by another lab.",
+            }
+        return {
+            "code": 409,
+            "status": "fail",
+            "message": e.message,
+            "data": {"references": e.references},
+        }

@@ -28,8 +28,10 @@ non-destructive steps land before the metadata, destructive ones after it, so
 a node is bootable at every point of the sequence — the argv follows
 ``extras.disks``, which changes only between the two. Recovery converges from
 whatever phase the journal names; :func:`recover_disks_journal` is also called
-from the managed start path, files-only, so a node left mid-operation still
-boots.
+from the common QEMU start path, files-only, so a node left mid-operation
+still boots. A configuration restore (#767) journals the same way with a
+``config-restore`` kind — confined names, no payload, no metadata phase: its
+publication is the whole operation, and recovery converges it outright.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ import json
 import os
 import subprocess
 import uuid as uuid_module
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +49,7 @@ from app.services.node_runtime_service import (
     NodeRuntimeError,
     NodeRuntimeService,
     _QEMU_BUS_RANK,
+    _QEMU_SINGLE_OVERLAY_NAME,
     _disk_backing_relative,
     _extra_str,
     _node_extras,
@@ -56,6 +60,7 @@ from app.services.node_runtime_service import (
     node_disk_inventory,
     plan_disks_from_layout,
     plan_qemu_disks,
+    qemu_boot_disk_overlay,
 )
 
 #: The journal file, in the node's work directory.
@@ -63,6 +68,14 @@ DISKS_JOURNAL = "disks-op.json"
 
 #: The operations this module implements.
 DISK_OPS = ("migrate", "move", "swap", "detach", "attach", "add", "grow", "delete")
+
+#: The phases a config-restore journal advances through. ``rollback`` is the
+#: durable intent to put the original back after a failed publication; a
+#: journal at that phase is never completed by publishing the stage.
+_CONFIG_RESTORE_PHASES = ("publish", "rollback", "cleanup")
+
+#: The rollback file's name prefix; the journal keeps the unique full name.
+_CONFIG_RESTORE_ROLLBACK_PREFIX = ".config-restore-rollback-"
 
 #: Journal phases, in the order an operation advances through them.
 _JOURNAL_PHASES = ("files", "metadata", "cleanup", "done")
@@ -112,11 +125,26 @@ def _remove_journal(work_dir: Path) -> None:
 
 
 def _journal_valid(journal: Any) -> bool:
+    if _config_restore_journal_valid(journal):
+        return True
     return (
         isinstance(journal, dict)
         and journal.get("op") in DISK_OPS
         and isinstance(journal.get("layout"), dict)
         and journal.get("phase") in _JOURNAL_PHASES
+    )
+
+
+def _config_restore_journal_valid(journal: Any) -> bool:
+    """A ``config-restore`` journal: confined names only, never a payload."""
+    return (
+        isinstance(journal, dict)
+        and journal.get("kind") == "config-restore"
+        and journal.get("phase") in _CONFIG_RESTORE_PHASES
+        and all(
+            isinstance(journal.get(key), str) and journal[key]
+            for key in ("target", "stage", "rollback")
+        )
     )
 
 
@@ -177,6 +205,283 @@ def _run_cleanup(work_dir: Path, journal: dict[str, Any]) -> None:
             pass
 
 
+# -- config-restore publication (#767 task 7) -----------------------------------
+
+
+def _fsync_directory(path: Path) -> None:
+    """Best-effort directory fsync so a rename that precedes it is durable."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _persist_journal(work_dir: Path, payload: dict[str, Any]) -> None:
+    """Write the journal durably: atomic replace, file and directory fsync."""
+    temporary = work_dir / f".{DISKS_JOURNAL}.tmp"
+    with open(temporary, "w") as handle:
+        handle.write(json.dumps(payload, indent=2, sort_keys=True))
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, work_dir / DISKS_JOURNAL)
+    _fsync_directory(work_dir)
+
+
+def _confined_restore_path(work_dir: Path, candidate: Path, *, label: str) -> Path:
+    """Resolve *candidate* against the node's work directory.
+
+    The lexical position of *candidate* is established against the caller's
+    (possibly unresolved) *work_dir*; the confined path is then anchored on
+    the resolved root, so symlinks in ancestors ABOVE the work directory are
+    honored. A symlink at or below the work directory — the name itself or
+    any segment along it — and any ``..``/absolute escape are refused: a
+    restore must never write through a link or outside the work directory.
+    """
+    if candidate.is_symlink():
+        raise DiskOpError(409, f"Refusing to restore: the {label} is a symlink.", reason="restore_path_refused")
+    try:
+        relative = candidate.relative_to(work_dir)
+    except ValueError:
+        raise DiskOpError(
+            409,
+            f"Refusing to restore: the {label} escapes the node's work directory.",
+            reason="restore_path_refused",
+        ) from None
+    if ".." in relative.parts:
+        raise DiskOpError(
+            409,
+            f"Refusing to restore: the {label} escapes the node's work directory.",
+            reason="restore_path_refused",
+        )
+    root = work_dir.resolve()
+    path = root / relative
+    resolved = path.resolve()
+    if resolved != path or not resolved.is_relative_to(root):
+        raise DiskOpError(
+            409,
+            f"Refusing to restore: the {label} escapes the node's work directory.",
+            reason="restore_path_refused",
+        )
+    return resolved
+
+
+def _confined_journal_path(root: Path, name: Any, *, label: str) -> Path:
+    """Re-confine a journal-stored name at recovery; a corrupt name raises.
+
+    Unlike :func:`_confined_restore_path` this refuses symlinks anywhere in
+    the relative path, and it never deletes: a journal that cannot be fully
+    confined is kept for an operator, never acted on.
+    """
+    if not isinstance(name, str) or not name:
+        raise DiskOpError(500, "The config-restore journal is corrupt.", reason="restore_journal_corrupt")
+    candidate = Path(name)
+    if candidate.is_absolute() or ".." in candidate.parts or "\x00" in name:
+        raise DiskOpError(500, "The config-restore journal is corrupt.", reason="restore_journal_corrupt")
+    path = root / candidate
+    resolved = path.resolve()
+    if resolved != path or not resolved.is_relative_to(root):
+        raise DiskOpError(500, "The config-restore journal is corrupt.", reason="restore_journal_corrupt")
+    return path
+
+
+def _reject_restore_symlink(path: Path, *, label: str) -> None:
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise DiskOpError(
+            500,
+            f"The config-restore {label} ({path.name}) is not a regular file; refusing to touch it.",
+            reason="restore_journal_corrupt",
+        )
+
+
+def publish_config_restore(work_dir: Path, target: Path, staged: Path) -> dict[str, Any]:
+    """Publish *staged* — a caller-verified disk — as the node's *target*.
+
+    The publication is the restore: it renames the staged file over the node's
+    effective disk (a managed layout's ``<disk-id>.qcow2`` data file, or a
+    legacy overlay), never a base image or a presentation symlink. The
+    sequence is journaled so a crash converges on the next start:
+
+    1. the journal lands at ``publish`` (fsynced) — names only, no payload;
+    2. an existing target moves aside to a unique rollback name;
+    3. the stage moves onto the target, the directory is fsynced;
+    4. the journal re-lands at ``cleanup``; the rollback and any leftover
+       stage are unlinked and the journal removed.
+
+    A failure before the new target exists first persists the journal at a
+    durable ``rollback`` phase, then converges immediately — the original
+    target goes back, the leftover stage is dropped, the journal removed —
+    and reports no success. If even the rollback cannot complete, the
+    rollback-phase journal and every byte are left for recovery, which
+    restores the original and never publishes the stage. A failure in the
+    post-publication cleanup returns ``restored_cleanup_pending`` with the
+    journal retained; startup recovery finishes the deletion. Returns
+    ``{"outcome": "restored", "target": <relative name>}``.
+    """
+    work_dir = Path(work_dir)
+    if work_dir.is_symlink():
+        raise DiskOpError(
+            409,
+            "Refusing to restore: the node's work directory is a symlink.",
+            reason="restore_path_refused",
+        )
+    root = work_dir.resolve()
+    target = _confined_restore_path(work_dir, Path(target), label="restore target")
+    staged = _confined_restore_path(work_dir, Path(staged), label="staged disk")
+    if not staged.is_file():
+        raise DiskOpError(
+            422, "The staged disk does not exist or is not a regular file.", reason="restore_stage_invalid"
+        )
+    if target.exists() and not target.is_file():
+        raise DiskOpError(
+            409,
+            f"Refusing to overwrite {target.name}: it is not a regular file.",
+            reason="restore_path_refused",
+        )
+
+    rollback = root / f"{_CONFIG_RESTORE_ROLLBACK_PREFIX}{uuid_module.uuid4().hex}"
+    while rollback.exists() or rollback.is_symlink():
+        rollback = root / f"{_CONFIG_RESTORE_ROLLBACK_PREFIX}{uuid_module.uuid4().hex}"
+
+    journal = {
+        "kind": "config-restore",
+        "phase": "publish",
+        "target": str(target.relative_to(root)),
+        "stage": str(staged.relative_to(root)),
+        "rollback": rollback.name,
+    }
+    try:
+        _persist_journal(root, journal)
+    except OSError as exc:
+        raise DiskOpError(
+            500, f"Publishing the restored disk failed: {exc}", reason="restore_publish_failed"
+        ) from exc
+
+    try:
+        if target.exists():
+            os.replace(target, rollback)
+        os.replace(staged, target)
+    except OSError as exc:
+        # The new target does not exist. Make the rollback intent durable
+        # BEFORE touching anything else: a journal read at ``rollback`` is
+        # completed only by restoring the original, never by publishing the
+        # stage of a restore the API already reported as failed.
+        try:
+            journal["phase"] = "rollback"
+            _persist_journal(root, journal)
+        except OSError:
+            pass  # the publish-phase journal still names the same bytes
+        try:
+            if rollback.exists() and not target.exists():
+                os.replace(rollback, target)
+        except OSError as rollback_exc:
+            # Leave the rollback-phase journal and every byte for recovery.
+            raise DiskOpError(
+                500,
+                "Publishing the restored disk failed and the original could not "
+                f"be restored automatically: {rollback_exc}",
+                reason="restore_publish_failed",
+            ) from exc
+        # The original is back: drop the leftover stage and the journal.
+        try:
+            staged.unlink(missing_ok=True)
+            _remove_journal(root)
+            _fsync_directory(root)
+        except OSError:
+            pass  # recovery finishes the leftovers
+        raise DiskOpError(
+            500, f"Publishing the restored disk failed: {exc}", reason="restore_publish_failed"
+        ) from exc
+    _fsync_directory(root)
+
+    journal["phase"] = "cleanup"
+    try:
+        _persist_journal(root, journal)
+        rollback.unlink(missing_ok=True)
+        staged.unlink(missing_ok=True)
+    except OSError:
+        return {"outcome": "restored_cleanup_pending", "target": journal["target"]}
+    _remove_journal(root)
+    _fsync_directory(root)
+    return {"outcome": "restored", "target": journal["target"]}
+
+
+def _recover_config_restore(work_dir: Path, journal: dict[str, Any]) -> dict[str, Any]:
+    """Converge a crashed config restore from the files that survived it.
+
+    * target exists — the original before the first rename, the published
+      stage after the second, or the restored original after a failed
+      publication: either way the restore converged; only the rollback and
+      any leftover stage are dropped.
+    * target absent, stage present (``publish`` phase) — the verified stage
+      becomes the target, then the rollback and journal are cleaned up.
+    * target absent, rollback present (``rollback`` phase) — a publication the
+      API reported as failed: the original goes back and the stage is never
+      published.
+    * anything else — a corrupt or impossible journal: raise, keep the
+      journal and every byte it names for an operator; the only disk is never
+      unlinked on a guess.
+    """
+    root = work_dir.resolve()
+    target = _confined_journal_path(root, journal.get("target"), label="target")
+    stage = _confined_journal_path(root, journal.get("stage"), label="stage")
+    rollback = _confined_journal_path(root, journal.get("rollback"), label="rollback")
+
+    def drop_leftovers() -> None:
+        for path in (stage, rollback):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    _reject_restore_symlink(target, label="target")
+    if target.exists():
+        drop_leftovers()
+        _remove_journal(root)
+        _fsync_directory(root)
+        return {"kind": "config-restore", "completed": True}
+    if journal.get("phase") == "rollback":
+        # The failure path persisted the intent before acting on it: restore
+        # the original, drop the stage, and never the other way around.
+        _reject_restore_symlink(rollback, label="rollback")
+        if rollback.exists():
+            os.replace(rollback, target)
+            drop_leftovers()
+            _remove_journal(root)
+            _fsync_directory(root)
+            return {"kind": "config-restore", "completed": True}
+        raise DiskOpError(
+            500,
+            "The config-restore rollback is missing; the node's original data "
+            "cannot be recovered automatically. The journal is preserved.",
+            reason="restore_incomplete",
+        )
+    if stage.is_symlink() or stage.exists():
+        _reject_restore_symlink(stage, label="stage")
+        os.replace(stage, target)
+        drop_leftovers()
+        _remove_journal(root)
+        _fsync_directory(root)
+        return {"kind": "config-restore", "completed": True}
+    _reject_restore_symlink(rollback, label="rollback")
+    if rollback.exists():
+        os.replace(rollback, target)
+        _remove_journal(root)
+        _fsync_directory(root)
+        return {"kind": "config-restore", "completed": True}
+    raise DiskOpError(
+        500,
+        "The config-restore journal names no remaining disk; the node's data "
+        "cannot be recovered automatically. The journal is preserved.",
+        reason="restore_incomplete",
+    )
+
+
 # -- the engine ----------------------------------------------------------------
 
 
@@ -223,6 +528,89 @@ class NodeDiskOperations:
                 reason="cluster_managed",
             )
         return node
+
+    def publish_config_restore(
+        self,
+        lab_data: dict[str, Any],
+        node_id: int,
+        staged: Path,
+        *,
+        confirm: Callable[[Path], None] | None = None,
+    ) -> dict[str, Any]:
+        """Publish a verified staged disk as the node's restored boot disk (#767).
+
+        Under the node lifecycle lock — with a running node refused first —
+        a journal a crash left behind converges, then the node's single
+        effective disk is resolved (the #701 data file of a managed layout,
+        the legacy overlay otherwise; never a base image or a presentation
+        symlink). ``confirm`` (the task 10 restore executor) revalidates its
+        review digest against that resolved target under this same
+        publication lock, after the recovery/running/target checks and
+        before any rename; raising aborts the publication untouched. The
+        stage is published over the resolved target crash-safely.
+        ``extras.disks``, disk ids and links are never touched here.
+        """
+        lab_id = self.runtime._lab_id(lab_data)
+        node = self._require_local_qemu(lab_data, node_id)
+        work_dir = self.runtime._work_dir(lab_id, node_id)
+        with self.runtime._node_lifecycle_lock(lab_id, node_id):
+            if self.runtime.is_node_running(lab_id, node_id):
+                raise DiskOpError(409, _RUNNING_MESSAGE, reason="node_running")
+            # A crash may have left a journal (a restore mid-publish, a disk
+            # operation mid-flight): converge it before resolving anything new.
+            pending = self._recover(work_dir)
+            if pending is not None and pending.get("layout") is not None:
+                # A regular disk operation is still mid-flight: its journal
+                # carries the cleanup that only its route's metadata write
+                # authorizes. Publishing a restore would overwrite that
+                # journal and strand the recorded cleanup, so refuse and
+                # leave the journal and every file it names for the disks
+                # API to finish.
+                raise DiskOpError(
+                    409,
+                    "A disk operation on this node has not finished: its journal "
+                    "is still pending the layout metadata. Finish it through the "
+                    "disks API before restoring a configuration backup.",
+                    reason="disk_op_pending",
+                )
+            target = self._resolve_restore_target(node, work_dir)
+            if confirm is not None:
+                confirm(target)
+            return publish_config_restore(work_dir, target, staged)
+
+    def _resolve_restore_target(self, node: dict[str, Any], work_dir: Path) -> Path:
+        """The disk file a restore publishes onto.
+
+        A managed layout's target is its boot disk's ``<disk-id>.qcow2`` data
+        file — the publication swaps the data behind the untouched
+        presentation symlink. A legacy node's target is its overlay; when no
+        overlay exists yet (the effective disk is still the base image), the
+        target is the overlay path the node would have started with, so the
+        restore creates it instead of writing the shared base image.
+        """
+        from app.services.node_config_backup import (  # local: avoid cycles
+            ConfigBackupError,
+            resolve_single_effective_disk,
+        )
+
+        images_dir = self.runtime.settings.IMAGES_DIR
+        try:
+            resolved = resolve_single_effective_disk(node, work_dir)
+        except ConfigBackupError as exc:
+            raise DiskOpError(exc.status, str(exc), reason=exc.reason) from exc
+        layout = disk_layout_from_extras(node)
+        if layout is not None:
+            plan = plan_disks_from_layout(layout, work_dir, images_dir)
+            boot = next((disk for disk in plan if disk.boot), None)
+            if boot is None:
+                raise DiskOpError(
+                    422, "The node has no disk to restore its configuration onto.", reason="no_disk"
+                )
+            return boot.file_path
+        if resolved.resolve().is_relative_to(work_dir.resolve()):
+            return resolved
+        overlay = qemu_boot_disk_overlay(node, work_dir, images_dir)
+        return overlay if overlay is not None else work_dir / _QEMU_SINGLE_OVERLAY_NAME
 
     # -- phase 1: recovery, migration, validation, non-destructive file steps --
 
@@ -890,7 +1278,7 @@ class NodeDiskOperations:
         images_dir = self.runtime.settings.IMAGES_DIR
         with self.runtime._node_lifecycle_lock(lab_id, node_id):
             journal = _read_journal(work_dir)
-            if _journal_valid(journal):
+            if _journal_valid(journal) and journal.get("kind") != "config-restore":
                 journal["phase"] = "cleanup"
                 _write_journal(work_dir, journal)
                 _run_cleanup(work_dir, journal)
@@ -910,6 +1298,14 @@ class NodeDiskOperations:
         removed.
         """
         journal = _read_journal(work_dir)
+        if isinstance(journal, dict) and journal.get("kind") == "config-restore":
+            # A restore is self-contained: no metadata write completes it, so
+            # recovery converges it outright. A corrupt one is never deleted.
+            if not _config_restore_journal_valid(journal):
+                raise DiskOpError(
+                    500, "The config-restore journal is corrupt.", reason="restore_journal_corrupt"
+                )
+            return _recover_config_restore(work_dir, journal)
         if not _journal_valid(journal):
             _remove_journal(work_dir)
             return None
@@ -933,17 +1329,25 @@ class NodeDiskOperations:
 
 
 def recover_disks_journal(work_dir: Path) -> None:
-    """Files-only journal recovery for the managed start path.
+    """Files-only journal recovery for the QEMU start path.
 
-    Called before a managed node's disks are materialized: when a mutating
-    operation crashed after its metadata write (journal at ``cleanup``), the
-    steps that only the metadata authorizes — unlinking a deleted disk's
-    files, dropping stale presentation links — are completed here. A journal
-    from an earlier phase is left in place for the next API operation: the
-    stored layout still boots, so starting is safe, and the runtime never
-    writes ``lab.json``.
+    Called before a node's disks are materialized — for every QEMU node, not
+    only managed ones. A mutating operation that crashed after its metadata
+    write (journal at ``cleanup``) has its destructive steps completed here; a
+    journal from an earlier phase is left in place for the next API operation:
+    the stored layout still boots, and the runtime never writes ``lab.json``.
+    A crashed config restore is converged outright (its publication is the
+    whole operation); a corrupt config-restore journal raises instead of
+    deleting anything.
     """
     journal = _read_journal(work_dir)
+    if isinstance(journal, dict) and journal.get("kind") == "config-restore":
+        if not _config_restore_journal_valid(journal):
+            raise DiskOpError(
+                500, "The config-restore journal is corrupt.", reason="restore_journal_corrupt"
+            )
+        _recover_config_restore(work_dir, journal)
+        return
     if not _journal_valid(journal):
         _remove_journal(work_dir)
         return

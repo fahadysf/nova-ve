@@ -29,13 +29,14 @@ from app.services import lab_console_commands as lcc
 from app.services import mcp_tools
 from app.services import snippet_definitions as sd
 from app.services.console_recording import CONSOLE_TAIL_CHARS, ConsoleRecordingService, lab_recordings_dir
+from app.services.lab_assistant import LabAssistantService
 from app.services.node_runtime_service import NodeRuntimeService
 from app.services.template_service import TemplateService
 from app.services.ws_hub import ws_hub
 from tests.console_fakes import IOL_BANNER as IOL_BANNER_TEXT
 from tests.console_fakes import IOS_CONFIG_LOG
 from tests.console_fakes import IOL_VRRP
-from tests.console_fakes import FakeIol, FakeVyos
+from tests.console_fakes import FakeIol, FakePanos, FakeVyos
 from tests.test_console_snippets import LAB_ID, NODE_ID, FakeLibrary, seed_runtime, until
 
 OBSERVE = frozenset({console_profiles.READ_ONLY, console_profiles.DIAGNOSTIC})
@@ -106,7 +107,7 @@ limits: {step_timeout: 2, run_timeout: 30, max_output_bytes: 65536, per_command_
 <DEFAULTS>
 """
 
-TEMPLATE_PROFILES = {"iol": "ios", "vyos": "vyos", "vyos-bare": "vyos-bare"}
+TEMPLATE_PROFILES = {"iol": "ios", "vyos": "vyos", "vyos-bare": "vyos-bare", "paloalto": "paloalto"}
 SHIPPED_PROFILES = Path(console_profiles.__file__).resolve().parents[2] / "console_profiles"
 SHIPPED_SILENT_WAKE_WAIT = lcc.SILENT_WAKE_WAIT
 
@@ -165,10 +166,10 @@ class Env:
             node_id=NODE_ID, commands=commands, allowed=allowed, audit=self.audit,
         )
 
-    async def browser(self, username="admin"):
+    async def browser(self, username="admin", mode="primary"):
         session = await self.recorder.start_session(
             lab_id=LAB_ID, lab_file=self.lab_file, lab_name="Test Lab", node_id=NODE_ID, node_name="r1",
-            target_host="127.0.0.1", target_port=self.fake.port, username=username, mode="primary",
+            target_host="127.0.0.1", target_port=self.fake.port, username=username, mode=mode,
             listen_host="127.0.0.1", attachment=secrets.token_hex(16),
         )
         reader, writer = await telnetlib3.open_connection(host="127.0.0.1", port=session.listen_port, term="xterm")
@@ -2548,3 +2549,202 @@ def test_a_missing_echo_still_fails_the_capture():
     with pytest.raises(cs.RunFailure) as failure:
         runner._capture(None, step, "something else\n")
     assert failure.value.reason == "echo_missing"
+
+
+# ---------------------------------------------------------------------------
+# The telnet console, first or second (#790)
+# ---------------------------------------------------------------------------
+
+
+def second_telnet_console(env, monkeypatch, primary):
+    """Give the node a ``primary`` console that is not telnet and the stand-in as its second console."""
+    env.lab_data["nodes"][str(NODE_ID)].update(console=primary, second_console="telnet")
+    env.lab_file.write_text(json.dumps(env.lab_data))
+    seed_runtime(monkeypatch, 1, console=primary, second_console="telnet", second_console_port=env.fake.port)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primary", ["https", "vnc"])
+async def test_a_telnet_second_console_is_used_to_run_probe_read_and_configure(make_env, monkeypatch, primary):
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", SHIPPED_PROFILES)
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    second_telnet_console(env, monkeypatch, primary)
+    head = ws_hub.head_seq(EVENT_KEY)
+
+    headless = await env.run(["show vrrp"])
+    probed = await env.service.probe_prompt(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data, node_id=NODE_ID,
+    )
+    assert (headless.via, headless.status) == (lcc.VIA_HEADLESS, "succeeded")
+    assert (probed["console"], probed["via"], probed["observed_line"]) == ("second", "headless", "Router#")
+    await env.settled()
+
+    session, viewer = await env.browser(mode="second")
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    shared = await env.run(["show vrrp"])
+    read = env.service.read_console(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, lab_data=env.lab_data,
+    )
+    configured = await env.service.apply_config(
+        user=ADMIN, credential_id=None, lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data,
+        node_id=NODE_ID, lines=["interface Loopback0"], save=False,
+    )
+
+    assert (shared.via, shared.status) == (lcc.VIA_SHARED, "succeeded")
+    assert read["open"] is True and "Router#" in read["text"]
+    assert (configured.status, env.fake.config_lines) == (lcc.CONFIG_APPLIED, ["interface Loopback0"])
+    assert await until(lambda: not session.console_busy)
+    assert {event["console"] for event in lease_events(head)} == {"second"}
+
+
+@pytest.mark.asyncio
+async def test_a_node_without_a_telnet_console_is_refused_as_before(make_env, monkeypatch):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    env.lab_data["nodes"][str(NODE_ID)].update(console="https", second_console="vnc")
+    seed_runtime(monkeypatch, env.fake.port, console="https", second_console="vnc", second_console_port=env.fake.port)
+
+    with pytest.raises(lcc.ConsoleCommandError) as run:
+        await env.run(["show vrrp"])
+    with pytest.raises(lcc.ConsoleCommandError) as probed:
+        await env.service.probe_prompt(
+            user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data, node_id=NODE_ID,
+        )
+    with pytest.raises(lcc.ConsoleCommandError) as opened:
+        await env.service.open_console(
+            user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data, node_id=NODE_ID,
+            request_open=None,
+        )
+    read = env.service.read_console(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, lab_data=env.lab_data,
+    )
+
+    assert {error.value.reason for error in (run, probed, opened)} == {"console_not_telnet"}
+    assert read["open"] is False and not env.fake.received
+
+
+# ------------------------------------------------------------------ PAN-OS
+
+
+async def panos_env(make_env, monkeypatch) -> Env:
+    """A node on the shipped PAN-OS profile, with the shipped profiles loaded."""
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", SHIPPED_PROFILES)
+    return await make_env(FakePanos(), template="paloalto", node_type="qemu")
+
+
+async def panos_sign_in(env):
+    session, viewer = await env.browser()
+    await viewer.wait_for("r1 login:")
+    await viewer.type("admin\r")
+    await viewer.wait_for("Password:")
+    await viewer.type("Pw-1\r")
+    await viewer.wait_for("admin@r1> ")
+    return session, viewer
+
+
+@pytest.mark.asyncio
+async def test_panos_headless_signs_in_and_runs_in_scripting_mode(make_env, monkeypatch):
+    env = await panos_env(make_env, monkeypatch)
+    console_logins.set_login(LAB_ID, NODE_UUID, username="admin", password="Pw-1")
+
+    result = await env.run(["show system info", "ping count 1 host 192.0.2.1"])
+
+    assert (result.via, result.status) == ("headless", "succeeded"), result
+    info, ping = result.outputs
+    assert "sw-version: 11.2.5" in info.output and "1 received" in ping.output
+    assert result.prompt == "admin@r1>"
+    assert env.fake.submitted == [
+        "admin", "set cli scripting-mode on", "show system info", "ping count 1 host 192.0.2.1",
+        "set cli scripting-mode off",
+    ]
+    assert env.fake.secrets == ["Pw-1"] and env.fake.scripting is False
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_panos_without_a_saved_sign_in_is_login_required(make_env, monkeypatch):
+    env = await panos_env(make_env, monkeypatch)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show system info"])
+
+    assert refused.value.reason == "login_required"
+    assert env.fake.submitted == [] and env.fake.secrets == []
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_panos_shared_console_runs_after_paged_output(make_env, monkeypatch):
+    env = await panos_env(make_env, monkeypatch)
+    _session, viewer = await panos_sign_in(env)
+    # Default mode: the pager leaves its keypad sequences around the output.
+    await viewer.type("show system info\r")
+    await viewer.wait_for("sw-version")
+    await asyncio.sleep(0.2)
+
+    result = await env.run(["show system info"])
+
+    assert (result.via, result.status) == ("shared", "succeeded"), result
+    assert "sw-version: 11.2.5" in result.outputs[0].output
+    assert env.fake.submitted[-3:] == ["set cli scripting-mode on", "show system info", "set cli scripting-mode off"]
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_panos_console_left_in_configuration_mode_gets_no_keystroke(make_env, monkeypatch):
+    env = await panos_env(make_env, monkeypatch)
+    session, viewer = await panos_sign_in(env)
+    await viewer.type("configure\r")
+    await viewer.wait_for("admin@r1# ")
+    await asyncio.sleep(0.2)
+    typed = list(env.fake.received)
+
+    with pytest.raises(lcc.ConsoleCommandError):
+        await env.run(["show system info"])
+
+    assert env.fake.received == typed and not session.console_busy
+    assert env.fake.mode == "config"
+
+
+@pytest.mark.asyncio
+async def test_read_console_redacts_a_keyword_split_by_a_panos_line_wrap(make_env, monkeypatch):
+    env = await panos_env(make_env, monkeypatch)
+    _session, viewer = await panos_sign_in(env)
+    await viewer.type("configure\r")
+    await viewer.wait_for("admin@r1# ")
+    await viewer.type(
+        "set deviceconfig system snmp-setting access-setting version v2c snmp-community-string zzMadeUp1\r"
+    )
+    await viewer.wait_for("Invalid syntax.")
+    await asyncio.sleep(0.2)
+    # The echo wrapped inside the keyword.
+    assert "snmp-c \rommunity-string" in viewer.seen.replace("\r\x00", "\r")
+
+    state = env.service.read_console(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, lab_data=env.lab_data,
+    )
+
+    assert "zzMadeUp1" not in state["text"]
+    assert "[redacted]" in state["text"]
+
+
+@pytest.mark.asyncio
+async def test_the_device_view_reads_the_second_telnet_console(make_env, monkeypatch):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    second_telnet_console(env, monkeypatch, "vnc")
+    _session, viewer = await env.browser(mode="second")
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await asyncio.sleep(0.2)
+    monkeypatch.setattr(lcc, "get_console_command_service", lambda: env.service)
+    assistant = SimpleNamespace(_node_hosts={}, _host_key=LabAssistantService._host_key)
+
+    view = LabAssistantService._device_view(
+        assistant, ADMIN, env.lab_file.relative_to(get_settings().LABS_DIR).as_posix(), env.lab_data, NODE_ID,
+        console_profiles.get_profile("ios"),
+    )
+
+    assert (view["host"], view["source"]) == ("Router", "your open console")
+    # A caller cannot leave the lab data out and silently read the first console.
+    with pytest.raises(TypeError):
+        env.service.read_console(user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID)

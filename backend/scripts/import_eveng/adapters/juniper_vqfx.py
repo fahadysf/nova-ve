@@ -55,6 +55,7 @@ class JuniperVQFXAdapter(VendorAdapter):
                     "extras": {
                         "qemu_nic": str(raw.get("qemu_nic", "virtio-net-pci")),
                         "qemu_version": str(raw.get("qemu_version", "") or ""),
+                        "disk_bus": "ide",
                         "_eveng_paired_role": "re",
                     },
                 },

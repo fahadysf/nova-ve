@@ -56,6 +56,7 @@ from app.services.lab_console_commands import (
     NO_PROFILE_READ_NOTE,
     ConsoleCommandError,
     get_console_command_service,
+    text_console,
 )
 
 _logger = logging.getLogger("nova-ve.lab_console_commands")
@@ -80,6 +81,13 @@ _EXAMPLES = (
     "show running-config", "show configuration commands", "show log",
     "ping 10.0.0.1", "ping 10.0.0.1 repeat 3", "ping 10.0.0.1 count 3", "traceroute 10.0.0.1",
 )
+# Platforms whose command syntax the list above does not fit, by profile id.
+_PLATFORM_EXAMPLES = {
+    "paloalto": (
+        "show system info", "show interface all", "show routing route", "show arp all", "show session info",
+        "show log system receive_time in last-15-minutes", "ping count 3 host 10.0.0.1", "traceroute host 10.0.0.1",
+    ),
+}
 _BLOCKED_WORDS_SHOWN = 200
 # How long a stop waits for the run to back out before it answers (#611).
 _STOP_SETTLE = 2.0
@@ -304,7 +312,7 @@ def _profile_view(node: dict, lab_id: str) -> ProfileView:
             login=_flags(lab_id, node), note=NO_PROFILE_READ_NOTE,
         )
     shown: dict[str, list[str]] = {console_profiles.READ_ONLY: [], console_profiles.DIAGNOSTIC: []}
-    for example in _EXAMPLES:
+    for example in _PLATFORM_EXAMPLES.get(profile.id, _EXAMPLES):
         try:
             kind = console_profiles.classify_command(profile, example)
         except ValueError:
@@ -399,7 +407,7 @@ async def read_console_screen(
 @router.post("/{lab_path:path}/nodes/{node_id}/console/stop", dependencies=[LAB_ACCESS],
              response_model=StopResponse, responses=_STOP_REFUSALS)
 async def stop_console_run(
-    lab_path: str, node_id: int, request: Request, console: Literal["primary", "second"] = "primary",
+    lab_path: str, node_id: int, request: Request, console: Literal["primary", "second"] | None = None,
     lease_id: str | None = None,
     current_user: UserRead = Depends(get_current_user),
 ):
@@ -409,7 +417,8 @@ async def stop_console_run(
     console is released; the assistant turn the run belongs to is cancelled
     too. Only the run's user or an administrator may stop it. Safe to repeat:
     a call while the run is still backing out answers ``stopped: false``.
-    Supply the ``lease_id`` from the console lease event. An omitted or stale
+    Without ``console`` it is the node's telnet console, the one such a run
+    holds. Supply the ``lease_id`` from the console lease event. An omitted or stale
     id answers ``404 no_active_run``. Signed-in session only.
     """
     if (refusal := _session_required(request)) is not None:
@@ -418,8 +427,10 @@ async def stop_console_run(
     if isinstance(lab, JSONResponse):
         return lab
     scoped, lab_file, lab_data = lab
-    if _node(lab_data, node_id) is None:
+    node = _node(lab_data, node_id)
+    if node is None:
         return _failure(404, _NODE_MISSING)
+    console = console or text_console(node)
     try:
         context, stopped = get_console_command_service().stop_run(
             user=current_user, lab_file=lab_file, lab_id=recording_lab_id(lab_file, lab_data),

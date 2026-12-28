@@ -10,11 +10,11 @@ Each entry names the user, the source address, the time, and the object involved
 |---|---|
 | Authentication | Sign-in, **failed sign-in**, sign-out |
 | Users | Account created, updated (with the fields that changed), deleted |
-| Labs | Created, deleted, moved, settings changed, and the lab-wide *stop all* / *wipe all* actions |
+| Labs | Created, deleted, moved, renamed, ownership transferred, settings changed, and the lab-wide *stop all* / *wipe all* actions |
 | Nodes | Created, updated, started, stopped, wiped, deleted; a changed interface MAC address |
 | Networks | Created, updated, deleted |
 | Links | Connected, updated, disconnected |
-| Folders | Created, renamed, deleted |
+| Folders | Created, renamed, ownership transferred, deleted |
 | Consoles | Opened, closed (with how long it was open) |
 | Recordings | Recording started, stopped, deleted |
 | Snippets | Snippet run started, finished (with status and failure reason), cancelled, run deleted; definitions created, updated, deleted, imported |
@@ -82,7 +82,7 @@ Entries are stored in the `audit_log` table of the Postgres database, so they ar
 |---|---|
 | `q` | Free-text search |
 | `category` | `auth`, `user`, `lab`, `node`, `network`, `link`, `folder`, `console`, `recording`, `snippet`, `image`, `template`, `system` |
-| `action` | For example `create`, `start`, `open`, `close`, `mark`, `pull`, `settings`, `login_failed` |
+| `action` | For example `create`, `start`, `owner`, `open`, `close`, `mark`, `pull`, `settings`, `login_failed` |
 | `actor` | A username |
 | `from`, `to` | Epoch-second bounds, inclusive |
 | `limit`, `offset` | Paging; `limit` is at most 1000 |

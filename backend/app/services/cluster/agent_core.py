@@ -22,7 +22,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import psutil
 
@@ -30,19 +30,37 @@ from app.config import get_settings
 from app.services import host_net
 from app.services.cluster import artifacts
 from app.services.cluster.protocol import PROTOCOL_VERSION, RELEASE_VERSION, ClusterError
+from app.services.node_config_backup import ConfigBackupError
 from app.services.node_runtime_service import (
     NodeRuntimeError,
     NodeRuntimeService,
     local_execution,
 )
+from app.services.runtime.nvram_recovery import HEX_RE, NvramRecoveryError
 
 _logger = logging.getLogger("nova-ve.cluster.agent")
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _ACTIONS = (
     "start", "stop", "wipe", "reconcile_links",
-    "iol_snapshot", "nvram_snapshot", "config_backup", "config_purge",
+    "iol_snapshot", "nvram_snapshot", "config_backup", "config_purge", "config_restore",
 )
+_NVRAM_REQUIRED = {
+    "capture": set(),
+    "list": set(),
+    "compare": {"left", "right"},
+    "delete": {"name"},
+    "review": {"name"},
+    "restore": {"name", "review_digest"},
+}
+_NVRAM_FIELDS = {
+    "capture": {"label"},
+    "list": set(),
+    "compare": {"left", "right"},
+    "delete": {"name"},
+    "review": {"name", "acknowledge_mismatch"},
+    "restore": {"name", "review_digest", "acknowledge_mismatch"},
+}
 
 
 def as_host(function):
@@ -226,6 +244,20 @@ class AgentCore:
                 # The manifest rides back inside the operation record so the
                 # controller can report what was captured (never file contents).
                 outcome.update(runtime.capture_config_backup(lab, node_id) or {})
+            elif action == "config_restore":
+                # Metadata, digests, counts and the outcome only — never
+                # configuration text, which the runtime result never carries.
+                restored = runtime.restore_config_backup(
+                    lab, node_id,
+                    str(request.get("archive_name") or ""),
+                    str(request.get("review_digest") or ""),
+                    acknowledge_mismatch=bool(request.get("acknowledge_mismatch")),
+                ) or {}
+                outcome.update({
+                    key: restored[key]
+                    for key in ("archive", "review_digest", "counts", "files", "target", "outcome")
+                    if key in restored
+                })
             else:
                 outcome["links"] = self._reconcile_links(runtime, lab, lab_id, node_id)
         except Exception as exc:  # noqa: BLE001 - every failure is reported, never lost
@@ -236,6 +268,12 @@ class AgentCore:
                 "error": str(exc) or type(exc).__name__,
                 "reason": getattr(exc, "reason", None) if isinstance(exc, ClusterError) else None,
             }
+            if action == "config_restore" and isinstance(exc, ConfigBackupError):
+                # The typed refusal (review_required 422, stale_review 409, …)
+                # must survive the operation record so the controller answers
+                # the client with the same reason and HTTP status.
+                outcome["reason"] = exc.reason
+                outcome["status"] = exc.status
         # The observed result, not the requested one.
         outcome["running"] = self._liveness(runtime, lab_id, node_id)
         outcome["has_data"] = runtime._work_dir(lab_id, node_id).exists()
@@ -497,6 +535,28 @@ class AgentCore:
                     return runtime.list_config_backups(lab, node_id)
                 except ConfigBackupError as exc:
                     raise ClusterError(exc.reason, exc.message, status=exc.status) from exc
+            if name == "config_backup_diff":
+                from app.services.node_config_backup import ConfigBackupError
+
+                try:
+                    return runtime.diff_config_backups(
+                        lab, node_id,
+                        str(args.get("left_archive") or ""),
+                        args.get("right_archive"),
+                    )
+                except ConfigBackupError as exc:
+                    raise ClusterError(exc.reason, exc.message, status=exc.status) from exc
+            if name == "config_backup_restore_review":
+                from app.services.node_config_backup import ConfigBackupError
+
+                try:
+                    return runtime.review_config_backup_restore(
+                        lab, node_id,
+                        str(args.get("archive_name") or ""),
+                        acknowledge_mismatch=bool(args.get("acknowledge_mismatch")),
+                    )
+                except ConfigBackupError as exc:
+                    raise ClusterError(exc.reason, exc.message, status=exc.status) from exc
         except NodeRuntimeError as exc:
             raise ClusterError("runtime_error", str(exc), status=400) from exc
         raise ClusterError("invalid_request", f"Unknown query {name!r}.", status=400)
@@ -524,6 +584,119 @@ class AgentCore:
             return NodeRuntimeService().open_config_backup(lab, node_id, name)
         except ConfigBackupError as exc:
             raise ClusterError(exc.reason, exc.message, status=exc.status) from exc
+        except NodeRuntimeError as exc:
+            raise ClusterError("runtime_error", str(exc), status=400) from exc
+
+    # -- NVRAM recovery points (#796) -------------------------------------
+
+    @as_host
+    def nvram_recovery_operation(
+        self, lab_id: str, node_id: int, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        """One capture/list/compare/delete/review/restore on this host.
+
+        The body carries exactly ``action`` plus the action's own optional
+        fields; everything is validated here, before the runtime is invoked.
+        Metadata only — the NVRAM bytes move exclusively over the download
+        stream.
+        """
+        lab_id = safe_id(lab_id)
+        try:
+            node_id = int(node_id)
+        except (TypeError, ValueError):
+            raise ClusterError("invalid_request", "node_id must be an integer.", status=400)
+        if not isinstance(body, dict):
+            raise ClusterError("invalid_request", "The request body must be an object.", status=400)
+        allowed = {"action", "name", "label", "left", "right", "review_digest", "acknowledge_mismatch"}
+        unknown = set(body) - allowed
+        if unknown:
+            raise ClusterError(
+                "invalid_request", f"Unknown field {sorted(unknown)[0]!r}.", status=400
+            )
+        action = body.get("action")
+        if action not in _NVRAM_REQUIRED:
+            raise ClusterError("invalid_request", f"Unknown action {action!r}.", status=400)
+        unexpected = set(body) - {"action"} - _NVRAM_FIELDS[action]
+        if unexpected:
+            raise ClusterError(
+                "invalid_request",
+                f"Field {sorted(unexpected)[0]!r} is not valid for action {action!r}.",
+                status=400,
+            )
+        values: dict[str, Any] = {}
+        for key in _NVRAM_FIELDS[action]:
+            if key not in body:
+                continue
+            value = body[key]
+            if key == "acknowledge_mismatch":
+                if type(value) is not bool:
+                    raise ClusterError(
+                        "invalid_request", f"Field {key!r} must be a boolean.", status=400
+                    )
+            elif not isinstance(value, str) or not value:
+                raise ClusterError(
+                    "invalid_request", f"Field {key!r} must be a non-empty string.", status=400
+                )
+            values[key] = value
+        missing = _NVRAM_REQUIRED[action] - values.keys()
+        if missing:
+            raise ClusterError(
+                "invalid_request",
+                f"Action {action!r} requires field {sorted(missing)[0]!r}.",
+                status=400,
+            )
+        if action == "restore" and not HEX_RE.fullmatch(values["review_digest"]):
+            raise ClusterError(
+                "invalid_request",
+                "Field 'review_digest' must be 64 lowercase hex characters.",
+                status=400,
+            )
+
+        lab = self.load_lab(lab_id)
+        runtime = NodeRuntimeService()
+        try:
+            if action == "capture":
+                return runtime.capture_nvram_recovery_point(lab, node_id, values.get("label"))
+            if action == "list":
+                return {"points": runtime.list_nvram_recovery_points(lab, node_id)}
+            if action == "compare":
+                return runtime.compare_nvram_recovery_points(
+                    lab, node_id, values["left"], values["right"]
+                )
+            if action == "delete":
+                runtime.delete_nvram_recovery_point(lab, node_id, values["name"])
+                return {"deleted": values["name"]}
+            if action == "review":
+                return runtime.review_nvram_recovery_restore(
+                    lab, node_id, values["name"],
+                    acknowledge_mismatch=values.get("acknowledge_mismatch", False),
+                )
+            return runtime.restore_nvram_recovery_point(
+                lab, node_id, values["name"], values["review_digest"],
+                acknowledge_mismatch=values.get("acknowledge_mismatch", False),
+            )
+        except NvramRecoveryError as exc:
+            raise ClusterError(exc.code, str(exc), status=exc.status) from exc
+        except NodeRuntimeError as exc:
+            raise ClusterError("runtime_error", str(exc), status=400) from exc
+
+    @as_host
+    def open_nvram_recovery_point(
+        self, lab_id: str, node_id: int, name: str
+    ) -> tuple[BinaryIO, str]:
+        """The verified archive stream of one named point and its planned name."""
+        lab_id = safe_id(lab_id)
+        name = safe_id(name)
+        try:
+            node_id = int(node_id)
+        except (TypeError, ValueError):
+            raise ClusterError("invalid_request", "node_id must be an integer.", status=400)
+        try:
+            return NodeRuntimeService().open_nvram_recovery_point(
+                self.load_lab(lab_id), node_id, name
+            )
+        except NvramRecoveryError as exc:
+            raise ClusterError(exc.code, str(exc), status=exc.status) from exc
         except NodeRuntimeError as exc:
             raise ClusterError("runtime_error", str(exc), status=400) from exc
 

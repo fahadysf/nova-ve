@@ -1327,11 +1327,14 @@ def _reconcile_qemu_nic_link_state(
             node_id = int(node.get("id", raw_id))
         except (TypeError, ValueError):
             continue
-        ethernet = int(node.get("ethernet", 0) or 0)
-        if ethernet <= 0:
-            continue
         runtime = runtime_service._runtime_record(lab_id, node_id)
         if runtime is None:
+            continue
+        ethernet = int(node.get("ethernet", 0) or 0)
+        mgmt_index = runtime.get("mgmt_nic_index")
+        # The management NIC can occupy a data slot or follow the last one.
+        nic_count = ethernet + 1 if mgmt_index == ethernet else ethernet
+        if nic_count <= 0:
             continue
 
         # Issue #174: full per-node reconcile of boot ifaces (TAP master,
@@ -1363,9 +1366,11 @@ def _reconcile_qemu_nic_link_state(
         from app.services.lab_link_runtime import held_down_interfaces
 
         held_down = held_down_interfaces(lab_data, node_id)
-        for index in range(ethernet):
-            up = index in node_connected and index not in held_down
-            reason = host_failures.get(index)
+        for index in range(nic_count):
+            # OOB has its own attachment outside the topology's link controls.
+            management = index == mgmt_index
+            up = management or (index in node_connected and index not in held_down)
+            reason = None if management else host_failures.get(index)
             if reason:
                 ok = False
             else:
@@ -1680,11 +1685,8 @@ class NetworkService:
         ``state disabled`` and forwarding stops, even though the slaves
         themselves are up).
 
-        For every running QEMU node, the matching netdev's QMP link state
-        is set to ``on`` for connected NIC indices and ``off`` for
-        unconnected ones. This is independent of TAP-vs-hubport backing,
-        so it works on already-running VMs whose unconnected NICs were
-        booted before the ``link=off`` device-line fix landed.
+        For running QEMU nodes, QMP restores management NIC carrier and
+        sets data NIC carrier according to topology links and their controls.
 
         Returns ``{"ensured": [...], "created": [...], "skipped": [...],
         "raised": [...], "nic_link_state": [...]}``.

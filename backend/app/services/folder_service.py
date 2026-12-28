@@ -50,6 +50,25 @@ def _normalize_folder_path(folder_path: str) -> str:
     return "/".join(parts)
 
 
+def account_folder(username: str, configured: str) -> str:
+    """Where an account's handed-over labs go: its configured folder, or ``<username>``.
+
+    ``ValueError`` when neither is a folder that can belong to one account.
+    """
+    folder = _normalize_folder_path(configured or "")
+    if not folder:
+        if (
+            not username or username != username.strip() or username.startswith(".")
+            or username.endswith(".json") or "/" in username or "\\" in username
+            or any(ord(char) < 32 or ord(char) == 127 for char in username)
+        ):
+            raise ValueError("The account name cannot be used as a folder name.")
+        folder = _normalize_folder_path(username)
+    if folder in STATIC_FOLDERS or folder.startswith("Shared/"):
+        raise ValueError(f"/{folder} cannot be an account's own folder.")
+    return folder
+
+
 def _safe_folder_path(folder_path: str, *, for_mutation: bool = False) -> Path:
     """Resolve a folder path within LABS_DIR. Prevents directory traversal."""
     labs_dir = _labs_dir()

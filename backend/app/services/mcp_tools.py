@@ -20,6 +20,8 @@ from app.config import get_settings
 from app.database import async_session_maker
 from app.request_context import client_ip
 from app.routers import labs
+from app.routers.folder_approvals import FolderDeleteApproval, FolderDeleteOutcome
+from app.routers.folders import _find_account
 from app.routers.lab_authoring import CloneResult, DeleteApproval, DeleteApprovalRequest, DeleteOutcome
 from app.routers.lab_build import BuildResult, LabBuild
 from app.routers.lab_edits import AutoLayout, EditResult, LabAnnotations
@@ -33,11 +35,13 @@ from app.routers.lab_startup_config import (
     StartupReadBody,
     StartupSaveResult,
 )
+from app.schemas.lab import LabRenameRequest, OwnerTransferRequest
 from app.schemas.lab_operations import LAB_ID_HEADER, OperationDetail, OperationPage, OperationRequest
 from app.schemas.network import NetworkType
 from app.schemas.node import ConsoleMode, PrimaryConsoleMode
 from app.services import console_profiles
-from app.services.console_snippets import clean_console_text
+from app.services.console_snippets import clean_clipped_text, clean_console_text
+from app.services.folder_service import _normalize_folder_path, account_folder
 from app.services.lab_auto_layout import LayoutOptions
 from app.services.lab_authoring import CloneRequest
 from app.services.lab_build_nodes import BuildPortPosition
@@ -101,6 +105,7 @@ class LabTopologyResult(BaseModel):
     lab: str
     lab_id: str | None
     revision: int
+    owner: str | None = None
     nodes: list[dict] | None = None
     networks: list[dict] | None = None
     links: list[dict] | None = None
@@ -189,6 +194,56 @@ class LabDeletionTarget(LabTarget):
 class LabDeletionResult(DeleteOutcome):
     approval_id: str
     replayed: bool
+
+
+# #782: folders, sharing and ownership.
+class ListFolders(Page):
+    path: str = Field("", max_length=255, description="Folder from the labs root; empty lists the whole visible tree.")
+
+
+class CreateFolder(Args):
+    path: str = Field("", max_length=255, description="Parent folder; empty is the account's own folder.")
+    name: str = Field(min_length=1, max_length=255)
+
+
+class FolderTarget(Args):
+    path: str = Field(min_length=1, max_length=255, description="Folder from the labs root.")
+
+
+class RenameFolder(FolderTarget):
+    new_path: str = Field(min_length=1, max_length=255)
+
+
+class FolderDeletionTarget(FolderTarget):
+    approval_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class FolderDeletionResult(FolderDeleteOutcome):
+    approval_id: str
+    replayed: bool
+
+
+class RenameLab(GuardedLabTarget, LabRenameRequest):
+    pass
+
+
+class ShareLab(GuardedLabTarget):
+    subfolder: str = Field("", max_length=255, description="Folder inside Shared/.")
+
+
+class UnshareLab(GuardedLabTarget):
+    target_folder: str | None = Field(
+        default=None, min_length=1, max_length=255,
+        description="Folder from the labs root; left out, the registered owner's folder.",
+    )
+
+
+class TransferLab(GuardedLabTarget, OwnerTransferRequest):
+    pass
+
+
+class TransferFolder(FolderTarget, OwnerTransferRequest):
+    pass
 
 
 class LabInstructions(GuardedLabTarget):
@@ -630,6 +685,12 @@ async def _network_types(request, principal, credential, args):
     return {"network_types": list(get_args(NetworkType))}
 
 
+async def _registered_owner(filename: str) -> str | None:
+    async with async_session_maker() as db:
+        lab = await LabService(db).get_lab_by_filename(filename)
+    return lab.owner if lab else None
+
+
 async def _list_labs(request, principal, credential, args):
     prefix = principal.lab_prefix
     if prefix and prefix.endswith(".json"):
@@ -640,12 +701,11 @@ async def _list_labs(request, principal, credential, args):
                 raise
             entries = []
         else:
-            entries = [{"path": "/" + name, "name": (data.get("meta") or {}).get("name", name)}]
+            entries = [{"path": "/" + name, "name": (data.get("meta") or {}).get("name", name),
+                        "owner": await _registered_owner(name)}]
     else:
-        registrations = {}
-        if principal.user.role != "admin":
-            async with async_session_maker() as db:
-                registrations = {lab.filename: (lab.owner, str(lab.id)) for lab in await LabService(db).list_labs()}
+        async with async_session_maker() as db:
+            registrations = {lab.filename: (lab.owner, str(lab.id)) for lab in await LabService(db).list_labs()}
         entries = await asyncio.to_thread(_visible_lab_entries, principal, registrations)
     items, next_offset = _page(entries, args.offset, args.limit)
     return {"labs": items, "next_offset": next_offset}
@@ -674,7 +734,7 @@ def _visible_lab_entries(principal, registrations):
                 continue
             if lab_identity(read_canonical_lab(root, path)) != expected_id:
                 continue
-        entries[name] = {"path": "/" + name, "name": path.stem}
+        entries[name] = {"path": "/" + name, "name": path.stem, "owner": registrations.get(name, (None, None))[0]}
     return [entries[name] for name in sorted(entries)]
 
 
@@ -682,7 +742,7 @@ async def _lab(request, principal, credential, args):
     filename, data = await _authorized_snapshot(principal, args.lab)
     result = {
         "lab": filename, "lab_id": data.get("id"), "revision": (data.get("meta") or {}).get("revision", 0),
-        "next_offset": None,
+        "owner": await _registered_owner(filename), "next_offset": None,
     }
     collections = (
         ("nodes", data["nodes"].values(), "id name type template status runtime_state", " image cpu ram ethernet left top"),
@@ -762,6 +822,8 @@ async def _rest(request, credential, method, path, *, body=None, headers=None, p
                 outcome = data
             elif "result" in data and "lab_file_present" in data:
                 outcome = _subset(data, "result lab_file_present registration_present message warnings")
+            elif "result" in data and "folder_present" in data:
+                outcome = _subset(data, "result folder_present message warnings")
         retry = response.headers.get("Retry-After", "")
         raise ToolError(
             code, message or "The nova-ve operation failed.", fields,
@@ -852,10 +914,140 @@ async def _layout(request, principal, credential, args):
 
 
 async def _move_lab(request, principal, credential, args):
+    return await _move_lab_to(request, principal, credential, args, args.target_folder)
+
+
+def _folder_url(path: str) -> str:
+    """A folder as URL path segments, which the folder routes read from the labs root.
+
+    Only URL segments are normalized. A path sent in a body goes as given:
+    dropping its leading slash would turn a refused one into an accepted one.
+    """
+    try:
+        folder = _normalize_folder_path(path)
+    except ValueError as exc:
+        raise ToolError(422, str(exc)) from None
+    if not folder:
+        raise ToolError(422, "Name a folder; the labs root cannot be used here.")
+    return quote(folder)
+
+
+def _listed_labs(labs_listed: list[dict]) -> list[dict]:
+    return [_subset(lab, "file path owner nodes_running") for lab in labs_listed]
+
+
+async def _list_folders(request, principal, credential, args):
+    folder = _folder_url(args.path) if args.path else ""
+    data = (await _rest(request, credential, "GET", f"/api/folders/{folder}"))["data"]
+    folders, more_folders = _page(data["folders"], args.offset, args.limit)
+    found, more_labs = _page(data["labs"], args.offset, args.limit)
+    return {
+        "folders": [_subset(entry, "name path owner") for entry in folders], "labs": _listed_labs(found),
+        "next_offset": more_folders or more_labs,
+    }
+
+
+async def _list_shared_labs(request, principal, credential, args):
+    data = (await _rest(request, credential, "GET", "/api/folders/"))["data"]
+    found, offset = _page([lab for lab in data["labs"] if lab["path"].startswith("/Shared/")], args.offset, args.limit)
+    return {"labs": _listed_labs(found), "next_offset": offset}
+
+
+async def _create_folder(request, principal, credential, args):
+    result = await _rest(request, credential, "POST", "/api/folders/", body=args.model_dump())
+    return result["data"]
+
+
+async def _rename_folder(request, principal, credential, args):
+    result = await _rest(
+        request, credential, "PUT", f"/api/folders/{_folder_url(args.path)}", body={"path": args.new_path},
+    )
+    return result["data"]
+
+
+async def _request_folder_deletion(request, principal, credential, args):
+    result = await _rest(request, credential, "POST", f"/api/folders/_/{_folder_url(args.path)}/delete-approvals")
+    return result["data"]
+
+
+async def _get_folder_deletion(request, principal, credential, args):
+    result = await _rest(
+        request, credential, "GET", f"/api/folders/_/{_folder_url(args.path)}/delete-approvals/{args.approval_id}",
+    )
+    return result["data"]
+
+
+async def _delete_folder(request, principal, credential, args):
+    result = await _rest(request, credential, "POST", f"/api/folders/_/{_folder_url(args.path)}/delete", body={
+        "approval_id": args.approval_id,
+    })
+    return {**result["data"], "approval_id": args.approval_id, "replayed": result.get("replayed", False)}
+
+
+async def _rename_lab(request, principal, credential, args):
     lab = quote(_filename(principal, args.lab))
     result = await _rest(
-        request, credential, "POST", f"/api/labs/_/{lab}/move", body={"target_folder": args.target_folder},
+        request, credential, "POST", f"/api/labs/_/{lab}/rename",
+        body=args.model_dump(include={"name", "filename"}), headers=args.identity_header(),
+    )
+    return result["data"]
+
+
+async def _move_lab_to(request, principal, credential, args, target_folder: str):
+    lab = quote(_filename(principal, args.lab))
+    result = await _rest(
+        request, credential, "POST", f"/api/labs/_/{lab}/move", body={"target_folder": target_folder},
         headers=args.identity_header(),
+    )
+    return result["data"]
+
+
+async def _share_lab(request, principal, credential, args):
+    # Normalizing is safe here: whatever the subfolder holds, the target stays under Shared/.
+    try:
+        subfolder = _normalize_folder_path(args.subfolder)
+    except ValueError as exc:
+        raise ToolError(422, str(exc)) from None
+    return await _move_lab_to(request, principal, credential, args, f"Shared/{subfolder}".rstrip("/"))
+
+
+async def _unshare_lab(request, principal, credential, args):
+    filename = _filename(principal, args.lab)
+    if not filename.startswith("Shared/"):
+        raise ToolError(409, "The lab is not under Shared/.")
+    target = args.target_folder
+    if target is None:
+        async with async_session_maker() as db:
+            lab = await LabService(db).get_lab_by_filename(filename)
+            account = await _find_account(db, lab.owner) if lab else None
+        if account is None:
+            raise ToolError(422, "The lab has no registered owner. Give target_folder.")
+        try:
+            target = account_folder(*account)
+        except ValueError as exc:
+            raise ToolError(409, f"{account[0]} has no folder to move this into: {exc}") from None
+    else:
+        try:
+            normalized = _normalize_folder_path(target)
+        except ValueError as exc:
+            raise ToolError(422, str(exc)) from None
+        if normalized == "Shared" or normalized.startswith("Shared/"):
+            raise ToolError(422, "target_folder must be outside Shared/.")
+    return await _move_lab_to(request, principal, credential, args, target)
+
+
+async def _transfer_lab_owner(request, principal, credential, args):
+    lab = quote(_filename(principal, args.lab))
+    result = await _rest(
+        request, credential, "PUT", f"/api/labs/_/{lab}/owner", body={"owner": args.owner},
+        headers=args.identity_header(),
+    )
+    return result["data"]
+
+
+async def _transfer_folder_owner(request, principal, credential, args):
+    result = await _rest(
+        request, credential, "PUT", f"/api/folders/_/{_folder_url(args.path)}/owner", body={"owner": args.owner},
     )
     return result["data"]
 
@@ -1198,18 +1390,24 @@ async def _list_recordings(request, principal, credential, args):
     return {"recordings": [_subset(item, fields) for item in items], "next_offset": offset}
 
 
-def _redact_console_text(node: dict | None, text: str) -> str:
+def _redact_console_text(node: dict | None, text: str, removed: bool = False) -> str:
     """``text`` read from a node's console, redacted before a tool returns it.
 
     The node's console profile, then the patterns of every shipped profile
-    (which also cover a node without a profile). Stored files keep their
-    original text; only what the tools return is redacted. Blocking: call it
-    through :func:`_redact_console`.
+    (which also cover a node without a profile). ``removed`` marks a node no
+    longer in its lab: its platform is unknown, so every profile's own-platform
+    rules apply too. Stored files keep their original text; only what the tools
+    return is redacted. Blocking: call it through :func:`_redact_console`.
     """
     profile = console_profiles.profile_for_node(node) if isinstance(node, dict) else None
     try:
-        if profile is not None:
-            text = console_profiles.redact_output(profile, text)
+        profiles = [profile] if profile is not None else []
+        if removed:
+            profiles = [
+                each for each in console_profiles.load_profiles().values() if each.redact_local or each.keyless_json
+            ]
+        for each in profiles:
+            text = console_profiles.redact_output(each, text)
         return console_profiles.redact_generic(text)
     except console_profiles.ConsoleProfileError:
         raise ToolError(503, "Console text cannot be redacted right now, so it is not returned.") from None
@@ -1219,11 +1417,12 @@ async def _redact_console(principal, filename: str, node_id: object, text: str) 
     """Read the profile only from an authorized snapshot, then redact off-loop."""
     if not text:
         return text
-    node = None
+    node, removed = None, False
     if node_id is not None:
         _, data = await _authorized_snapshot(principal, filename)
         node = (data.get("nodes") or {}).get(str(node_id))
-    return await asyncio.to_thread(_redact_console_text, node, text)
+        removed = node is None
+    return await asyncio.to_thread(_redact_console_text, node, text, removed)
 
 
 _RUN_FIELDS = "id node_id node_name snippet_id status reason started_at finished_at unresolved_settings headless"
@@ -1253,11 +1452,10 @@ async def _read_recording(request, principal, credential, args):
     )
     # The id is "<node id>--<file>": the route above has already validated it.
     node_dir = args.recording_id.partition("--")[0]
-    text = clean_console_text(result["data"]["text"])
-    if result["data"].get("truncated"):
-        # Only the end of a long log is read: its first line may start inside
-        # a keyword (``cret 0 X``) that no redaction recognizes. Drop it.
-        text = text.partition("\n")[2]
+    # Only the end of a long log is read: its first line may start inside a
+    # keyword that no redaction recognizes, so it is dropped.
+    clean = clean_clipped_text if result["data"].get("truncated") else clean_console_text
+    text = clean(result["data"]["text"])
     text = await _redact_console(principal, filename, int(node_dir) if node_dir.isdigit() else None, text)
     end = args.offset + args.limit
     return {
@@ -1701,8 +1899,8 @@ TOOLS = {
         "console:config", RunConsoleCommands, _run_console_commands,
         False, False),
     "read_console": Tool(
-        "Read the redacted tail of the user's own open console, including on nodes without a console profile. "
-        "This never attaches or types. open is false when no console is open. profile is null for read-only console "
+        "Read the redacted tail of the user's own open telnet console (the node's first or second one), including "
+        "on nodes without a console profile. This never attaches or types. open is false when no console is open. profile is null for read-only console "
         "access with best-effort generic redaction.", "console:config", NodeTarget, _read_console),
     "export_running_config": Tool("Export running configuration using the packaged read-only snippet.", "console:config", HeadlessExport, _export_running_config, idempotent=False),
     "run_readonly_snippet": Tool("Run a supported, read-only snippet matching the node's image.", "console:config", HeadlessRun, _run_readonly_snippet, idempotent=False),
@@ -1750,7 +1948,8 @@ TOOLS = {
                            "labs:write", ApplyEdit, _edit, False, destructive=True, output=EditResult),
     "set_lab_layout": Tool("Save node and network positions at an expected revision.", "labs:write", Layout,
                            _layout, False, destructive=True, output=EditResult),
-    "move_lab": Tool("Move an authorized lab to another visible folder.", "labs:write", MoveLab, _move_lab, False, False, True),
+    "move_lab": Tool("Move an authorized lab to another visible folder. Every node must be stopped.",
+                     "labs:write", MoveLab, _move_lab, False, False, True),
     "clone_lab": Tool("Copy an authorized lab to a new path with stopped nodes.", "labs:write", CloneLab,
                       _clone_lab, False, output=CloneResult),
     "request_lab_deletion": Tool("Ask the signed-in account to review deletion of a whole lab.",
@@ -1801,6 +2000,47 @@ TOOLS = {
     "get_wipe_approval": Tool("Read the status or result of a wipe approval.", "nodes:run", WipeTarget, _check_wipe),
     "wipe_nodes": Tool("Apply a wipe approved by the signed-in account.", "nodes:run", WipeTarget, _apply_wipe, False, destructive=True),
     "wait_for_node": Tool("Wait for an observed running or stopped state.", "nodes:run", WaitNode, _wait),
+    "list_folders": Tool(
+        "List a folder's subfolders and labs with their owners; without path, the whole visible tree. A folder's "
+        "owner comes from its top-level name; a registered lab's owner is its registered account.",
+        "labs:read", ListFolders, _list_folders),
+    "create_folder": Tool(
+        "Create a folder. A relative path is inside the account's own folder; an account limited to its folder "
+        "is refused a leading-slash path outside it. A path that is Shared or starts with Shared/ always means "
+        "the top-level Shared folder, visible to every user.", "labs:write", CreateFolder, _create_folder,
+        False, False),
+    "rename_folder": Tool(
+        "Rename or move a folder with every lab in it; their nodes must be stopped. path is from the labs root. "
+        "A relative new_path is inside the account's own folder; an account limited to its folder is refused a "
+        "leading-slash path outside it. A new_path under Shared/ always means the top-level Shared folder, where "
+        "every user can see and change the labs.", "labs:write", RenameFolder, _rename_folder, False, False, True),
+    "request_folder_deletion": Tool(
+        "Ask the signed-in account to review deletion of a folder and everything in it.",
+        "labs:write", FolderTarget, _request_folder_deletion, False, False, output=FolderDeleteApproval),
+    "get_folder_deletion_approval": Tool("Read the state of a folder deletion approval.", "labs:write",
+                                         FolderDeletionTarget, _get_folder_deletion, output=FolderDeleteApproval),
+    "delete_folder": Tool("Apply an approved folder deletion.", "labs:write", FolderDeletionTarget,
+                          _delete_folder, False, destructive=True, output=FolderDeletionResult),
+    "rename_lab": Tool(
+        "Change a lab's name and file name in the same folder. Every node must be stopped. filename defaults to "
+        "one made from the name.", "labs:write", RenameLab, _rename_lab, False, False, True),
+    "share_lab": Tool(
+        "Move a stopped lab to Shared/, where every user can see and change it. Its registered owner stays.",
+        "labs:write", ShareLab, _share_lab, False, False, True),
+    "unshare_lab": Tool(
+        "Move a stopped lab out of Shared/. target_folder is from the labs root; left out, the lab goes to its "
+        "registered owner's folder.", "labs:write", UnshareLab, _unshare_lab, False, False, True),
+    "list_shared_labs": Tool("List the labs under Shared/.", "labs:read", Page, _list_shared_labs),
+    "transfer_lab_owner": Tool(
+        "Give a stopped lab to another account. It moves into that user's folder, except under Shared/. You can "
+        "transfer your own labs outside Shared/; another user's lab, or any lab under Shared/, needs an admin "
+        "account and, for a token, the admin scope.",
+        "labs:write", TransferLab, _transfer_lab_owner, False, False, True),
+    "transfer_folder_owner": Tool(
+        "Give a folder and its labs to another account; every node must be stopped. It moves into that user's "
+        "folder, except under Shared/. path is from the labs root. You can transfer a folder outside Shared/ "
+        "whose labs are all yours; any other, including one under Shared/, needs an admin account and, for a "
+        "token, the admin scope.", "labs:write", TransferFolder, _transfer_folder_owner, False, False, True),
 }
 
 _OUTPUT_SCHEMAS = {

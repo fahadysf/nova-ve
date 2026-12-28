@@ -6,6 +6,7 @@
   import InfoFields from './InfoFields.svelte';
   import InfoPanel from './InfoPanel.svelte';
   import NetworkInfoContent from './NetworkInfoContent.svelte';
+  import NodeConsoleList from './NodeConsoleList.svelte';
   import NodeForwardList from './NodeForwardList.svelte';
   import { infoPanels, type InfoPanelEntry } from '$lib/stores/infoPanels';
   import { describePlacement, hostNamesStore, primeHostNames } from '$lib/services/cluster';
@@ -62,7 +63,8 @@
       { label: 'ID', value: String(node.id) },
       { label: 'Type', value: String(node.type ?? '—') },
       { label: 'Template', value: String(node.template ?? '—') },
-      { label: 'Console', value: String(node.console ?? '—') },
+      // Console rows render separately via NodeConsoleList (#788) between
+      // the first three fields and the rest, where this field used to sit.
       { label: 'Image', value: String(node.image ?? '—') },
       { label: 'CPU', value: `${node.cpu ?? 0} vCPU` },
       { label: 'RAM', value: `${node.ram ?? 0} MB` },
@@ -121,7 +123,10 @@
         {#if entry.kind === 'node'}
           {@const node = nodesById[String(entry.refId)]}
           {#if node}
-            <InfoFields fields={nodeFields(node, hostNames)} />
+            {@const fields = nodeFields(node, hostNames)}
+            <InfoFields fields={fields.slice(0, 3)} />
+            <NodeConsoleList {labId} {node} />
+            <InfoFields fields={fields.slice(3)} />
             {#if node.status === 2}
               <NodeForwardList {labId} {node} />
             {/if}

@@ -526,6 +526,12 @@ class TestRestAllowlist:
             # The approval screen: a credential never decides its own wipe.
             ("GET", "/api/labs/_/wipe-approvals"),
             ("POST", "/api/labs/_/wipe-approvals/some-id/decision"),
+            # #782: nor its own folder deletion.
+            ("GET", "/api/folders/_/delete-approvals"),
+            ("POST", "/api/folders/_/delete-approvals/some-id/decision"),
+            # The config-restore approval screen is a person's too (#767).
+            ("GET", "/api/labs/_/config-restore-approvals"),
+            ("POST", "/api/labs/_/config-restore-approvals/some-id/decision"),
             # The lab assistant sends lab text to a model endpoint.
             ("GET", "/api/lab-assistant/status"),
             ("POST", "/api/lab-assistant/turns"),
@@ -549,7 +555,7 @@ class TestRestAllowlist:
     @pytest.mark.parametrize(
         "method, path",
         sorted(
-            (method, path.replace("{lab_path:path}", "top.json").replace("{folder_path:path}", "lanes").replace("{node_id}", "1").replace("{network_id}", "1"))
+            (method, path.replace("{lab_path:path}", "top.json").replace("{folder_path:path}", "lanes").replace("{node_id}", "1").replace("{network_id}", "1").replace("{backup_name}", "20260101T000000Z-stopped.tar"))
             for method, path in api_tokens._INTERACTIVE_PAT_ROUTES
         ),
     )
@@ -619,6 +625,213 @@ class TestRestAllowlist:
         approval = requested.json()["data"]
         assert (approval["state"], approval["credential_name"], approval["actor"]) == ("pending", "runner", "alice")
         assert auth_reason(decided) == "session_required"
+
+    async def test_a_token_requests_a_restore_but_only_a_session_decides_it(self, http, engine, monkeypatch):
+        """#767 task 12a: the token's POST restore stores a pending approval —
+        nothing is restored — and the queue and decision refuse the token."""
+        from app.routers import lab_operations
+
+        async def observed(runtime, lab_id, node_ids):
+            return {node_id: {"state": "stopped"} for node_id in node_ids}
+
+        def fake_review(self, lab_data, node_id, archive_name, acknowledge_mismatch=False):
+            return {
+                "current": {"kind": "disk", "identity": "virtioa.qcow2"},
+                "archive": {
+                    "name": archive_name, "manifest_sha256": "b" * 64,
+                    "template": "docker", "image": None, "method": "stopped-clean",
+                    "consistency": "stopped-clean", "captured_at": "2026-01-01T00:00:00Z",
+                },
+                "mismatches": [], "warnings": [],
+                "effects": {"requires_stopped": True, "downtime": "d", "summary": "s"},
+                "counts": {"create": 0, "replace": 0, "unchanged": 0, "disk_only": 0},
+                "files": [],
+                "acknowledgement_required": False, "acknowledged": False,
+                "executable": True, "review_digest": "c" * 64,
+            }
+
+        reached = []
+
+        def fake_restore(self, lab_data, node_id, archive_name, review_digest,
+                         acknowledge_mismatch=False, **kwargs):
+            reached.append((node_id, archive_name, review_digest))
+            return {"outcome": "restored"}
+
+        monkeypatch.setattr(lab_operations, "_snapshot", observed)
+        monkeypatch.setattr(
+            "app.services.node_runtime_service.NodeRuntimeService.review_config_backup_restore", fake_review)
+        monkeypatch.setattr(
+            "app.services.node_runtime_service.NodeRuntimeService.restore_config_backup", fake_restore)
+        monkeypatch.setattr(
+            "app.routers.lab_config_restore_approvals._recipe_canonical",
+            lambda node: {"notes": "recipe", "files": [{"path": "/config/config.boot", "optional": False}]})
+        seed(engine, user_row("alice"))
+        token = await mint(engine, scopes=["console:config"], name="cfgbot")
+        url = "/api/labs/top.json/nodes/1/config-backups/20260101T000000Z-stopped.tar"
+
+        requested = await http.post(f"{url}/restore", json={}, headers=bearer(token))
+        listed = await http.get("/api/labs/_/config-restore-approvals", headers=bearer(token))
+        decided = await http.post(
+            "/api/labs/_/config-restore-approvals/some-id/decision",
+            json={"approve": True}, headers=bearer(token))
+
+        assert requested.status_code == 201, requested.text
+        approval = requested.json()["data"]
+        assert (approval["state"], approval["operation"], approval["actor"]) == ("pending", "config_restore", "alice")
+        assert approval["review_digest"] == "c" * 64
+        assert reached == []
+        assert (listed.status_code, auth_reason(listed)) == (403, "session_required")
+        assert (decided.status_code, auth_reason(decided)) == (403, "session_required")
+
+    async def test_a_tokens_nvram_restore_is_decided_by_the_account_and_applied_once(
+        self, http, engine, labs, monkeypatch
+    ):
+        """#796 task 12: the token's POST restore computes the review and stores
+        a pending approval; the account's session decides; only the requesting
+        token applies it, once, and a repeat call replays the outcome."""
+        from app.config import get_settings
+        from app.services.runtime.iol import IolLauncher
+
+        settings = get_settings()
+        lab_file = settings.LABS_DIR / "top.json"
+        document = json.loads(lab_file.read_text())
+        lab_id = document["id"]
+        document["nodes"]["1"] = {
+            "id": 1, "name": "iol-1", "type": "iol", "template": "iol",
+            "image": "i86bi-linux-l3", "console": "telnet", "ram": 1024,
+            "ethernet": 4, "interfaces": [], "extras": {"nvram": 1024},
+        }
+        lab_file.write_text(json.dumps(document))
+        work_dir = settings.TMP_DIR / lab_id / "1"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        application_id = IolLauncher.application_id(lab_id, 1, set())
+        (work_dir / f"nvram_{application_id:05d}").write_bytes(b"initial-config")
+
+        async def observed(runtime, lab_id_arg, node_ids):
+            return {node_id: {"state": "stopped"} for node_id in node_ids}
+
+        reached = []
+
+        def fake_restore(
+            self, lab_data, node_id, name, review_digest, acknowledge_mismatch=False
+        ):
+            reached.append((node_id, name, review_digest, acknowledge_mismatch))
+            return {
+                "outcome": "selected",
+                "active": {"name": name, "sha256": "d" * 64, "active": True},
+                "next_boot": "Saved",
+            }
+
+        monkeypatch.setattr("app.routers.lab_operations._snapshot", observed)
+        monkeypatch.setattr(
+            NodeRuntimeService, "restore_nvram_recovery_point", fake_restore
+        )
+        point = NodeRuntimeService().capture_nvram_recovery_point(document, 1, "base")["name"]
+        review = NodeRuntimeService().review_nvram_recovery_restore(document, 1, point)
+        seed(engine, with_session("alice", "user"))
+        token = await mint(engine, scopes=["console:config"], name="nvrambot")
+        url = f"/api/labs/top.json/nodes/1/nvram-recovery-points/{point}"
+
+        requested = await http.post(f"{url}/restore", json={}, headers=bearer(token))
+        with_digest = await http.post(
+            f"{url}/restore", json={"review_digest": "c" * 64}, headers=bearer(token)
+        )
+
+        for response in (requested, with_digest):
+            assert response.status_code == 202, response.text
+            approval = response.json()["data"]
+            assert (approval["state"], approval["operation"]) == ("pending", "nvram_restore")
+            assert approval["review_digest"] == review["review_digest"]
+        assert reached == []
+        listed = await http.get("/api/labs/_/config-restore-approvals", headers=bearer(token))
+        assert (listed.status_code, auth_reason(listed)) == (403, "session_required")
+
+        approval = requested.json()["data"]
+        decided = await http.post(
+            f"/api/labs/_/config-restore-approvals/{approval['id']}/decision",
+            json={"approve": True}, cookies=session_cookies("alice"))
+        applied = await http.post(
+            f"{url}/apply-restore", json={"approval_id": approval["id"]}, headers=bearer(token))
+        replayed = await http.post(
+            f"{url}/apply-restore", json={"approval_id": approval["id"]}, headers=bearer(token))
+        by_session = await http.post(
+            f"{url}/apply-restore", json={"approval_id": approval["id"]},
+            cookies=session_cookies("alice"))
+
+        assert (decided.status_code, decided.json()["data"]["state"]) == (200, "approved")
+        assert (applied.status_code, applied.json()["replayed"]) == (200, False)
+        assert applied.json()["data"]["outcome"] == "selected"
+        assert (replayed.status_code, replayed.json()["replayed"]) == (200, True)
+        assert reached == [(1, point, review["review_digest"], False)]
+        assert (by_session.status_code, by_session.json()["reason"]) == (403, "credential_required")
+
+    async def test_a_token_applies_its_approved_restore_end_to_end(self, http, engine, monkeypatch):
+        """#767 task 12b: request → approve (the account's session) → apply
+        (the requesting token) runs exactly once and replays; a session cannot
+        apply, and a token without ``console:config`` is refused at the door."""
+        from app.routers import lab_operations
+
+        async def observed(runtime, lab_id, node_ids):
+            return {node_id: {"state": "stopped"} for node_id in node_ids}
+
+        def fake_review(self, lab_data, node_id, archive_name, acknowledge_mismatch=False):
+            return {
+                "current": {"kind": "disk", "identity": "virtioa.qcow2"},
+                "archive": {
+                    "name": archive_name, "manifest_sha256": "b" * 64,
+                    "template": "docker", "image": None, "method": "stopped-clean",
+                    "consistency": "stopped-clean", "captured_at": "2026-01-01T00:00:00Z",
+                },
+                "mismatches": [], "warnings": [],
+                "effects": {"requires_stopped": True, "downtime": "d", "summary": "s"},
+                "counts": {"create": 0, "replace": 0, "unchanged": 0, "disk_only": 0},
+                "files": [],
+                "acknowledgement_required": False, "acknowledged": False,
+                "executable": True, "review_digest": "c" * 64,
+            }
+
+        reached = []
+
+        def fake_restore(self, lab_data, node_id, archive_name, review_digest,
+                         acknowledge_mismatch=False, **kwargs):
+            reached.append((node_id, archive_name, review_digest, acknowledge_mismatch))
+            return {"archive": {"name": archive_name, "manifest_sha256": "b" * 64},
+                    "review_digest": review_digest, "counts": {}, "outcome": "restored"}
+
+        monkeypatch.setattr(lab_operations, "_snapshot", observed)
+        monkeypatch.setattr(
+            "app.services.node_runtime_service.NodeRuntimeService.review_config_backup_restore", fake_review)
+        monkeypatch.setattr(
+            "app.services.node_runtime_service.NodeRuntimeService.restore_config_backup", fake_restore)
+        monkeypatch.setattr(
+            "app.routers.lab_config_restore_approvals._recipe_canonical",
+            lambda node: {"notes": "recipe", "files": [{"path": "/config/config.boot", "optional": False}]})
+        seed(engine, with_session("alice", "user"))
+        token = await mint(engine, scopes=["console:config"], name="cfgbot")
+        reader = await mint(engine, scopes=["labs:read"], name="reader")
+        url = "/api/labs/top.json/nodes/1/config-backups/20260101T000000Z-stopped.tar"
+        apply_url = f"{url}/apply-restore"
+
+        requested = await http.post(f"{url}/restore", json={}, headers=bearer(token))
+        approval = requested.json()["data"]
+        decided = await http.post(
+            f"/api/labs/_/config-restore-approvals/{approval['id']}/decision",
+            json={"approve": True}, cookies=session_cookies("alice"))
+        applied = await http.post(apply_url, json={"approval_id": approval["id"]}, headers=bearer(token))
+        replayed = await http.post(apply_url, json={"approval_id": approval["id"]}, headers=bearer(token))
+        by_session = await http.post(
+            apply_url, json={"approval_id": approval["id"]}, cookies=session_cookies("alice"))
+        by_reader = await http.post(apply_url, json={"approval_id": approval["id"]}, headers=bearer(reader))
+
+        assert requested.status_code == 201, requested.text
+        assert (decided.status_code, decided.json()["data"]["state"]) == (200, "approved")
+        assert (applied.status_code, applied.json()["replayed"]) == (200, False)
+        assert applied.json()["approval_id"] == approval["id"]
+        assert applied.json()["data"]["outcome"] == "restored"
+        assert (replayed.status_code, replayed.json()["replayed"]) == (200, True)
+        assert reached == [(1, "20260101T000000Z-stopped.tar", "c" * 64, False)]
+        assert (by_session.status_code, by_session.json()["reason"]) == (403, "credential_required")
+        assert (by_reader.status_code, auth_reason(by_reader)) == (403, "insufficient_scope")
 
     async def test_an_unknown_route_is_a_plain_404_not_a_token_error(self, http, engine):
         seed(engine, user_row("alice"))
@@ -761,6 +974,11 @@ class TestLabPrefix:
             ("POST", "/api/folders/"),
             ("DELETE", "/api/folders/{folder_path:path}"),
             ("PUT", "/api/folders/{folder_path:path}"),
+            ("PUT", "/api/folders/_/{folder_path:path}/owner"),
+            ("PUT", "/api/labs/_/{lab_path:path}/owner"),
+            ("POST", "/api/folders/_/{folder_path:path}/delete-approvals"),
+            ("GET", "/api/folders/_/{folder_path:path}/delete-approvals/{approval_id}"),
+            ("POST", "/api/folders/_/{folder_path:path}/delete"),
         ],
     )
     async def test_a_restricted_token_cannot_list_or_change_collections(self, http, engine, method, template):
@@ -768,9 +986,9 @@ class TestLabPrefix:
         raw = await mint(engine, scopes=["labs:read", "labs:write"], name="collections")
         restrict(engine, raw, "lanes/alpha")
 
-        response = await http.request(
-            method, template.replace("{folder_path:path}", "lanes/alpha/deep"), json={"path": "lanes/alpha"}, headers=bearer(raw)
-        )
+        url = template.replace("{folder_path:path}", "lanes/alpha/deep").replace("{lab_path:path}", "lanes/alpha/lab.json")
+        url = url.replace("{approval_id}", "some-id")
+        response = await http.request(method, url, json={"path": "lanes/alpha", "owner": "alice"}, headers=bearer(raw))
 
         # Whole-folder operations that are a person's say so; the rest are
         # refused because a restriction cannot narrow a collection.
@@ -884,7 +1102,10 @@ class TestRouteList:
         reads = {key for key in api_tokens.REST_PAT_ROUTES if key[0] == "GET"}
         write_reviews = {key for key in reads if api_tokens.REST_PAT_ROUTES[key] == api_tokens.SCOPE_LABS_WRITE}
 
-        assert write_reviews == {("GET", "/api/labs/{lab_path:path}/delete-approvals/{approval_id}")}
+        assert write_reviews == {
+            ("GET", "/api/labs/{lab_path:path}/delete-approvals/{approval_id}"),
+            ("GET", "/api/folders/_/{folder_path:path}/delete-approvals/{approval_id}"),
+        }
 
     def test_token_management_is_session_only_including_for_administrators(self):
         management = {key for key in api_tokens.REST_SESSION_ONLY_ROUTES if key[1].startswith("/api/account/api-tokens")}

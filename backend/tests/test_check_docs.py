@@ -225,6 +225,21 @@ def test_paths_report_repository_paths_that_do_not_exist(repo: PathType) -> None
     ]
 
 
+def test_paths_allow_future_files_in_implementation_plans_only(repo: PathType) -> None:
+    write(
+        repo,
+        "docs/superpowers/plans/feature.md",
+        "Create `backend/app/services/future.py`.\n",
+    )
+    write(repo, "README.md", "Create `backend/app/services/future.py`.\n")
+
+    found = check_docs.check_paths(repo)
+
+    assert [(f.location, f.message) for f in found] == [
+        ("README.md:1", "`backend/app/services/future.py` does not exist in the repository")
+    ]
+
+
 # --------------------------------------------------------------------------
 # private terms
 # --------------------------------------------------------------------------

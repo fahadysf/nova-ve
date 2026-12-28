@@ -95,6 +95,10 @@ class ConsoleLab:
         return session, device
 
     async def open(self, *, node_id=NODE_ID, user=ADMIN, mode="primary"):
+        """Open the node's telnet console; ``mode="second"`` gives the node a graphical primary console first."""
+        if mode == "second":
+            self.lab_data["nodes"][str(NODE_ID)].update(console="vnc", second_console="telnet")
+
         @contextmanager
         def request_open(payload):
             self.events.append(payload)
@@ -103,7 +107,7 @@ class ConsoleLab:
 
         return await self.service.open_console(
             user=user, lab_file=self.lab_file, lab_id=LAB_ID, lab_data=self.lab_data, node_id=node_id,
-            request_open=request_open, console=mode, audit=self.audit,
+            request_open=request_open, audit=self.audit,
         )
 
     def audit(self, action, detail):
@@ -270,6 +274,16 @@ async def test_open_wakes_with_only_enter_and_stops_at_the_first_visible_line(ma
     assert lab.events == [{"node_id": NODE_ID, "console": "second", "lab_id": LAB_ID}]
     assert not second.console_busy and not lab.service.busy(ADMIN.username)
     assert_audit(lab, "opened", mode="second", presses=presses)
+
+
+async def test_read_console_reads_the_telnet_second_console(make_console):
+    lab = make_console()
+    lab.lab_data["nodes"][str(NODE_ID)].update(console="https", second_console="telnet")
+    lab.attach(mode="second", initial="R1#")
+
+    read = lab.service.read_console(user=ADMIN, lab_file=lab.lab_file, lab_id=LAB_ID, node_id=NODE_ID, lab_data=lab.lab_data)
+
+    assert (read["open"], read["text"]) == (True, "R1#")
 
 
 async def test_open_redacts_output_that_appears_after_the_wake(make_console):

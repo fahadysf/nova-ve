@@ -50,7 +50,7 @@ function fakeApi(options: { user?: Record<string, unknown>; userFailure?: boolea
     if (path === '/users/alice' && method === 'PATCH') {
       return { code: 200, status: 'success', message: 'ok', data: { ...(init?.body as object) } };
     }
-    if (path.startsWith('/labs/_/') && path.endsWith('-approvals')) {
+    if (/^\/(labs|folders)\/_\/[a-z-]+-approvals$/.test(path)) {
       return { code: 200, status: 'success', message: 'ok', data: { approvals: [] } };
     }
     throw new Error(`unexpected request ${method} ${path}`);

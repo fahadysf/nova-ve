@@ -278,6 +278,124 @@ def test_permits_lab_matches_a_folder_or_a_single_lab(prefix, filename, expected
     assert principal.permits_lab(filename) is expected
 
 
+def test_the_config_backup_diff_route_needs_the_console_config_scope():
+    """#767 task 5: reviewed diffs are a console:config read like capture and download."""
+    key = ("POST", "/api/labs/{lab_path:path}/nodes/{node_id}/config-backups/diff")
+
+    assert api_tokens.required_scope(*key) == (True, api_tokens.SCOPE_CONSOLE_CONFIG)
+    assert key not in api_tokens._INTERACTIVE_PAT_ROUTES
+    assert api_tokens.is_session_only(*key) is False
+
+
+def test_the_config_backup_restore_review_route_needs_the_console_config_scope():
+    """#767 task 6: restore previews are console:config reads like capture and diff."""
+    key = (
+        "POST",
+        "/api/labs/{lab_path:path}/nodes/{node_id}/config-backups/{backup_name}/restore-review",
+    )
+
+    assert api_tokens.required_scope(*key) == (True, api_tokens.SCOPE_CONSOLE_CONFIG)
+    assert key not in api_tokens._INTERACTIVE_PAT_ROUTES
+    assert api_tokens.is_session_only(*key) is False
+
+
+def test_the_config_backup_restore_route_is_a_token_approval_request_now():
+    """#767 task 12a: a token's POST restore no longer executes — it creates a
+    pending approval the account's signed-in user must decide."""
+    key = (
+        "POST",
+        "/api/labs/{lab_path:path}/nodes/{node_id}/config-backups/{backup_name}/restore",
+    )
+
+    assert api_tokens.required_scope(*key) == (True, api_tokens.SCOPE_CONSOLE_CONFIG)
+    assert key not in api_tokens._INTERACTIVE_PAT_ROUTES
+    assert api_tokens.is_session_only(*key) is False
+    principal = api_tokens.PatPrincipal(user=None, id=None, scopes=frozenset(api_tokens.SCOPES))
+    denial = api_tokens.rest_access_denial(principal, *key)
+    assert denial is None
+
+
+def test_the_config_restore_approval_read_needs_the_console_config_scope():
+    """#767 task 12a: the token follows its approval like the wipe one."""
+    key = (
+        "GET",
+        "/api/labs/{lab_path:path}/nodes/{node_id}/config-backups/"
+        "{backup_name}/restore/approvals/{approval_id}",
+    )
+
+    assert api_tokens.required_scope(*key) == (True, api_tokens.SCOPE_CONSOLE_CONFIG)
+    assert key not in api_tokens._INTERACTIVE_PAT_ROUTES
+    assert api_tokens.is_session_only(*key) is False
+
+
+def test_the_config_restore_queue_and_decision_are_session_only():
+    """#767 task 12a: a credential never lists the queue it could be decided from."""
+    list_key = ("GET", "/api/labs/_/config-restore-approvals")
+    decision_key = ("POST", "/api/labs/_/config-restore-approvals/{approval_id}/decision")
+
+    for key in (list_key, decision_key):
+        assert api_tokens.is_session_only(*key) is True
+        assert api_tokens.required_scope(*key) == (False, None)
+        principal = api_tokens.PatPrincipal(user=None, id=None, scopes=frozenset(api_tokens.SCOPES))
+        denial = api_tokens.rest_access_denial(principal, *key)
+        assert denial is not None and denial["reason"] == "session_required"
+
+
+def test_the_config_restore_apply_route_is_the_requesting_tokens():
+    """#767 task 12b: applying an approved restore is the token's own write —
+    a token with the scope may call it, and it is neither session-only nor
+    one of a person's interactive routes."""
+    key = (
+        "POST",
+        "/api/labs/{lab_path:path}/nodes/{node_id}/config-backups/{backup_name}/apply-restore",
+    )
+
+    assert api_tokens.required_scope(*key) == (True, api_tokens.SCOPE_CONSOLE_CONFIG)
+    assert key not in api_tokens._INTERACTIVE_PAT_ROUTES
+    assert api_tokens.is_session_only(*key) is False
+    principal = api_tokens.PatPrincipal(user=None, id=None, scopes=frozenset(api_tokens.SCOPES))
+    assert api_tokens.rest_access_denial(principal, *key) is None
+
+
+# ---------------------------------------------------------------------------
+# NVRAM recovery points (#796, task 10)
+# ---------------------------------------------------------------------------
+
+_NVRAM = "/api/labs/{lab_path:path}/nodes/{node_id}/nvram-recovery-points"
+
+
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("GET", _NVRAM),
+        ("POST", _NVRAM),
+        ("POST", f"{_NVRAM}/compare"),
+        ("GET", f"{_NVRAM}/{{point_name}}"),
+        ("DELETE", f"{_NVRAM}/{{point_name}}"),
+        ("POST", f"{_NVRAM}/{{point_name}}/restore-review"),
+        ("POST", f"{_NVRAM}/{{point_name}}/restore"),
+        ("POST", f"{_NVRAM}/{{point_name}}/apply-restore"),
+    ],
+)
+def test_nvram_recovery_routes_need_the_console_config_scope(method, path):
+    """#796 task 10: history reads and selection changes are console:config,
+    the same lane as the legacy snapshot routes and config-backup restores."""
+    key = (method, path)
+
+    assert api_tokens.required_scope(*key) == (True, api_tokens.SCOPE_CONSOLE_CONFIG)
+    assert key not in api_tokens._INTERACTIVE_PAT_ROUTES
+    assert api_tokens.is_session_only(*key) is False
+
+
+def test_the_nvram_recovery_apply_restore_is_registered_for_task_12():
+    """Task 12 binds the requesting token's approval to the apply route, as
+    for config-backup restores; a scoped token may call it today."""
+    key = ("POST", f"{_NVRAM}/{{point_name}}/apply-restore")
+
+    principal = api_tokens.PatPrincipal(user=None, id=None, scopes=frozenset(api_tokens.SCOPES))
+    assert api_tokens.rest_access_denial(principal, *key) is None
+
+
 # ---------------------------------------------------------------------------
 # Issuance
 # ---------------------------------------------------------------------------

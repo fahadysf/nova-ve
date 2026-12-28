@@ -390,6 +390,9 @@ class ConsoleProfile:
     revision: str
     config: ConfigRules | None = None
     snapshot: SnapshotRules | None = None
+    #: Redaction of this platform's own output only (:func:`redact_generic` leaves it out).
+    redact_local: tuple[str, ...] = ()
+    keyless_json: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -652,7 +655,7 @@ def _profile_from_mapping(document: object, source: str) -> ConsoleProfile:
         document, source,
         allowed=(
             "version", "id", "name", "console", "prompt", "modes", "pager", "errors",
-            "flows", "verbs", "redact", "limits", "defaults", "config", "snapshot",
+            "flows", "verbs", "redact", "redact_local", "keyless_json", "limits", "defaults", "config", "snapshot",
         ),
         required=("version", "id", "name", "console", "prompt", "modes", "errors", "flows", "verbs", "limits"),
     )
@@ -712,11 +715,16 @@ def _profile_from_mapping(document: object, source: str) -> ConsoleProfile:
         raise SnippetDefinitionError("verbs.blocked_words repeats a word.")
 
     redact = _patterns(document.get("redact") or [], "redact", low=0, high=32)
-    for index, pattern in enumerate(redact):
-        if re.compile(pattern).groups < 1:
-            raise SnippetDefinitionError(
-                f"redact[{index}] must capture the text to keep (group 1); the rest of the match is redacted."
-            )
+    redact_local = _patterns(document.get("redact_local") or [], "redact_local", low=0, high=16)
+    for where, patterns in (("redact", redact), ("redact_local", redact_local)):
+        for index, pattern in enumerate(patterns):
+            if re.compile(pattern).groups < 1:
+                raise SnippetDefinitionError(
+                    f"{where}[{index}] must capture the text to keep (group 1); the rest of the match is redacted."
+                )
+    keyless_json = document.get("keyless_json", False)
+    if not isinstance(keyless_json, bool):
+        raise SnippetDefinitionError("keyless_json must be true or false.")
 
     limits = _parse_limits(document["limits"])
     config = _parse_config(document["config"], modes, flows) if document.get("config") is not None else None
@@ -753,6 +761,11 @@ def _profile_from_mapping(document: object, source: str) -> ConsoleProfile:
         },
         "redact": list(redact), "limits": vars(limits), "defaults": defaults,
     }
+    # Only when set, so the revision of a profile without them stays what it was.
+    if redact_local:
+        canonical["redact_local"] = list(redact_local)
+    if keyless_json:
+        canonical["keyless_json"] = True
     if config is not None:
         canonical["config"] = {
             **vars(config),
@@ -778,7 +791,7 @@ def _profile_from_mapping(document: object, source: str) -> ConsoleProfile:
         modes=MappingProxyType(modes), pager=pager, errors=errors, flows=flows,
         read_only=read_only, diagnostic=diagnostic, deny=deny, blocked_words=frozenset(words),
         redact=redact, limits=limits, defaults=MappingProxyType(defaults), revision=revision, config=config,
-        snapshot=snapshot,
+        snapshot=snapshot, redact_local=redact_local, keyless_json=keyless_json,
     )
     if snapshot is not None and classify_command(profile, snapshot.export) != READ_ONLY:
         raise SnippetDefinitionError("snapshot.export must be a command this profile classes read-only.")
@@ -1106,7 +1119,93 @@ def _withhold_key_blocks(lines: list[str]) -> list[str]:
     return kept
 
 
-def _redact(patterns: Sequence[str], text: str) -> str:
+#: A JSON key holding a secret, with its value on the lines that follow: how
+#: PAN-OS prints an uncommitted change (#790). Matched on a right-stripped line.
+_JSON_SECRET_KEYS = (
+    r"phash|password|bind-password|secure-proxy-password|group-password|uninstall-password|wmi-password|"
+    r"passphrase|passcode|secret|client-secret|secret-access-key|access-key-id|key|api-key|auth-key|authkey|"
+    r"vm-auth-key|auth-code|private-key|master-key|agent-override-key|agent-user-override-key|authentication-key|"
+    r"authpwd|privpwd|community|snmp-community-string|kerberos-keytab|fixed"
+)
+_JSON_SECRET_OPEN_RE = re.compile(rf'(?i)"({_JSON_SECRET_KEYS})"[ \t]*:(?:[ \t]*[{{\[])?$')
+#: With ``keyless_json``: ``value`` is what PAN-OS calls an HTTP header's token.
+_JSON_KEYLESS_OPEN_RE = re.compile(rf'(?i)"({_JSON_SECRET_KEYS}|value)"[ \t]*:(?:[ \t]*[{{\[])?$')
+#: Lines of such an object that hold no value: punctuation, ``"@attribute": "x",`` and a key opening another level.
+_JSON_STRUCTURE_RE = re.compile(
+    r'[{}\[\], \t]*+|"@[^"]*+"[ \t]*+:[ \t]*+"[^"]*+",?|"[^"]*+"[ \t]*+:(?:[ \t]*+[{\[])?'
+)
+#: A string on a line of its own that closes an object or an array, or is followed by more of it.
+_JSON_BARE_RE = re.compile(r'"(?:[^"\\]|\\.)*+"(?:[}\]]++,?+|,)')
+#: The same line while the device is still printing it: the last one, not yet closed.
+_JSON_PARTIAL_RE = re.compile(r'"(?:[^"\\]|\\.)*+"?+[}\], ]*+')
+_JSON_KEY_END_RE = re.compile(r'"[ \t]*+:(?:[ \t]*+[{\[])?$')
+#: A command whose output is filtered: a key line shown need not belong to the values under it.
+_JSON_FILTER_RE = re.compile(r"\|[ \t]*+(?:match|except)[ \t]")
+_JSON_STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*+(?:"|$)')
+#: The device is back at its prompt: the object ended, or its end was never shown. PAN-OS and Junos
+#: (``user@host>``), a shell or VyOS (``user@host:path$``) and IOS (``Router#``, ``Router(config)#``).
+_JSON_END_RE = re.compile(
+    r"\[edit|[A-Za-z0-9._-]++@[A-Za-z0-9._()-]++(?::[^ \t$#>]*+)?[>#$]|[A-Za-z0-9._-]++(?:\([A-Za-z0-9_+.-]++\))?[>#]"
+)
+
+
+def _withhold_json_secrets(lines: list[str], keyless: bool = False) -> list[str]:
+    """``lines`` with the values of secret JSON objects spread over several lines replaced.
+
+    From a line that ends in such a key, every line that is not JSON structure
+    is redacted until the braces close or a prompt shows. With ``keyless``, so is
+    a string on a line of its own that no key line accounts for. One pass.
+    """
+    kept: list[str] = []
+    depth: int | None = None  # ``None`` outside such an object.
+    # With ``keyless``: a key line above still owes its value (``listing``: an array), and the
+    # output is filtered, so what a key line owes is unknown.
+    owed = listing = filtered = False
+    opens = _JSON_KEYLESS_OPEN_RE if keyless else _JSON_SECRET_OPEN_RE
+    for number, line in enumerate(lines, 1):
+        ending = "\r" if line.endswith("\r") else ""
+        body = line.strip()
+        mark = body[:1] if body[:1] in ("+", "-") else ""  # ``show config diff``.
+        body = body[len(mark):].lstrip()
+        if keyless and len(line) <= MAX_REDACT_LINE:
+            if _JSON_END_RE.match(body):
+                filtered = _JSON_FILTER_RE.search(body) is not None
+            orphan = _JSON_PARTIAL_RE if number == len(lines) else _JSON_BARE_RE
+            if depth is None and (filtered or not owed) and orphan.fullmatch(body):
+                # Its key is not on screen (``| match``, or scrolled out of the tail): it may be any secret.
+                closers = body[len(body.rstrip("}], \t")):]
+                line = line[: len(line) - len(line.lstrip())] + mark + REDACTED + closers + ending
+            elif _JSON_KEY_END_RE.search(body):
+                owed, listing = True, body.endswith("[")
+            elif body.startswith("[") and not body.startswith(("[]", "[edit", REDACTED)):
+                listing = True
+                owed = owed and body.endswith(("[", ","))
+            elif body and not _JSON_STRUCTURE_RE.fullmatch(body):
+                owed = owed and listing and body.endswith((",", REDACTED)) and not body.endswith("},")
+        if depth is not None and body and len(line) <= MAX_REDACT_LINE:
+            if _JSON_END_RE.match(body) or (depth == 0 and body[0] not in '{["'):
+                depth = None
+            else:
+                # The brackets of the markers are not JSON: redacting a redacted line must not change it.
+                seen = body.replace(REDACTED_KEY_BLOCK, "").replace(REDACTED, "")
+                if not _JSON_STRUCTURE_RE.fullmatch(seen):
+                    closers = seen[len(seen.rstrip("}], \t")):]
+                    line = line[: len(line) - len(line.lstrip())] + mark + REDACTED + closers + ending
+                    seen = closers
+                if depth == 0 and not _JSON_STRUCTURE_RE.fullmatch(body):
+                    depth = None  # The one value after a key without braces.
+                if depth is not None:
+                    bare = _JSON_STRING_RE.sub("", seen)
+                    depth += bare.count("{") + bare.count("[") - bare.count("}") - bare.count("]")
+                    if depth <= 0:
+                        depth = None
+        if depth is None and len(line) <= MAX_REDACT_LINE and opens.search(line.rstrip()):
+            depth = int(line.rstrip().endswith(("{", "[")))
+        kept.append(line)
+    return kept
+
+
+def _redact(patterns: Sequence[str], text: str, keyless: bool = False) -> str:
     if not text:
         return text
     compiled = [re.compile(pattern) for pattern in patterns]
@@ -1114,7 +1213,7 @@ def _redact(patterns: Sequence[str], text: str) -> str:
     def replace(match: re.Match[str]) -> str:
         return match.group(1) + REDACTED if match.end() > match.end(1) else match.group(0)
 
-    lines = _withhold_key_blocks(text.split("\n"))
+    lines = _withhold_json_secrets(_withhold_key_blocks(text.split("\n")), keyless)
     for position, line in enumerate(lines):
         ending = "\r" if line.endswith("\r") else ""
         body = line[: len(line) - len(ending)]
@@ -1138,7 +1237,7 @@ def redact_output(profile: ConsoleProfile, text: str) -> str:
     becomes ``[redacted]``. Lines longer than :data:`MAX_REDACT_LINE` are
     withheld whole, so the work stays linear in the output size.
     """
-    return _redact(profile.redact, text)
+    return _redact((*profile.redact, *profile.redact_local), text, profile.keyless_json)
 
 
 def redact_generic(text: str) -> str:

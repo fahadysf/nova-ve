@@ -84,6 +84,17 @@ jobs:
       - name: Run frontend unit tests
         run: npm test
 
+      # #729: the floating-console Playwright spec previously never
+      # gated main — it needs a browser and a dev server. The config's
+      # webServer block starts Vite; this step installs Chromium and
+      # gates that one spec (other specs need a live backend and stay
+      # local-only).
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run floating-console e2e spec
+        run: npm run test:e2e -- tests/e2e/floating_console.spec.ts
+
       - name: Build frontend
         run: npm run build
 

@@ -79,7 +79,7 @@ DENIED_ROUTE_FRAGMENTS: tuple[str, ...] = ("/export", "/capture")
 
 # The approval queues (``/api/labs/_/wipe-approvals`` and its siblings) are a
 # person's screen: a credential never reads the queue it could be approved from.
-_APPROVAL_LIST = re.compile(r"/api/labs/_/[^/]+-approvals")
+_APPROVAL_LIST = re.compile(r"/api/(labs|folders)/_/[^/]+-approvals")
 
 # Query parameters that turn a read into a stream that never ends (``follow``
 # on a node's log): ``_rest`` would wait on it forever.

@@ -154,7 +154,8 @@ SCOPE_DESCRIPTIONS: dict[str, str] = {
         "startup and running configurations, recordings and packet capture."
     ),
     SCOPE_ADMIN: (
-        "Read controller capacity and selected administrative data while the account is an administrator."
+        "Read controller capacity and selected administrative data while the account is an administrator; "
+        "with Edit topology, transfer other users' labs and folders."
     ),
 }
 
@@ -964,6 +965,9 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_LAB}/networks/{{network_id}}",
             f"{_LAB}/networks/{{network_id}}/sharing",
             _FOLDER,
+            # Handing over another account's lab or folder also needs ``admin``: the handlers check.
+            "/api/labs/_/{lab_path:path}/owner",
+            "/api/folders/_/{folder_path:path}/owner",
         ),
         SCOPE_LABS_WRITE,
     ),
@@ -989,10 +993,16 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_LAB}/delete-approvals",
             f"{_LAB}/delete",
             "/api/labs/_/{lab_path:path}/move",
+            "/api/labs/_/{lab_path:path}/rename",
+            "/api/folders/_/{folder_path:path}/delete-approvals",
+            "/api/folders/_/{folder_path:path}/delete",
         ),
         SCOPE_LABS_WRITE,
     ),
-    **_routes("GET", (f"{_LAB}/delete-approvals/{{approval_id}}",), SCOPE_LABS_WRITE),
+    **_routes("GET", (
+        f"{_LAB}/delete-approvals/{{approval_id}}",
+        "/api/folders/_/{folder_path:path}/delete-approvals/{approval_id}",
+    ), SCOPE_LABS_WRITE),
     **_routes(
         "PATCH",
         (
@@ -1081,9 +1091,14 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_NODE}/logs",
             f"{_NODE}/iol-snapshot",
             f"{_NODE}/config-snapshot",
+            f"{_NODE}/nvram-recovery-points",
+            f"{_NODE}/nvram-recovery-points/{{point_name}}",
             f"{_LAB}/bundle",
             f"{_NODE}/config-backups",
             f"{_NODE}/config-backups/{{backup_name}}",
+            # #767 task 12: the token follows its restore approval like the
+            # wipe one; only a person's session lists the queue or decides it.
+            f"{_NODE}/config-backups/{{backup_name}}/restore/approvals/{{approval_id}}",
             f"{_NODE}/recording",
             f"{_NODE}/snippets",
             f"{_LAB}/snippet-catalog",
@@ -1104,7 +1119,22 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_NODE}/console/close",
             f"{_NODE}/iol-snapshot",
             f"{_NODE}/config-snapshot",
+            # #796: versioned NVRAM recovery points — capture, metadata diff,
+            # digest-bound selection; the download above is a console:config
+            # read. ``apply-restore`` is registered for task 12, which binds
+            # the requesting token's approval to the execution.
+            f"{_NODE}/nvram-recovery-points",
+            f"{_NODE}/nvram-recovery-points/compare",
+            f"{_NODE}/nvram-recovery-points/{{point_name}}/restore-review",
+            f"{_NODE}/nvram-recovery-points/{{point_name}}/restore",
+            f"{_NODE}/nvram-recovery-points/{{point_name}}/apply-restore",
             f"{_NODE}/config-backup",
+            f"{_NODE}/config-backups/diff",
+            f"{_NODE}/config-backups/{{backup_name}}/restore-review",
+            f"{_NODE}/config-backups/{{backup_name}}/restore",
+            # #767 task 12b: the token that requested the approval applies it
+            # by opaque id, exactly like the wipe flow.
+            f"{_NODE}/config-backups/{{backup_name}}/apply-restore",
             f"{_NODE}/interfaces/{{interface_index}}/capture",
             f"{_NODE}/recording",
             f"{_NODE}/snippets/{{snippet_id}}/preview",
@@ -1113,7 +1143,12 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
         ),
         SCOPE_CONSOLE_CONFIG,
     ),
-    **_routes("DELETE", (_RECORDING, _RUN), SCOPE_CONSOLE_CONFIG),
+    **_routes("DELETE", (
+        _RECORDING, _RUN,
+        # #796: only an inactive recovery point is deletable, exactly like a
+        # session's DELETE; the active one moves through restore selection.
+        f"{_NODE}/nvram-recovery-points/{{point_name}}",
+    ), SCOPE_CONSOLE_CONFIG),
     # ---- admin: the account's administrative reach, for administrators ----
     **_routes(
         "GET",
@@ -1231,6 +1266,13 @@ REST_SESSION_ONLY_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/api/labs/_/startup-config-approvals/{approval_id}/decision"),
         ("POST", "/api/labs/_/console-approvals/{approval_id}/decision"),
         ("POST", "/api/labs/_/wipe-approvals/{approval_id}/decision"),
+        ("GET", "/api/folders/_/delete-approvals"),
+        ("POST", "/api/folders/_/delete-approvals/{approval_id}/decision"),
+        # The config-restore approval screen (#767 task 12): a token requests
+        # the restore and follows its approval (``console:config``); deciding
+        # stays the signed-in user's.
+        ("GET", "/api/labs/_/config-restore-approvals"),
+        ("POST", "/api/labs/_/config-restore-approvals/{approval_id}/decision"),
         # A node's console sign-in is written by a person, never by a token.
         ("PUT", f"{_NODE}/console-login"),
         ("DELETE", f"{_NODE}/console-login"),
@@ -1276,6 +1318,12 @@ REST_PREFIX_BLOCKED_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/api/folders/"),
         ("PUT", _FOLDER),
         ("DELETE", _FOLDER),
+        # An owner change reaches beyond any one folder; the folder route has no ``lab_path`` to check.
+        ("PUT", "/api/labs/_/{lab_path:path}/owner"),
+        ("PUT", "/api/folders/_/{folder_path:path}/owner"),
+        ("POST", "/api/folders/_/{folder_path:path}/delete-approvals"),
+        ("GET", "/api/folders/_/{folder_path:path}/delete-approvals/{approval_id}"),
+        ("POST", "/api/folders/_/{folder_path:path}/delete"),
         ("GET", "/api/manage/labs"),
         ("GET", "/api/manage/nodes"),
     }

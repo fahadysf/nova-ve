@@ -60,6 +60,60 @@ function op(event: string, overrides: Partial<ActivityEntry>): ActivityEntry {
   return entry({ event, category, action, target_type: category, lab_path: null, lab_name: null, ...overrides });
 }
 
+describe('ownership and rename events (#782)', () => {
+  it('names the old and new name, owner and path', () => {
+    const lab = { ...ON_LAB, category: 'lab' };
+    const folder = { event: 'folder.owner', category: 'folder', action: 'owner', target_type: 'folder' };
+    const cases: Array<[ActivityEntry, string]> = [
+      [
+        entry({
+          ...lab, event: 'lab.rename', action: 'rename',
+          detail: { from: '/a/old.json', to: '/a/new.json', name_from: 'Old', name_to: 'New' }
+        }),
+        'renamed lab Old to New (/a/old.json to /a/new.json)'
+      ],
+      [
+        entry({
+          ...lab, event: 'lab.rename', action: 'rename',
+          detail: { from: '/a/lab.json', to: '/a/lab.json', name_from: 'Old', name_to: 'New' }
+        }),
+        'renamed lab Old to New'
+      ],
+      [
+        entry({
+          ...lab, event: 'lab.owner', action: 'owner',
+          detail: { from: 'alice', to: 'bob', path_from: '/alice/lab.json', path_to: '/bob/lab.json' }
+        }),
+        'transferred lab Lab from alice to bob, now at /bob/lab.json'
+      ],
+      [
+        entry({
+          ...lab, event: 'lab.owner', action: 'owner',
+          detail: { from: 'alice', to: 'bob', path_from: '/Shared/lab.json', path_to: '/Shared/lab.json' }
+        }),
+        'transferred lab Lab from alice to bob'
+      ],
+      [
+        entry({
+          ...folder,
+          detail: { from: ['alice', 'carol'], to: 'bob', path_from: '/alice/p', path_to: '/bob/p', labs: 2 }
+        }),
+        'transferred folder /alice/p from alice, carol to bob (2 labs), now at /bob/p'
+      ],
+      [
+        entry({ ...folder, detail: { from: [], to: 'bob', path_from: '/Shared/p', path_to: '/Shared/p', labs: 0 } }),
+        'transferred folder /Shared/p to bob (0 labs)'
+      ]
+    ];
+
+    expect(cases.map(([event]) => activityPredicate(event))).toEqual(cases.map(([, words]) => words));
+  });
+
+  it('can be filtered by the owner action', () => {
+    expect(ACTIVITY_ACTIONS).toContainEqual({ value: 'owner', label: 'Owner changed' });
+  });
+});
+
 describe('activityPredicate (#297)', () => {
   it('says what happened, to what, and from where — for every kind of event', () => {
     const cases: Array<[ActivityEntry, string]> = [

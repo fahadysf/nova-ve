@@ -227,6 +227,16 @@ async def test_read_recording_redacts_secret_looking_values(labs_root, alice_ses
 
 
 @pytest.mark.asyncio
+async def test_read_recording_keeps_platform_rules_for_a_removed_node(labs_root, alice_session):
+    raw = '          value "Bearer FakeHdr7";\r\n"FakeHdr8"}\r\nadmin@PA-VM# '
+    recording = seed_recording(labs_root, 9, "20261122-120000-aaaa1111", "alice", raw)
+
+    data = content(await call(principal("console:config"), "read_recording", {"lab": LAB, "recording_id": recording}))
+
+    assert "FakeHdr7" not in data["text"] and "FakeHdr8" not in data["text"]
+
+
+@pytest.mark.asyncio
 async def test_read_recording_drops_the_first_line_of_a_truncated_log(labs_root, alice_session, monkeypatch):
     async def rest(request, credential, method, path, **kwargs):
         return {"data": {"text": "cret 9 TOPSECRET\nR1#show clock\nR1#", "truncated": True}}
