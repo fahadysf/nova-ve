@@ -27,6 +27,24 @@ from .base import VendorAdapter
 
 _IMAGE_RE = re.compile(r"vmx-bundle|vmx-vcp|vmx-vfp", re.IGNORECASE)
 
+# #731 — guidance carried by every imported vMX paired template, worded
+# for this adapter's interface naming (VCP fxp0, VFP em0..em3).
+VMX_SETUP_NOTES = (
+    "Juniper vMX is a pair of VMs acting as one router: a Virtual Control "
+    "Plane (VCP) and a Virtual Forwarding Plane (VFP). You need both "
+    "images; neither half works as a router on its own.\n\n"
+    "Wiring\n"
+    "- The internal link between the VCP and the VFP is created "
+    "automatically when this template is added.\n"
+    "- Configure the router on the VCP console.\n"
+    "- Attach lab links to data ports on the VFP (em1 and above in this "
+    "template's naming; em0 is the internal link).\n\n"
+    "For a two-router lab, add a second copy of this template and link "
+    "data ports between the two VFPs.\n\n"
+    "Ready when the VCP console accepts a Junos CLI login and the VFP "
+    "console shows the forwarding plane booted."
+)
+
 
 class JuniperVMXAdapter(VendorAdapter):
     name: ClassVar[str] = "juniper_vmx"
@@ -56,6 +74,7 @@ class JuniperVMXAdapter(VendorAdapter):
             "name": str(raw.get("name") or "Juniper vMX"),
             "vendor": "juniper",
             "kind": "paired",
+            "setup_notes": VMX_SETUP_NOTES,
             "nodes": [
                 {
                     "id": "vcp",

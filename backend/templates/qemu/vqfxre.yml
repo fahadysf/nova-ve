@@ -3,6 +3,24 @@ name: Juniper vQFX RE
 image_aliases:
   - "vqfxre-*"
 description: Juniper vQFX Routing Engine (RE)
+setup_notes: |
+  Juniper vQFX is a pair of VMs acting as one switch: a Routing
+  Engine (RE) and a Packet Forwarding Engine (PFE). You need
+  both images; neither half works as a switch on its own.
+
+  Wiring
+  - Connect RE em1 to PFE em1. Keep this internal segment
+    separate from any other internal links.
+  - Configure the switch on the RE console.
+  - Attach lab links to front-panel ports on the PFE
+    (xe-0/0/<n>). em0/fxp0 is management on both halves.
+
+  For a two-switch lab, add a second RE+PFE pair and link
+  front-panel ports between the two PFEs. Keep each pair's
+  internal RE-PFE segment separate.
+
+  Ready when the RE console accepts a Junos OS login and the
+  PFE console shows it booted.
 icon_type: switch
 cpu: 2
 ram: 3072

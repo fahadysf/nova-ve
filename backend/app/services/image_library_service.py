@@ -55,6 +55,7 @@ _HASH_CHUNK_BYTES = 8 * 1024 * 1024
 TEMPLATE_EDITABLE_FIELDS = {
     "name",
     "description",
+    "setup_notes",
     "icon_type",
     "icon",
     "cpu",
@@ -270,10 +271,10 @@ def _validate_new_template(
     *,
     icon_must_be_registered: bool,
 ) -> TemplateDefinition:
-    for field in ("name", "description", "icon_type", "console_type"):
+    for field in ("name", "description", "setup_notes", "icon_type", "console_type"):
         if field in payload and not isinstance(payload[field], str):
             raise TemplateUpdateInvalid(f"{field} must be a string.")
-        if field in payload and field != "description" and not payload[field].strip():
+        if field in payload and field not in {"description", "setup_notes"} and not payload[field].strip():
             raise TemplateUpdateInvalid(f"{field} must not be blank.")
     if "extras" in payload and not isinstance(payload["extras"], dict):
         raise TemplateUpdateInvalid("extras must be an object.")
@@ -345,8 +346,10 @@ def _patched_template_payload(
                 raise TemplateUpdateInvalid("image_aliases must be a list of strings.")
             value = [item.strip() for item in value if item.strip()]
         elif field not in {"second_console", "interface_naming"}:
-            if not isinstance(value, str) or (field != "description" and not value.strip()):
-                raise TemplateUpdateInvalid(f"{field} must be {'a' if field == 'description' else 'a non-empty'} string.")
+            # #731 — setup_notes may be blank (it clears the guidance) and
+            # keeps its internal line breaks; only the ends are trimmed.
+            if not isinstance(value, str) or (field not in {"description", "setup_notes"} and not value.strip()):
+                raise TemplateUpdateInvalid(f"{field} must be {'a' if field in {'description', 'setup_notes'} else 'a non-empty'} string.")
             value = value.strip()
             if field == "console_type":
                 try:

@@ -14,6 +14,7 @@
   import DiskImageUploadDialog from '$lib/components/manage/DiskImageUploadDialog.svelte';
   import TemplateActionDialog from '$lib/components/manage/TemplateActionDialog.svelte';
   import TemplateDialog from '$lib/components/manage/TemplateDialog.svelte';
+  import TemplateSetupNotes from '$lib/components/manage/TemplateSetupNotes.svelte';
   import { apiRequest } from '$lib/api';
   import { toastStore } from '$lib/stores/toasts';
   import type { LibraryDiskUpload, LibraryImage, LibraryTemplate, LibraryTemplateCreate, LibraryTemplateEdit, LibraryTemplateType } from '$lib/types';
@@ -426,6 +427,9 @@
                     <span>vCPU <span class="text-gray-300">{template.cpu}</span></span>
                     <span>NICs <span class="text-gray-300">{template.ethernet}</span></span>
                     <span>console <span class="text-gray-300">{template.console_type}</span></span>
+                  </div>
+                  <div class="mt-3">
+                    <TemplateSetupNotes notes={template.setup_notes} />
                   </div>
                   <div class="mt-3 border-t border-gray-800/70 pt-2.5">
                     <div class="text-[10px] uppercase tracking-[0.05em] text-gray-500">

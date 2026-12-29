@@ -215,6 +215,57 @@ def test_catalog_paired_templates_empty_when_none_exist(patched_split):
     assert catalog["paired_templates"] == []
 
 
+def test_catalog_paired_setup_notes_reach_entry_children_and_synthetic_templates(patched_split):
+    template = {
+        **VMX_PAIRED_TEMPLATE,
+        "setup_notes": "Connect VCP em1 to VFP em1.\nConfigure on the VCP.",
+    }
+    _seed_paired_template(patched_split, template)
+
+    catalog = TemplateService().build_node_catalog()
+
+    (entry,) = catalog["paired_templates"]
+    assert entry["setup_notes"] == "Connect VCP em1 to VFP em1.\nConfigure on the VCP."
+    assert {child["id"]: child["setup_notes"] for child in entry["children"]} == {
+        "vcp": entry["setup_notes"],
+        "vfp": entry["setup_notes"],
+    }
+    synthetic = {
+        item["key"]: item
+        for item in catalog["templates"]
+        if item.get("paired_parent") == "juniper-vmx"
+    }
+    assert set(synthetic) == {"juniper-vmx__vcp", "juniper-vmx__vfp"}
+    assert synthetic["juniper-vmx__vcp"]["setup_notes"] == entry["setup_notes"]
+
+
+def test_catalog_paired_child_setup_notes_win_over_the_parents(patched_split):
+    template = {
+        **VMX_PAIRED_TEMPLATE,
+        "setup_notes": "Parent guidance.",
+        "nodes": [
+            VMX_PAIRED_TEMPLATE["nodes"][0],
+            {**VMX_PAIRED_TEMPLATE["nodes"][1], "setup_notes": "VFP-specific guidance."},
+        ],
+    }
+    _seed_paired_template(patched_split, template)
+
+    catalog = TemplateService().build_node_catalog()
+
+    (entry,) = catalog["paired_templates"]
+    assert {child["id"]: child["setup_notes"] for child in entry["children"]} == {
+        "vcp": "Parent guidance.",
+        "vfp": "VFP-specific guidance.",
+    }
+    synthetic = {
+        item["key"]: item
+        for item in catalog["templates"]
+        if item.get("paired_parent") == "juniper-vmx"
+    }
+    assert synthetic["juniper-vmx__vfp"]["setup_notes"] == "VFP-specific guidance."
+    assert synthetic["juniper-vmx__vcp"]["setup_notes"] == "Parent guidance."
+
+
 # ---- POST /nodes/from-paired-template -----------------------------------
 
 

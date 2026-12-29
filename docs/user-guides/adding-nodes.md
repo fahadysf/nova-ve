@@ -67,6 +67,8 @@ neither image can be displayed.
 
 Templates are YAML files. The built-in ones ship with the backend; your own live under `/var/lib/nova-ve/templates/<type>/<key>.yml` (`USER_TEMPLATES_DIR`), one file per template, and are loaded alongside the built-ins. A file there with the same type and key as a built-in replaces it, which is how editing a built-in template in **Library → Images & Templates** stores the change; a template uploaded through that page sits at the top level of the directory instead. Legacy `*.json` templates are still read. Templates imported from EVE-NG land in the same directory; see [Importing from EVE-NG](../importing-eveng/index.md).
 
+A template can carry optional `setup_notes`: plain-text guidance (line breaks preserved, up to 4000 characters) shown in **Library → Images & Templates** and in the node editor before a node is created. It suits the instructions a one-line description cannot hold — a companion image to install, how to cable a pair of VMs, which console to configure. Set it in the template YAML, or with the **Setup notes** field when you create or edit a template in the library. A file that replaces a built-in template and has no `setup_notes` keeps the built-in's notes; set it to an empty string to clear them. A paired (multi-node) template carries its guidance at the top level, and each child inherits it unless the child defines its own.
+
 ## Per-port interface naming
 
 Each node's NICs are named after a naming scheme (e.g. `eth0`, `eth1` for Linux; `Gi0/0`, `Gi0/1` for Cisco IOSv; `ge-0/0/0` for Juniper). The scheme is template-defined; presets plus a **Custom…** entry are available in the node editor.

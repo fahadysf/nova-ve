@@ -77,6 +77,9 @@ def test_juniper_vmx_convert_emits_paired_template_with_vcp_vfp_link() -> None:
     assert link["to_node"] == "vfp"
     assert link["from_iface"] == "fxp0"
     assert link["to_iface"] == "em0"
+    # #731 — imported paired templates carry setup guidance.
+    assert "VCP em1" not in out["setup_notes"]  # adapter wiring is fxp0-em0
+    assert "Configure the router on the VCP console" in out["setup_notes"]
     validate_template(out)  # paired template must validate
 
 
@@ -116,6 +119,8 @@ def test_juniper_vqfx_convert_emits_paired_re_pfe_template() -> None:
     assert len(out["nodes"]) == 2
     node_ids = {n["id"] for n in out["nodes"]}
     assert node_ids == {"re", "pfe"}
+    # #731 — imported paired templates carry setup guidance.
+    assert "RE em1 to PFE em1" in out["setup_notes"]
     validate_template(out)
 
 

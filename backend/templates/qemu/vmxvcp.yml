@@ -3,6 +3,23 @@ name: Juniper vMX VCP
 image_aliases:
   - "vmxvcp-*"
 description: Juniper vMX Virtual Control Plane (VCP)
+setup_notes: |
+  Juniper vMX is a pair of VMs acting as one router: a Virtual
+  Control Plane (VCP) and a Virtual Forwarding Plane (VFP). You
+  need both images; neither half works as a router on its own.
+
+  Wiring
+  - Connect VCP em1 to VFP em1. This internal link joins the pair.
+  - Configure the router on the VCP console.
+  - Attach lab links to data ports on the VFP (ge-0/0/<n>).
+    em0/fxp0 on either half is management.
+
+  For a two-router lab, add a second VCP+VFP pair and link a
+  data port on the first pair's VFP to one on the second pair's
+  VFP. The second pair is only needed for the second router.
+
+  Ready when the VCP console accepts a Junos CLI login and the
+  VFP console shows the forwarding plane booted.
 icon_type: router
 cpu: 1
 ram: 2048
