@@ -556,6 +556,69 @@ def test_templates_without_a_default_web_panel_leave_management_ports_available(
         assert "mgmt_access" not in template["extras"], key
 
 
+def test_builtin_juniper_pair_halves_share_setup_notes(monkeypatch, template_settings):
+    template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    monkeypatch.setattr(
+        "app.services.template_service.get_settings", lambda: template_settings
+    )
+
+    templates = TemplateService().list_templates("qemu")
+
+    vmx_notes = templates["vmxvcp"]["setup_notes"]
+    assert vmx_notes and vmx_notes == templates["vmxvfp"]["setup_notes"]
+    assert "VCP em1 to VFP em1" in vmx_notes
+    vqfx_notes = templates["vqfxre"]["setup_notes"]
+    assert vqfx_notes and vqfx_notes == templates["vqfxpfe"]["setup_notes"]
+    assert "RE em1 to PFE em1" in vqfx_notes
+    # Templates that say nothing about setup keep an empty string.
+    assert templates["fortinet"]["setup_notes"] == ""
+
+    catalog = {entry["key"]: entry for entry in TemplateService().build_node_catalog()["templates"]}
+    assert catalog["vmxvcp"]["setup_notes"] == vmx_notes
+
+
+def test_setup_notes_inherited_by_user_override_and_validated(monkeypatch, template_settings, tmp_path):
+    template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    template_settings.USER_TEMPLATES_DIR = tmp_path / "user-templates"
+    builtin = (template_settings.TEMPLATES_DIR / "qemu" / "vmxvcp.yml").read_text()
+
+    def without_setup_notes_block(text: str) -> str:
+        lines: list[str] = []
+        skipping = False
+        for line in text.splitlines():
+            if line.startswith("setup_notes:"):
+                skipping = True
+                continue
+            if skipping and (line.startswith("  ") or not line.strip()):
+                continue
+            skipping = False
+            lines.append(line)
+        return "\n".join(lines) + "\n"
+
+    bare = without_setup_notes_block(builtin)
+    target = template_settings.USER_TEMPLATES_DIR / "qemu" / "vmxvcp.yml"
+    _write_text(target, bare.replace("ram: 2048", "ram: 4096"))
+    monkeypatch.setattr(
+        "app.services.template_service.get_settings", lambda: template_settings
+    )
+
+    # An override that says nothing about setup notes keeps the builtin's.
+    inherited = TemplateService().get_template("qemu", "vmxvcp")
+    assert "VCP em1 to VFP em1" in inherited.setup_notes
+
+    # An explicit blank clears them.
+    _write_text(target, bare + 'setup_notes: ""\n')
+    assert TemplateService().get_template("qemu", "vmxvcp").setup_notes == ""
+
+    # Non-string and oversized values are refused at load.
+    _write_text(target, bare + "setup_notes: 42\n")
+    with pytest.raises(TemplateError, match="setup_notes"):
+        TemplateService().get_template("qemu", "vmxvcp")
+    _write_text(target, bare + 'setup_notes: "' + "x" * 4001 + '"\n')
+    with pytest.raises(TemplateError, match="setup_notes"):
+        TemplateService().get_template("qemu", "vmxvcp")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "template, image, primary, scheme, port, static_ip",

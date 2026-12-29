@@ -387,3 +387,32 @@ describe('NodeConfigModal console credentials', () => {
     expect(screen.queryByTestId('console-credentials-rdp')).toBeNull();
   });
 });
+
+describe('NodeConfigModal setup notes (#731)', () => {
+  const catalogWithNotes: NodeCatalog = {
+    ...CATALOG,
+    templates: CATALOG.templates.map((template) =>
+      template.key === 'nxosv9k'
+        ? { ...template, setup_notes: 'Connect em1 to em1.\nConfigure on the VCP.' }
+        : template,
+    ),
+  };
+
+  it('shows the selected template setup notes', () => {
+    render(NodeConfigModal, {
+      props: { open: true, mode: 'edit', catalog: catalogWithNotes, node: makeNode({ status: 0 }) },
+    });
+
+    const notes = screen.getByTestId('template-setup-notes');
+    expect(notes.textContent).toContain('Connect em1 to em1.');
+    expect(notes.textContent).toContain('Configure on the VCP.');
+  });
+
+  it('renders no setup notes block when the template has none', () => {
+    render(NodeConfigModal, {
+      props: { open: true, mode: 'edit', catalog: CATALOG, node: makeNode({ status: 0 }) },
+    });
+
+    expect(screen.queryByTestId('template-setup-notes')).toBeNull();
+  });
+});

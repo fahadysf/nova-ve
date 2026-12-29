@@ -1258,6 +1258,61 @@ def _validate_console_profile(payload: Any, source: str) -> str | None:
     return payload
 
 
+#: #731 — cap on the optional plain-text ``setup_notes`` guidance a template
+#: carries. Long enough for wiring instructions, small enough that the
+#: library and creation dialogs stay readable.
+MAX_SETUP_NOTES_CHARS = 4000
+
+
+def _validate_setup_notes(payload: Any, source: str) -> str:
+    """Normalize + validate a template's optional ``setup_notes`` (#731).
+
+    Plain text whose line breaks are preserved for display; leading and
+    trailing whitespace is trimmed. ``None`` and blank values mean no
+    notes. Raises :class:`TemplateError` on a non-string or oversized value.
+    """
+    if payload is None:
+        return ""
+    if not isinstance(payload, str):
+        raise TemplateError(f"setup_notes on {source} must be a string.")
+    notes = payload.strip()
+    if len(notes) > MAX_SETUP_NOTES_CHARS:
+        raise TemplateError(
+            f"setup_notes on {source} must be at most {MAX_SETUP_NOTES_CHARS} characters."
+        )
+    return notes
+
+
+def _setup_notes_or(payload: Any, fallback: str) -> str:
+    """Defensively resolved setup notes for catalog responses (#731).
+
+    Paired-template payloads are operator-imported files; a malformed
+    ``setup_notes`` there must not take down the whole catalog, so an
+    invalid value falls back instead of raising.
+    """
+    try:
+        return _validate_setup_notes(payload, source="paired template") or fallback
+    except TemplateError:
+        return fallback
+
+
+def _child_setup_notes(child: dict[str, Any], fallback: str) -> str:
+    """A paired child's setup notes (#731).
+
+    A child that declares its own ``setup_notes`` wins — an explicit
+    blank clears the guidance, matching the standalone-override
+    semantics. A child that says nothing inherits the paired template's
+    notes. Malformed values fall back rather than raising (see
+    :func:`_setup_notes_or`).
+    """
+    if "setup_notes" not in child:
+        return fallback
+    try:
+        return _validate_setup_notes(child.get("setup_notes"), source="paired template")
+    except TemplateError:
+        return fallback
+
+
 #: A recipe path segment: a literal segment starts with a letter or digit
 #: and continues with the filesystem-safe set; a lone ``*`` is the single
 #: wildcard segment a path may declare (#704). Paths travel verbatim on the
@@ -1647,6 +1702,10 @@ class TemplateDefinition:
     ethernet: int
     console_type: str
     cpulimit: int
+    # #731 — optional longer setup/wiring guidance shown in the template
+    # library and before node creation; plain text, line breaks preserved.
+    # Empty when the template declares none.
+    setup_notes: str = ""
     # Optional second console mode declared on the template (#268); nodes
     # created from it inherit the value and get a second console session.
     second_console: str | None = None
@@ -1694,6 +1753,7 @@ class TemplateDefinition:
             "type": self.type,
             "name": self.name,
             "description": self.description,
+            "setup_notes": self.setup_notes,
             "icon_type": self.icon_type,
             "icon": self.icon,
             # #422 — the icon assigned to the template itself (null = category default).
@@ -2026,6 +2086,8 @@ class TemplateService:
                     "type": template.type,
                     "name": template.name,
                     "description": template.description,
+                    # Read defensively: callers may pass lightweight template doubles.
+                    "setup_notes": getattr(template, "setup_notes", "") or "",
                     "defaults": {
                         "type": template.type,
                         "template": template.key,
@@ -2112,6 +2174,9 @@ class TemplateService:
             nodes = data["nodes"]
             links = data["links"]
             paired_key = path.stem
+            # #731 — the paired template's own guidance; children without
+            # notes of their own inherit it in their summaries.
+            paired_setup_notes = _setup_notes_or(data.get("setup_notes"), "")
             # #208 codex-iter3 — int casts are scoped to ``_safe_paired_child_int``
             # so a malformed scalar can't crash the whole node-catalog response;
             # Pre-flight below sets ``valid:false`` so the operator still sees
@@ -2132,6 +2197,7 @@ class TemplateService:
                     "template_key": synthetic_paired_child_key(
                         paired_key, str(child.get("id") or f"child-{i}")
                     ),
+                    "setup_notes": _child_setup_notes(child, paired_setup_notes),
                 }
                 for i, child in enumerate(nodes)
                 if isinstance(child, dict)
@@ -2162,6 +2228,7 @@ class TemplateService:
                     "key": path.stem,
                     "name": str(data.get("name") or path.stem),
                     "vendor": str(data.get("vendor") or ""),
+                    "setup_notes": paired_setup_notes,
                     "child_count": len(child_summary),
                     "link_count": len(link_summary),
                     "children": child_summary,
@@ -2440,6 +2507,7 @@ class TemplateService:
         inherited_image_aliases: list[str] | None = None,
         inherited_console_profile: str | None = None,
         inherited_config_backup: ConfigBackupRecipe | None = None,
+        inherited_setup_notes: str | None = None,
     ) -> TemplateDefinition:
         source = str(path)
         yaml_extras = payload.get("extras")
@@ -2480,6 +2548,13 @@ class TemplateService:
             if "config_backup" in payload
             else inherited_config_backup
         )
+        # #731 — a user override that says nothing about setup notes keeps
+        # the builtin's; an explicit value (even blank) wins.
+        setup_notes = (
+            _validate_setup_notes(payload["setup_notes"], source=source)
+            if "setup_notes" in payload
+            else (inherited_setup_notes or "")
+        )
         return TemplateDefinition(
             key=path.stem,
             type=template_type,
@@ -2490,6 +2565,7 @@ class TemplateService:
             ram=int(payload.get("ram", 1024)),
             ethernet=int(payload.get("ethernet", 1)),
             console_type=resolved_console_type,
+            setup_notes=setup_notes,
             second_console=_validate_second_console(
                 payload.get("second_console"), template_type, resolved_console_type, source=source
             ),
@@ -2538,6 +2614,9 @@ class TemplateService:
         # effective profile/recipe below so clearing one cannot leave an
         # unbacked axis behind.
         builtin_configs: dict[tuple[str, str], ConfigCapabilities] = {}
+        # #731 — same for setup notes: they describe the appliance, which a
+        # tweak-only override does not change.
+        builtin_setup_notes: dict[tuple[str, str], str] = {}
 
         parsed_by_path = dict(parsed_templates) if parsed_templates is not None else {}
         templates: list[TemplateDefinition] = []
@@ -2580,6 +2659,7 @@ class TemplateService:
                 inherited_image_aliases=builtin_aliases.get(type_key) if source == "user" else None,
                 inherited_console_profile=builtin_profiles.get(type_key) if source == "user" else None,
                 inherited_config_backup=builtin_recipes.get(type_key) if source == "user" else None,
+                inherited_setup_notes=builtin_setup_notes.get(type_key) if source == "user" else None,
             )
             if source == "builtin":
                 builtin_aliases[type_key] = template.image_aliases
@@ -2587,6 +2667,7 @@ class TemplateService:
                 builtin_naming[type_key] = template.interface_naming
                 builtin_recipes[type_key] = template.config_backup
                 builtin_configs[type_key] = template.config_capabilities
+                builtin_setup_notes[type_key] = template.setup_notes
             else:
                 # An override that says nothing about naming keeps the builtin's,
                 # ``ports_per_bay`` included; an explicit value, even null, wins.
@@ -2774,6 +2855,12 @@ class TemplateService:
                         config_backup=child_recipe,
                         source=source,
                     )
+                    # #731 — a child's own notes win; otherwise the child
+                    # carries the paired template's guidance, so selecting
+                    # either half anywhere surfaces the same instructions.
+                    child_setup_notes = _child_setup_notes(
+                        child, _setup_notes_or(data.get("setup_notes"), "")
+                    )
                     yaml_extras = (
                         dict(child.get("extras") or {})
                         if isinstance(child.get("extras"), dict)
@@ -2796,6 +2883,7 @@ class TemplateService:
                             ram=_safe_paired_child_int(child, "ram", 1024),
                             ethernet=_safe_paired_ethernet_count(child),
                             console_type=child_console_type,
+                            setup_notes=child_setup_notes,
                             second_console=child_second_console,
                             cpulimit=_safe_paired_child_int(child, "cpulimit", 1),
                             extras=yaml_extras,

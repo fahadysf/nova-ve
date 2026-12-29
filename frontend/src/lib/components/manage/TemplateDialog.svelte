@@ -41,6 +41,7 @@
     return {
       name: source.name,
       description: source.description,
+      setup_notes: source.setup_notes ?? '',
       icon_type: source.icon_type,
       // null = the template's category default; never the effective `icon`.
       icon: source.custom_icon ?? null,
@@ -137,6 +138,7 @@
     const fields = {
       name: values.name,
       description: values.description,
+      setup_notes: values.setup_notes,
       icon_type: values.icon_type,
       cpu: values.cpu,
       ram: values.ram,
@@ -150,6 +152,13 @@
     ) as LibraryTemplateEdit;
     if (changed.name !== undefined) changed.name = changed.name.trim();
     if (changed.description !== undefined) changed.description = changed.description.trim();
+    if (changed.setup_notes !== undefined) {
+      // #731 — ends trimmed like the description; an unchanged value
+      // (source may omit the field entirely) must not be sent, or saving
+      // an unrelated edit would write empty notes over inherited ones.
+      changed.setup_notes = changed.setup_notes.trim();
+      if (changed.setup_notes === (source.setup_notes ?? '').trim()) delete changed.setup_notes;
+    }
 
     if (values.aliases !== source.image_aliases.join('\n')) {
       const aliases = splitList(values.aliases);
@@ -326,6 +335,20 @@
             <label class="text-xs text-gray-300 sm:col-span-2">
               Description
               <textarea class={control + ' resize-y'} bind:value={draft.description} rows="2"></textarea>
+            </label>
+            <label class="text-xs text-gray-300 sm:col-span-2">
+              Setup notes (optional)
+              <textarea
+                class={control + ' resize-y'}
+                bind:value={draft.setup_notes}
+                rows="5"
+                maxlength="4000"
+                data-testid="template-dialog-setup-notes"
+                placeholder="Wiring and setup guidance shown in the library and before node creation…"
+              ></textarea>
+              <span class="mt-1 block text-[11px] leading-relaxed text-gray-500">
+                Plain text; line breaks are preserved. Leave blank for no notes.
+              </span>
             </label>
           </div>
 

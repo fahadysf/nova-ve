@@ -88,6 +88,10 @@ def _template_fields(template_type: str, template_key: str, fields) -> dict:
 class TemplateEditBody(BaseModel):
     name: str | None = Field(default=None, min_length=1)
     description: str | None = None
+    # #731 — optional plain-text setup guidance; "" clears it. The length
+    # cap is enforced after trimming in the template service, the same
+    # rule the YAML loader applies.
+    setup_notes: str | None = None
     icon_type: str | None = None
     cpu: int | None = Field(default=None, ge=1)
     ram: int | None = Field(default=None, ge=1)
@@ -129,6 +133,7 @@ async def list_library_templates(
                 "source": template["source"],
                 "name": template["name"],
                 "description": template["description"],
+                "setup_notes": template.get("setup_notes") or "",
                 "icon_type": template["icon_type"],
                 "icon": template["icon"],
                 "custom_icon": template["custom_icon"],

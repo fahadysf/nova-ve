@@ -23,6 +23,7 @@
   import NodeMgmtNic from './NodeMgmtNic.svelte';
   import NodeDisks from './NodeDisks.svelte';
   import NodePortForwards from './NodePortForwards.svelte';
+  import TemplateSetupNotes from '$lib/components/manage/TemplateSetupNotes.svelte';
   import CollapsibleSection from './CollapsibleSection.svelte';
   import type { DisksStats } from '$lib/services/nodeDisks';
 
@@ -1221,6 +1222,8 @@
                       </div>
                     {/if}
 
+                    <TemplateSetupNotes notes={selectedPairedTemplate.setup_notes} />
+
                     <div class="grid gap-2 sm:grid-cols-2">
                       {#each selectedPairedTemplate.children as child}
                         <label class="block">
@@ -1343,6 +1346,8 @@
                   </select>
                 </label>
               </div>
+
+              <TemplateSetupNotes notes={selectedTemplate?.setup_notes} />
               </div>
             </CollapsibleSection>
 

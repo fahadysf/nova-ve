@@ -22,6 +22,7 @@
   let key = '';
   let name = '';
   let description = '';
+  let setupNotes = '';
   let aliases = '';
   let file: File | undefined;
   let dialog: HTMLDivElement;
@@ -67,6 +68,7 @@
     if (action.kind === 'create') {
       const body: LibraryTemplateCreate = { type, key: key.trim(), name: name.trim() };
       if (description.trim()) body.description = description.trim();
+      if (setupNotes.trim()) body.setup_notes = setupNotes.trim();
       const imageAliases = aliases.split(/[,\r\n]/).map((alias) => alias.trim()).filter(Boolean);
       if (imageAliases.length) body.image_aliases = imageAliases;
       dispatch('create', body);
@@ -127,6 +129,18 @@
           <label class="block">
             Description
             <textarea class={control} rows="2" bind:value={description} disabled={busy}></textarea>
+          </label>
+          <label class="block">
+            Setup notes (optional)
+            <textarea
+              class={control}
+              rows="4"
+              maxlength="4000"
+              bind:value={setupNotes}
+              disabled={busy}
+              placeholder="Wiring and setup guidance shown in the library and before node creation…"
+              data-testid="template-create-setup-notes"
+            ></textarea>
           </label>
           <label class="block">
             Image aliases

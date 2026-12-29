@@ -16,6 +16,25 @@ from .base import VendorAdapter
 
 _IMAGE_RE = re.compile(r"vqfx", re.IGNORECASE)
 
+# #731 — guidance carried by every imported vQFX paired template, worded
+# for this adapter's interface naming (RE fxp0/em1, PFE em0..em3).
+VQFX_SETUP_NOTES = (
+    "Juniper vQFX is a pair of VMs acting as one switch: a Routing Engine "
+    "(RE) and a Packet Forwarding Engine (PFE). You need both images; "
+    "neither half works as a switch on its own.\n\n"
+    "Wiring\n"
+    "- Connect RE em1 to PFE em1. The template creates that internal "
+    "link for you; keep it separate from any other internal links.\n"
+    "- Configure the switch on the RE console.\n"
+    "- Attach lab links to front-panel ports on the PFE (em2 and above "
+    "in this template's naming; em0 and em1 are management/internal).\n\n"
+    "For a two-switch lab, add a second copy of this template and link "
+    "front-panel ports between the two PFEs, keeping each pair's "
+    "internal RE-PFE segment separate.\n\n"
+    "Ready when the RE console accepts a Junos OS login and the PFE "
+    "console shows it booted."
+)
+
 
 class JuniperVQFXAdapter(VendorAdapter):
     name: ClassVar[str] = "juniper_vqfx"
@@ -39,6 +58,7 @@ class JuniperVQFXAdapter(VendorAdapter):
             "name": str(raw.get("name") or "Juniper vQFX"),
             "vendor": "juniper",
             "kind": "paired",
+            "setup_notes": VQFX_SETUP_NOTES,
             "nodes": [
                 {
                     "id": "re",

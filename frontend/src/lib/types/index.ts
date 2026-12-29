@@ -137,6 +137,8 @@ export interface LibraryTemplate {
   source: 'builtin' | 'user' | 'override';
   name: string;
   description: string;
+  /** #731 — optional longer setup/wiring guidance; plain text, line breaks preserved. */
+  setup_notes?: string;
   icon_type: string;
   /** Icon the template resolves to: its assigned icon, else the category default. */
   icon?: string;
@@ -160,6 +162,8 @@ export interface LibraryTemplate {
 export type LibraryTemplateEdit = {
   name?: string;
   description?: string;
+  /** #731 — plain-text setup guidance; "" clears it. */
+  setup_notes?: string;
   icon_type?: string;
   /** Assigned library icon; null clears it so the template uses its category default (#422). */
   icon?: string | null;
@@ -1083,6 +1087,8 @@ export interface NodeCatalogTemplate {
   type: 'qemu' | 'docker' | 'iol' | 'dynamips';
   name: string;
   description: string;
+  /** #731 — optional setup/wiring guidance shown before creation. */
+  setup_notes?: string;
   defaults: NodeCatalogDefaults;
   images: NodeCatalogImage[];
   icon_options: string[];
@@ -1110,6 +1116,8 @@ export interface NodeCatalogPairedChild {
    *  node carries on its `template` field once instantiated. Lets callers
    *  cross-reference the matching catalog entry for capabilities / extras. */
   template_key?: string;
+  /** #731 — the child's own setup guidance, else the paired template's. */
+  setup_notes?: string;
 }
 
 export interface NodeCatalogPairedLink {
@@ -1123,6 +1131,8 @@ export interface NodeCatalogPairedTemplate {
   key: string;
   name: string;
   vendor: string;
+  /** #731 — setup/wiring guidance for the whole paired group. */
+  setup_notes?: string;
   child_count: number;
   link_count: number;
   children: NodeCatalogPairedChild[];

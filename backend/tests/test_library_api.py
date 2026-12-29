@@ -617,6 +617,57 @@ async def test_patch_template_round_trips_runtime_settings(client, lib_settings,
 
 
 @pytest.mark.asyncio
+async def test_patch_template_setup_notes_round_trip_and_clear(client, lib_settings):
+    template_path = lib_settings.USER_TEMPLATES_DIR / "qemu" / "appliance.json"
+    template_path.parent.mkdir()
+    template_path.write_text(json.dumps({
+        "name": "Appliance",
+        "description": "Original description",
+        "ethernet": 2,
+        "setup_notes": "Connect em1 to em1.\nConfigure on the control plane.",
+    }))
+    endpoint = "/api/library/templates/qemu/appliance"
+
+    info = (await client.get("/api/library/templates")).json()["data"]["templates"][0]
+    assert info["setup_notes"] == "Connect em1 to em1.\nConfigure on the control plane."
+
+    response = await client.patch(endpoint, json={"setup_notes": "Updated wiring.\nSecond line."})
+    assert response.json()["code"] == 200
+    assert response.json()["data"]["setup_notes"] == "Updated wiring.\nSecond line."
+    info = (await client.get("/api/library/templates")).json()["data"]["templates"][0]
+    assert info["setup_notes"] == "Updated wiring.\nSecond line."
+    catalog = TemplateService().build_node_catalog()["templates"][0]
+    assert catalog["setup_notes"] == "Updated wiring.\nSecond line."
+
+    cleared = await client.patch(endpoint, json={"setup_notes": ""})
+    assert cleared.json()["code"] == 200
+    info = (await client.get("/api/library/templates")).json()["data"]["templates"][0]
+    assert info["setup_notes"] == ""
+
+    too_long = await client.patch(endpoint, json={"setup_notes": "x" * 4001})
+    assert too_long.json()["code"] == 422
+    info = (await client.get("/api/library/templates")).json()["data"]["templates"][0]
+    assert info["setup_notes"] == ""
+
+
+@pytest.mark.asyncio
+async def test_create_template_with_setup_notes(client, lib_settings):
+    payload = {
+        "type": "qemu",
+        "key": "noted-appliance",
+        "name": "Noted appliance",
+        "setup_notes": "Wire the pair first.\nThen power on.",
+    }
+    created = (await client.post("/api/library/templates", json=payload)).json()
+    assert created["code"] == 200
+    assert created["data"]["setup_notes"] == "Wire the pair first.\nThen power on."
+    listed = (await client.get("/api/library/templates")).json()["data"]["templates"]
+    assert listed[0]["setup_notes"] == "Wire the pair first.\nThen power on."
+    path = lib_settings.USER_TEMPLATES_DIR / "qemu" / "noted-appliance.yml"
+    assert "Wire the pair first." in path.read_text()
+
+
+@pytest.mark.asyncio
 async def test_patch_qemu_machine_agrees_with_versioned_runtime_args(client, lib_settings):
     _seed_veos(lib_settings)
     builtin = lib_settings.TEMPLATES_DIR / "qemu" / "veos.yml"
