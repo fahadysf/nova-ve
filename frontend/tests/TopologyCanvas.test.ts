@@ -2148,7 +2148,7 @@ describe('TopologyCanvas hover focus (#275)', () => {
     );
     const pulseStyles = source.slice(
       source.indexOf('@keyframes nv-focus-pulse'),
-      source.indexOf('.canvas-minimap svg', source.indexOf('@keyframes nv-focus-pulse'))
+      source.indexOf(':global(.svelte-flow__node.nv-focus-dimmed)', source.indexOf('@keyframes nv-focus-pulse'))
     );
 
     // #421: the pulse reads tokens whose Dark values are the historical literals.

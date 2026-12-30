@@ -8,6 +8,7 @@
     handleZoomIn: () => void;
     handleZoomOut: () => void;
     handleFitView: () => void;
+    findNode: () => void;
     toggleCanvasLock: () => void;
     backToCategories: () => void;
     closeAddMenu: () => void;
@@ -20,7 +21,7 @@
 
 <script lang="ts">
   import { Panel } from '@xyflow/svelte';
-  import { ChevronLeft, LocateFixed, Lock, LockOpen, Plus, ZoomIn, ZoomOut } from 'lucide-svelte';
+  import { ChevronLeft, LocateFixed, Lock, LockOpen, Plus, Search, ZoomIn, ZoomOut } from 'lucide-svelte';
   import ThemeToggle from '$lib/components/ThemeToggle.svelte';
 
   export let canvasLocked: boolean;
@@ -69,6 +70,17 @@
           disabled={canvasLocked}
         >
           <LocateFixed class="h-5 w-5" />
+        </button>
+        <button
+          type="button"
+          class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition hover:border-blue-500/40 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500 disabled:cursor-not-allowed disabled:opacity-40"
+          on:click={actions.findNode}
+          title="Find a node"
+          aria-label="Find a node"
+          aria-keyshortcuts="Control+F Meta+F"
+          disabled={canvasLocked}
+        >
+          <Search class="h-5 w-5" aria-hidden="true" />
         </button>
         <button
           type="button"

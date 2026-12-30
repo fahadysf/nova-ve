@@ -37,6 +37,8 @@
   import CanvasWorkspacePanels, {
     type ConsoleMinimizedBar, type ConsoleSelectorWindow,
   } from '$lib/components/canvas/CanvasWorkspacePanels.svelte';
+  import CanvasNodeSearch from '$lib/components/canvas/CanvasNodeSearch.svelte';
+  import { canvasHasOpenModal, canvasNodeCenter, isCanvasFindShortcut } from '$lib/services/canvasNodeSearch';
   import CustomNode from '$lib/components/canvas/CustomNode.svelte';
   import NodeConfigModal from '$lib/components/canvas/NodeConfigModal.svelte';
   import CanvasMinimap from '$lib/components/canvas/CanvasMinimap.svelte';
@@ -176,7 +178,7 @@
   } as unknown as Record<string, never>;
   const defaultEdgeOptions = { type: 'default' };
   const proOptions = { hideAttribution: true };
-  const { fitView, screenToFlowPosition, zoomIn, zoomOut, getViewport } = useSvelteFlow();
+  const { fitView, screenToFlowPosition, setCenter, zoomIn, zoomOut, getViewport } = useSvelteFlow();
 
   // #248: every mutating endpoint response carries the post-write lab
   // revision; adopting it keeps the If-Match token fresh without a reload,
@@ -529,6 +531,7 @@
     focusLabId = labId;
     focusedId = null;
     hoverFocus.reset();
+    resetNodeSearch();
     publishFlowState();
   }
   onDestroy(hoverFocus.dispose);
@@ -753,10 +756,93 @@
     paneMenuPosition = null;
   }
 
+  let canvasElement: HTMLDivElement;
+  let nodeSearchOpen = false;
+  let searchReturnFocus: HTMLElement | null = null;
+  let locatedCard: HTMLElement | null = null;
+  let locateSequence = 0;
+  let locateFlashTimer: ReturnType<typeof setTimeout> | null = null;
+
+  $: if (canvasLocked || zenMode || $dragLinkStore.state !== 'idle') closeNodeSearch(false);
+
+  function canSearchCanvas() {
+    return !canvasLocked && !zenMode && !activeNodeDrag && getDragLinkSnapshot().state === 'idle' &&
+      !canvasHasOpenModal(canvasElement.ownerDocument);
+  }
+
+  function openNodeSearch() {
+    if (nodeSearchOpen || !canSearchCanvas()) return;
+    const active = canvasElement.ownerDocument.activeElement;
+    searchReturnFocus = active instanceof HTMLElement && canvasElement.contains(active) ? active : canvasElement;
+    closeMenu();
+    closeAddMenu();
+    nodeSearchOpen = true;
+  }
+
+  function closeNodeSearch(restoreFocus = true) {
+    if (!nodeSearchOpen) return;
+    nodeSearchOpen = false;
+    if (restoreFocus && searchReturnFocus?.isConnected) searchReturnFocus.focus({ preventScroll: true });
+    searchReturnFocus = null;
+  }
+
+  function clearLocateFlash() {
+    if (locateFlashTimer !== null) clearTimeout(locateFlashTimer);
+    locateFlashTimer = null;
+    locatedCard?.removeAttribute('data-node-locate-pulse');
+    locatedCard = null;
+  }
+
+  function resetNodeSearch() {
+    closeNodeSearch(false);
+    locateSequence++;
+    clearLocateFlash();
+  }
+
+  function handleCanvasKeyDown(event: KeyboardEvent) {
+    if (nodeSearchOpen && event.key === 'Escape' && !event.isComposing && canSearchCanvas()) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeNodeSearch();
+      return;
+    }
+    if (!isCanvasFindShortcut(event, canvasElement) || !canSearchCanvas()) return;
+    event.preventDefault();
+    event.stopPropagation();
+    openNodeSearch();
+  }
+
+  async function locateNode(nodeId: number) {
+    if (!canSearchCanvas() || !$labState.nodes[String(nodeId)]) return;
+    closeNodeSearch();
+    const sequence = ++locateSequence;
+    const box = canvasProjection.nodeBox(projectionGeometry(), nodeId);
+    if (!box) return;
+    const center = canvasNodeCenter(box);
+    // setCenter defaults to the maximum zoom when no zoom is supplied.
+    const moved = await setCenter(center.x, center.y, { zoom: getViewport().zoom, duration: 0 });
+    if (
+      !moved || sequence !== locateSequence || canvasDestroyed || !canSearchCanvas() ||
+      !$labState.nodes[String(nodeId)]
+    ) return;
+    // Decorate the card without publishing a replacement Flow node. Svelte
+    // Flow owns the selection state on the current node object.
+    const card = canvasElement.querySelector<HTMLElement>(
+      `.svelte-flow__node[data-id="node${nodeId}"] .nb-card`
+    );
+    const alternate = card?.dataset.nodeLocatePulse === 'first';
+    clearLocateFlash();
+    if (!card) return;
+    locatedCard = card;
+    card.dataset.nodeLocatePulse = alternate ? 'again' : 'first';
+    locateFlashTimer = setTimeout(clearLocateFlash, 1250);
+  }
+
   const toolbarActions: CanvasToolbarActions = {
     handleZoomIn,
     handleZoomOut,
     handleFitView,
+    findNode: openNodeSearch,
     toggleCanvasLock,
     backToCategories: () => {
       addMenuStep = 'kind';
@@ -935,6 +1021,7 @@
   let resolveNodeDrag: (() => void) | undefined;
 
   function beginNodeDrag() {
+    closeNodeSearch(false);
     activeNodeDrag ??= new Promise<void>((resolve) => { resolveNodeDrag = resolve; });
   }
 
@@ -1599,7 +1686,7 @@
   }
 
   function handleWindowKeyDown(event: KeyboardEvent) {
-    if (zenMode || event.key !== 'Escape') return;
+    if (zenMode || event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
     if (cancelCanvasLinkDrag()) {
       dragLinkSourceAnchor = null;
     } else if (focusedId) {
@@ -1641,6 +1728,7 @@
 
   onDestroy(() => {
     canvasDestroyed = true;
+    resetNodeSearch();
     cancelIolExports();
     finishNodeDrag();
     clearTopologyChangeBanner();
@@ -1669,7 +1757,18 @@
 
 </script>
 
-<div class="relative h-full w-full flex-1" class:zen-mode={zenMode} class:canvas-morphing={$isMorphing}>
+<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The canvas is a keyboard stop for its editor shortcuts.) -->
+<div
+  bind:this={canvasElement}
+  role="region"
+  aria-label="Topology canvas"
+  tabindex="0"
+  data-testid="topology-canvas"
+  class="relative h-full w-full flex-1 focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[color:var(--accent-ring)]"
+  class:zen-mode={zenMode}
+  class:canvas-morphing={$isMorphing}
+  on:keydown={handleCanvasKeyDown}
+>
   <SvelteFlow
     nodes={nodesStore}
     edges={edgesStore}
@@ -1750,6 +1849,8 @@
       selectedEdgeId = null;
       closeMenu();
       closeAddMenu();
+      closeNodeSearch(false);
+      canvasElement.focus({ preventScroll: true });
     }}
     on:panecontextmenu={(event: CustomEvent<{ event: MouseEvent | TouchEvent }>) => {
       const domEvent = event.detail.event;
@@ -1803,6 +1904,15 @@
 
     <CanvasToolbar {canvasLocked} {addMenuStep} {networkPaletteItems} actions={toolbarActions} />
   </SvelteFlow>
+
+  {#if nodeSearchOpen}
+    <CanvasNodeSearch
+      nodes={Object.values($labState.nodes)}
+      templates={nodeCatalog?.templates ?? []}
+      close={() => closeNodeSearch()}
+      locate={(nodeId) => void locateNode(nodeId)}
+    />
+  {/if}
 
   {#if !zenMode && selectedEdgeId}
     <div class="absolute bottom-4 left-4 z-20 rounded-xl border border-gray-700 bg-gray-900/95 p-3 text-xs text-gray-200 shadow-lg shadow-black/20 backdrop-blur">
@@ -2036,4 +2146,31 @@
     transition: opacity 150ms;
   }
 
+  :global(.svelte-flow__node.nv-focus-dimmed:has(.nb-card[data-node-locate-pulse])) {
+    opacity: 1;
+  }
+
+  :global(.svelte-flow__node .nb-card[data-node-locate-pulse]) {
+    border-color: var(--accent-ring);
+    animation: nv-node-locate 620ms ease-in-out 2;
+  }
+
+  :global(.svelte-flow__node .nb-card[data-node-locate-pulse='again']) {
+    animation-name: nv-node-locate-again;
+  }
+
+  :global {
+    @keyframes nv-node-locate {
+      50% { border-color: var(--focus-pulse-soft); }
+    }
+    @keyframes nv-node-locate-again {
+      50% { border-color: var(--focus-pulse-soft); }
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :global(.svelte-flow__node .nb-card[data-node-locate-pulse]) {
+      animation: none;
+    }
+  }
 </style>
