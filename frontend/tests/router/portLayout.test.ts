@@ -6,6 +6,7 @@ import {
   clampToPerimeter,
   closestPortPositionToBox,
   bestRouteAwarePortPosition,
+  createPortPositionMemo,
   nudgeAwayFromPorts,
   PORT_HANDLE_MIN_CENTER_GAP_PX,
   placeInterfaces,
@@ -421,5 +422,75 @@ describe('portLayout.bestRouteAwarePortPosition — never flees backwards (#258)
       ctrAlpine,
     ]);
     expect(result.side).toBe('right');
+  });
+});
+
+
+describe('port position memo', () => {
+  const source = { x: 216, y: 65, w: 130, h: 50 };
+  const target = { x: 518, y: 242, w: 152, h: 58 };
+  const link = {
+    id: 'link',
+    from: { node_id: 1, interface_index: 0 },
+    to: { node_id: 2, interface_index: 0 },
+  };
+
+  it('retains positions across distant changes and invalidates when a third card enters or leaves the exit region', () => {
+    const memo = createPortPositionMemo();
+    const locate = (third?: typeof source) => {
+      const boxes = new Map([['node1', source], ['node2', target]]);
+      if (third) boxes.set('node3', third);
+      return memo(boxes)(link, 'from', 'node1', source, 'node2', target);
+    };
+
+    const far = locate({ x: 365, y: -200, w: 152, h: 58 });
+    expect(far.side).toBe('right');
+    expect(locate({ x: 365, y: -180, w: 152, h: 58 })).toBe(far);
+
+    const near = { x: 365, y: 53, w: 152, h: 58 };
+    const blocked = locate(near);
+    expect(blocked).toEqual(bestRouteAwarePortPosition(source, target, [near]));
+    expect(blocked.side).toBe('bottom');
+    expect(locate(near)).toBe(blocked);
+
+    expect(locate()).toEqual(far);
+  });
+
+  it('preserves exit-strip behavior for legacy boxes with negative dimensions', () => {
+    const memo = createPortPositionMemo();
+    const source = { x: 100, y: 0, w: -80, h: 50 };
+    const target = { x: 30, y: 80, w: 10, h: 20 };
+    const obstacle = { x: 77, y: 43, w: 2, h: 13 };
+    const locate = memo(new Map([['node1', source], ['node2', target], ['node3', obstacle]]));
+    const position = locate(link, 'from', 'node1', source, 'node2', target);
+    expect(position).toEqual(bestRouteAwarePortPosition(source, target, [obstacle]));
+    expect(position.side).toBe('bottom');
+  });
+
+  it('keeps obstacles at a fractional exit-strip boundary for the exact test', () => {
+    const memo = createPortPositionMemo();
+    const source = { x: 0, y: 0, w: 92.00000000000001, h: 50 };
+    const target = { x: 160, y: 80, w: 10, h: 20 };
+    const obstacle = { x: 128, y: 43, w: 2, h: 13 };
+    const locate = memo(new Map([['node1', source], ['node2', target], ['node3', obstacle]]));
+    const position = locate(link, 'from', 'node1', source, 'node2', target);
+    expect(position).toEqual(bestRouteAwarePortPosition(source, target, [obstacle]));
+    expect(position.side).toBe('bottom');
+  });
+
+  it('uses changed endpoint geometry and excludes both endpoint boxes', () => {
+    const memo = createPortPositionMemo();
+    const closeTarget = { ...target, x: 357, y: 75 };
+    const initial = memo(new Map([['node1', source], ['node2', closeTarget]]))(
+      link, 'from', 'node1', source, 'node2', closeTarget
+    );
+    expect(initial).toEqual(bestRouteAwarePortPosition(source, closeTarget));
+
+    const movedSource = { ...source, x: 600 };
+    const updated = memo(new Map([['node1', movedSource], ['node2', target]]))(
+      link, 'from', 'node1', movedSource, 'node2', target
+    );
+    expect(updated).toEqual(bestRouteAwarePortPosition(movedSource, target));
+    expect(updated.side).not.toBe(initial.side);
   });
 });

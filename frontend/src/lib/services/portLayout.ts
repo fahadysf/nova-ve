@@ -17,7 +17,7 @@
  * any single edge.
  */
 
-import type { PortPosition, PortSide } from '$lib/types';
+import type { Link, PortPosition, PortSide } from '$lib/types';
 import { PORT_CLEARANCE } from './router/orthogonal';
 
 export interface PointLike {
@@ -552,4 +552,70 @@ export function bestRouteAwarePortPosition(
     }
   }
   return best ?? chosen;
+}
+
+
+type PortObstacle = readonly [flowId: string, box: NodeBox];
+
+interface PortPositionEntry {
+  source: NodeBox;
+  target: NodeBox;
+  nearby: readonly PortObstacle[];
+  position: PortPosition;
+}
+
+/** Allocate one memo per canvas. Projection boxes and links are immutable snapshots. */
+export function createPortPositionMemo() {
+  const nearbyBySource = new WeakMap<NodeBox, readonly PortObstacle[]>();
+  const byLink = new WeakMap<Link, Partial<Record<'from' | 'to', PortPositionEntry>>>();
+  // Every exit strip is inside this envelope. Inflate the obstacles in the
+  // same order as the exact strip test so rounding cannot exclude a match.
+  const reach = Math.max(EXIT_STRIP_DEPTH_PX, EXIT_STRIP_HALF_WIDTH_PX);
+
+  return function forProjection(boxes: ReadonlyMap<string, NodeBox>) {
+    const candidates = [...boxes];
+    const checkedBySource = new Map<NodeBox, readonly PortObstacle[]>();
+
+    function nearbyObstacles(sourceId: string | null, source: NodeBox) {
+      const checked = checkedBySource.get(source);
+      if (checked) return checked;
+      const previous = nearbyBySource.get(source);
+      const left = Math.min(source.x, source.x + source.w) - reach;
+      const right = Math.max(source.x, source.x + source.w) + reach;
+      const top = Math.min(source.y, source.y + source.h) - reach;
+      const bottom = Math.max(source.y, source.y + source.h) + reach;
+      const current = candidates.filter(([id, box]) =>
+        id !== sourceId &&
+        box.x - PORT_CLEARANCE <= right && box.x + box.w + PORT_CLEARANCE >= left &&
+        box.y - PORT_CLEARANCE <= bottom && box.y + box.h + PORT_CLEARANCE >= top
+      );
+      const reuse = previous && previous.length === current.length &&
+        previous.every(([id, box], index) => id === current[index][0] && box === current[index][1]);
+      const result = reuse ? previous : current;
+      nearbyBySource.set(source, result);
+      checkedBySource.set(source, result);
+      return result;
+    }
+
+    return function portPosition(
+      link: Link,
+      key: 'from' | 'to',
+      sourceId: string | null,
+      source: NodeBox,
+      targetId: string | null,
+      target: NodeBox
+    ): PortPosition {
+      const nearby = nearbyObstacles(sourceId, source);
+      const endpoints = byLink.get(link) ?? {};
+      const previous = endpoints[key];
+      if (previous?.source === source && previous.target === target && previous.nearby === nearby) {
+        return previous.position;
+      }
+      const obstacles = nearby.filter(([id]) => id !== targetId).map(([, box]) => box);
+      const position = bestRouteAwarePortPosition(source, target, obstacles);
+      endpoints[key] = { source, target, nearby, position };
+      byLink.set(link, endpoints);
+      return position;
+    };
+  };
 }
