@@ -610,5 +610,9 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
     return { nodes: stabilizedNodes, edges: stabilizedEdges, focusedId };
   }
 
-  return { projectCanvas, buildFlowEdges, nodeBox };
+  function forgetMovedNodes(ids: Iterable<string>): void {
+    for (const id of ids) stableFlowNodes.forget(id);
+  }
+
+  return { projectCanvas, buildFlowEdges, nodeBox, networkBox, forgetMovedNodes };
 }

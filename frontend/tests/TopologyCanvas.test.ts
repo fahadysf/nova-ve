@@ -27,6 +27,7 @@ vi.mock('@xyflow/svelte', async () => {
     Background: LeafStub,
     MiniMap: LeafStub,
     Panel: SlotStub,
+    useStore: () => ({ viewport: writable({ x: 0, y: 0, zoom: 1 }) }),
     useSvelteFlow: () => ({
       fitView: vi.fn(async () => {}),
       screenToFlowPosition: vi.fn((point: { x: number; y: number }, options?: unknown) => {

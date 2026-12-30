@@ -12,6 +12,7 @@
     Background,
     SvelteFlow,
     useSvelteFlow,
+    useStore,
     type Edge,
     type Node
   } from '@xyflow/svelte';
@@ -40,6 +41,8 @@
   import DeleteConfirmDialog from '$lib/components/DeleteConfirmDialog.svelte';
   import CanvasSelectionActions from '$lib/components/canvas/CanvasSelectionActions.svelte';
   import { decodeCanvasNodes, encodeCanvasNodes, prepareCanvasNodePaste } from '$lib/services/canvasNodeClipboard';
+  import CanvasAlignmentGuides from '$lib/components/canvas/CanvasAlignmentGuides.svelte';
+  import { computeGuides, resolveSnapDelta, type AlignmentBox, type AlignmentGuides } from '$lib/services/alignmentGuides';
   import CanvasNodeSearch from '$lib/components/canvas/CanvasNodeSearch.svelte';
   import { canvasHasOpenModal, canvasNodeCenter, isCanvasFindShortcut } from '$lib/services/canvasNodeSearch';
   import { CANVAS_GRID_STEP, canvasNudgeDelta, isCanvasEditingTarget } from '$lib/services/canvasKeyboard';
@@ -183,6 +186,7 @@
   const defaultEdgeOptions = { type: 'default' };
   const proOptions = { hideAttribution: true };
   const { fitView, screenToFlowPosition, setCenter, zoomIn, zoomOut, getViewport } = useSvelteFlow();
+  const { viewport: flowViewport } = useStore();
 
   // #248: every mutating endpoint response carries the post-write lab
   // revision; adopting it keeps the If-Match token fresh without a reload,
@@ -1268,29 +1272,176 @@
     labState.setNetworks(nextNetworks);
   }
 
+  type CanvasNodeDrag = { targetNode?: Node | null; nodes?: Node[]; event?: Event };
+  type AlignmentDrag = {
+    siblings: AlignmentBox[];
+    sizes: Map<string, { w: number; h: number }>;
+    width: number;
+    height: number;
+  };
+
   let activeNodeDrag: Promise<void> | undefined;
   let resolveNodeDrag: (() => void) | undefined;
+  let dragAlignment: AlignmentDrag | null = null;
+  let alignmentGuides: AlignmentGuides | null = null;
+  let dragGuideViewport: LabViewport | null = null;
+  let dragPreviewPositions: ReadonlyMap<string, Node['position']> | null = null;
+  let stopWatchingAlignment: (() => void) | null = null;
+  let abortedNodeDrag = false;
+  const draggedNodeIds = new Set<string>();
 
-  function beginNodeDrag() {
+  function draggedNodes(detail: CanvasNodeDrag | undefined): Node[] {
+    if (detail?.nodes?.length) return detail.nodes;
+    return detail?.targetNode ? [detail.targetNode] : [];
+  }
+
+  function beginNodeDrag(event: CustomEvent<CanvasNodeDrag>) {
     releaseHeldNudges();
     closeNodeSearch(false);
+    abortedNodeDrag = false;
     activeNodeDrag ??= new Promise<void>((resolve) => { resolveNodeDrag = resolve; });
+    if (canvasLocked || getDragLinkSnapshot().state !== 'idle') return;
+
+    const moved = new Set(draggedNodes(event.detail).map(node => node.id));
+    for (const id of moved) draggedNodeIds.add(id);
+    if (!moved.size) return;
+    const geometry = projectionGeometry();
+    const siblings: AlignmentBox[] = [];
+    const sizes = new Map<string, { w: number; h: number }>();
+    for (const node of get(nodesStore)) {
+      const decoded = decodeId(node.id);
+      if (!decoded) continue;
+      const box = decoded.type === 'node'
+        ? canvasProjection.nodeBox(geometry, decoded.id)
+        : canvasProjection.networkBox(geometry, decoded.id);
+      if (!box) continue;
+      if (moved.has(node.id)) sizes.set(node.id, { w: box.w, h: box.h });
+      else siblings.push({ id: node.id, ...box });
+    }
+    dragAlignment = { siblings, sizes, width: canvasElement.clientWidth, height: canvasElement.clientHeight };
+    stopWatchingAlignment?.();
+    stopWatchingAlignment = flowViewport.subscribe(handleAlignmentViewportMove);
+  }
+
+  function guidesForDrag(nodes: readonly Node[], viewport: LabViewport): AlignmentGuides | null {
+    if (!dragAlignment || canvasLocked || getDragLinkSnapshot().state !== 'idle') return null;
+    const { sizes, siblings, width, height } = dragAlignment;
+    const boxes = nodes.flatMap(node => {
+      const size = sizes.get(node.id);
+      return size ? [{ ...node.position, id: node.id, ...size }] : [];
+    });
+    if (!boxes.length) return null;
+    const left = Math.min(...boxes.map(box => box.x));
+    const top = Math.min(...boxes.map(box => box.y));
+    const right = Math.max(...boxes.map(box => box.x + box.w));
+    const bottom = Math.max(...boxes.map(box => box.y + box.h));
+    const { x, y, zoom } = viewport;
+    const center = { x: (width / 2 - x) / zoom, y: (height / 2 - y) / zoom };
+    return computeGuides({ id: boxes[0].id, x: left, y: top, w: right - left, h: bottom - top }, siblings, zoom, 6, center);
+  }
+
+  function handleNodeDrag(event: CustomEvent<CanvasNodeDrag>) {
+    const moved = draggedNodes(event.detail);
+    dragPreviewPositions = null;
+    for (const node of moved) draggedNodeIds.add(node.id);
+    const viewport = getViewport();
+    const guides = guidesForDrag(moved, viewport);
+    alignmentGuides = guides && (guides.xLines.length || guides.yLines.length) ? guides : null;
+    dragGuideViewport = alignmentGuides ? viewport : null;
+    if (!alignmentGuides) return;
+    const delta = resolveSnapDelta(alignmentGuides);
+    if (delta.x === 0 && delta.y === 0) return;
+    // Flow has just published raw pointer positions. Offset that preview
+    // by the same amount for every moved card and leave persisted state alone.
+    dragPreviewPositions = new Map(moved.map(node => [node.id, node.position]));
+    applyDragPreview(dragPreviewPositions, delta);
+  }
+
+  function applyDragPreview(positions: ReadonlyMap<string, Node['position']>, delta: { x: number; y: number }) {
+    nodesStore.update(nodes => nodes.map(node => {
+      const position = positions.get(node.id);
+      return position ? { ...node, position: { x: position.x + delta.x, y: position.y + delta.y } } : node;
+    }));
+  }
+
+  function sameGuideViewport(viewport: LabViewport): boolean {
+    return dragGuideViewport !== null && viewport.x === dragGuideViewport.x &&
+      viewport.y === dragGuideViewport.y && viewport.zoom === dragGuideViewport.zoom;
+  }
+
+  function handleAlignmentViewportMove(viewport: LabViewport) {
+    // Flow auto-pan can publish new pointer positions without a drag event.
+    // The next pointer event can show a fresh guide. Until then use the raw
+    // position on drop instead of snapping to a guide the user cannot see.
+    if (dragGuideViewport && !sameGuideViewport(viewport)) {
+      dragGuideViewport = null;
+      alignmentGuides = null;
+      if (dragPreviewPositions) applyDragPreview(dragPreviewPositions, { x: 0, y: 0 });
+      dragPreviewPositions = null;
+    }
   }
 
   function finishNodeDrag() {
+    // Flow mutates its user node objects during a drag. Rebuild moved
+    // entries from authored state even when a snapped drop is a no-op.
+    canvasProjection.forgetMovedNodes(draggedNodeIds);
+    draggedNodeIds.clear();
+    stopWatchingAlignment?.();
+    stopWatchingAlignment = null;
+    dragPreviewPositions = null;
+    dragAlignment = null;
+    alignmentGuides = null;
+    dragGuideViewport = null;
     activeNodeDrag = undefined;
     resolveNodeDrag?.();
     resolveNodeDrag = undefined;
+  }
+
+  function recoverCancelledNodeDrag() {
+    const gesture = activeNodeDrag;
+    if (!gesture) return;
+    // Flow handles a normal release first. If its touch gesture was
+    // aborted, there is no drag-stop callback and no position to save.
+    queueMicrotask(() => {
+      if (activeNodeDrag !== gesture) return;
+      abortedNodeDrag = true;
+      finishNodeDrag();
+      publishFlowState();
+    });
+  }
+
+  function handleCanvasTouchEnd(event: TouchEvent) {
+    if (event.touches.length === 0) recoverCancelledNodeDrag();
   }
 
   export async function waitForNodeDrag() {
     while (activeNodeDrag) await activeNodeDrag;
   }
 
-  function handleNodeDragStop(event: CustomEvent<{ targetNode: Node | null }>) {
+  function handleNodeDragStop(event: CustomEvent<CanvasNodeDrag>) {
+    const moved = draggedNodes(event.detail);
+    for (const node of moved) draggedNodeIds.add(node.id);
+    const pointerEvent = event.detail?.event;
+    if (abortedNodeDrag || pointerEvent?.type === 'touchcancel' || pointerEvent?.type === 'pointercancel') {
+      abortedNodeDrag = false;
+      finishNodeDrag();
+      publishFlowState();
+      return;
+    }
+    const viewport = dragGuideViewport && getViewport();
+    const guides = viewport && sameGuideViewport(viewport) ? guidesForDrag(moved, viewport) : null;
+    const delta = guides ? resolveSnapDelta(guides) : { x: 0, y: 0 };
     finishNodeDrag();
-    const moved = event.detail.targetNode;
-    if (moved) adoptCanvasPosition(moved.id, moved.position);
+
+    let needsPreviewCorrection = false;
+    for (const node of moved) {
+      if (!decodeId(node.id)) continue;
+      const x = Math.round(node.position.x + delta.x);
+      const y = Math.round(node.position.y + delta.y);
+      if (x !== node.position.x || y !== node.position.y) needsPreviewCorrection = true;
+      adoptCanvasPosition(node.id, { x, y });
+    }
+    if (needsPreviewCorrection) publishFlowState();
   }
 
   function adoptCanvasPosition(id: string, position: { x: number; y: number }): void {
@@ -2133,6 +2284,12 @@
 
 </script>
 
+<svelte:window
+  on:touchend|capture={handleCanvasTouchEnd}
+  on:touchcancel|capture={recoverCancelledNodeDrag}
+  on:pointercancel|capture={recoverCancelledNodeDrag}
+/>
+
 <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The canvas is a keyboard stop for its editor shortcuts.) -->
 <div
   bind:this={canvasElement}
@@ -2176,6 +2333,7 @@
     {defaultEdgeOptions}
     {proOptions}
     on:nodedragstart={beginNodeDrag}
+    on:nodedrag={handleNodeDrag}
     on:nodedragstop={handleNodeDragStop}
     onMoveEnd={(_event, viewport) => handleViewportEnd(viewport)}
     on:moveend={(event: CustomEvent<LabViewport>) => handleViewportEnd(event.detail)}
@@ -2261,6 +2419,7 @@
   >
     <Background patternColor="var(--canvas-grid)" gap={CANVAS_GRID_STEP} />
     <AnnotationLayer notes={$labState.meta?.annotations ?? []} />
+    {#if alignmentGuides && !canvasLocked}<CanvasAlignmentGuides guides={alignmentGuides} />{/if}
     <CanvasMinimap />
 
     <CanvasWorkspacePanels
