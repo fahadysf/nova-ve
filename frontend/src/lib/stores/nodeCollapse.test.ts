@@ -10,9 +10,11 @@ import {
   collapseCol,
   collapseLerp,
   flushCollapse,
+  foldNodes,
   forgetCollapse,
   glyphSize,
   isFolded,
+  isMorphing,
   setCollapseTarget
 } from './nodeCollapse';
 
@@ -36,6 +38,28 @@ describe('nodeCollapse (#799)', () => {
     flushCollapse();
     expect(collapseCol(2)).toBe(1);
     expect(get(collapseCols).get(2)).toBe(1);
+  });
+
+  it('keeps the canvas morphing until the final tween settles or is removed', () => {
+    try {
+      setCollapseTarget(21, 0);
+      setCollapseTarget(22, 0);
+      expect(get(isMorphing)).toBe(true);
+
+      foldNodes([21]);
+      expect(get(isMorphing)).toBe(true);
+      forgetCollapse(22);
+      expect(get(isMorphing)).toBe(false);
+
+      setCollapseTarget(23, 0);
+      expect(get(isMorphing)).toBe(true);
+      flushCollapse();
+      expect(get(isMorphing)).toBe(false);
+    } finally {
+      flushCollapse();
+      forgetCollapse(21);
+      forgetCollapse(23);
+    }
   });
 
   // Regression: the reversal used to keep the old timeline (start/dur), so

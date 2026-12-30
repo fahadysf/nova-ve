@@ -51,7 +51,7 @@
   import { apiGetBlob, apiRequest, ApiError } from '$lib/api';
   import { anchoredMenu } from '$lib/services/menuPlacement';
   import { resolveNodeIcon } from '$lib/services/nodeIcons';
-  import { COLLAPSE_SIZE, collapseCol, collapseCols, collapseLerp, foldNodes, forgetCollapse } from '$lib/stores/nodeCollapse';
+  import { COLLAPSE_SIZE, collapseCol, collapseCols, collapseLerp, foldNodes, forgetCollapse, isMorphing } from '$lib/stores/nodeCollapse';
   import { nodeHostBadgeLabel, primeHostNames, snapshotHostNames } from '$lib/services/cluster';
   import { appearance, type SavedTheme } from '$lib/stores/appearance';
   import ThemeToggle from '$lib/components/ThemeToggle.svelte';
@@ -3237,7 +3237,7 @@
   }
 </script>
 
-<div class="relative h-full w-full flex-1" class:zen-mode={zenMode}>
+<div class="relative h-full w-full flex-1" class:zen-mode={zenMode} class:canvas-morphing={$isMorphing}>
   <SvelteFlow
     nodes={nodesStore}
     edges={edgesStore}
@@ -4323,6 +4323,10 @@
 </div>
 
 <style>
+  .canvas-morphing :global(.port-pinned-label) {
+    backdrop-filter: none;
+  }
+
   .zen-mode :global([data-port-node-id]),
   .zen-mode :global([data-network-port-id]) {
     pointer-events: none;
