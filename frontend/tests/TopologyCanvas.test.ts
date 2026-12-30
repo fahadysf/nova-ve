@@ -143,6 +143,7 @@ import CanvasChangedHarness from './mocks/CanvasChangedHarness.svelte';
 import { apiRequest } from '$lib/api';
 import { infoPanels } from '$lib/stores/infoPanels';
 import { labState } from '$lib/stores/labState';
+import { collapseCol, collapseCols, flushCollapse, setCollapseTarget } from '$lib/stores/nodeCollapse';
 import { canvasPrefs } from '$lib/stores/canvasPrefs';
 import { toastStore } from '$lib/stores/toasts';
 import { appearance } from '$lib/stores/appearance';
@@ -2533,8 +2534,10 @@ describe('TopologyCanvas console shortcut projection and double-click isolation'
 
     const flowNode1 = nodes.find((entry) => entry.id === 'node1');
     const flowNode2 = nodes.find((entry) => entry.id === 'node2');
-    expect(flowNode1?.style).toBe('width: 152px;');
-    expect(flowNode2?.style).toBe('width: 152px;');
+    // #799: nodes rest folded — the projected width is the collapsed
+    // squircle (72px) regardless of the expanded card width.
+    expect(flowNode1?.style).toBe('width: 72px;');
+    expect(flowNode2?.style).toBe('width: 72px;');
     expect(flowNode1?.data?.secondConsole).toBeNull();
     expect(flowNode2?.data?.secondConsole).toBe('vnc');
     expect(flowNode1?.data?.hasOnOpenConsole).toBe(true);
@@ -3007,5 +3010,56 @@ describe('Backspace multi-node deletion (#527)', () => {
     } finally {
       externalModal.remove();
     }
+  });
+});
+
+describe('TopologyCanvas collapse store resync (#799)', () => {
+  const capabilities = { hotplug: true, max_nics: 8, machine: 'q35' } as TemplateCapabilities;
+
+  it('rests cards folded on lab open and forgets the store when nodes or labs change', async () => {
+    labState.reset();
+    labState.setLabId('lab-a');
+    labState.applySnapshot({
+      nodes: { '1': makeNode(1, 'R1', 2, capabilities) },
+      networks: {},
+      topology: [],
+      links: [],
+      defaults: { link_style: 'orthogonal' },
+    });
+    render(TopologyCanvas, {
+      props: { labId: 'lab-a', consoleSelectorWindows: [], consoleMinimizedWindows: [] },
+    });
+    await tick();
+
+    // A card left expanded in lab A…
+    setCollapseTarget(1, 0, 0);
+    flushCollapse();
+    expect(collapseCol(1)).toBe(0);
+
+    // …rests folded again when the same node id shows up in another lab.
+    labState.reset();
+    labState.setLabId('lab-b');
+    labState.applySnapshot({
+      nodes: { '1': makeNode(1, 'R1', 2, capabilities) },
+      networks: {},
+      topology: [],
+      links: [],
+      defaults: { link_style: 'orthogonal' },
+    });
+    await tick();
+    expect(collapseCol(1)).toBe(1);
+
+    // Deleting the node forgets it entirely — no stale entry.
+    labState.reset();
+    labState.setLabId('lab-b');
+    labState.applySnapshot({
+      nodes: {},
+      networks: {},
+      topology: [],
+      links: [],
+      defaults: { link_style: 'orthogonal' },
+    });
+    await tick();
+    expect(get(collapseCols).has(1)).toBe(false);
   });
 });

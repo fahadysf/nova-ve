@@ -30,13 +30,15 @@
   export let interfaceNamingScheme: string | null | undefined = undefined;
   export let nodeName: string | undefined = undefined;
   export let connectionPointRef:
-    | { linkId: string; endpointKey: 'from' | 'to' }
+    | { linkId: string; endpointKey: 'from' | 'to'; stroke?: string }
     | undefined = undefined;
   // When true, an inline label with the interface name is rendered next to the
   // port handle without requiring hover. Used to surface link attachments at a
   // glance (US-214: pinned labels on connected ports).
   export let connected = false;
   export let newConnectionSlot = false;
+  /** #799 morph progress: 0 = expanded card, 1 = idle icon squircle. */
+  export let collapse = 1;
 
   const dispatch = createEventDispatcher<{
     'port:mousedown': { event: MouseEvent; nodeId: number; interfaceIndex: number; port: PortPosition };
@@ -105,24 +107,38 @@
   })();
 
   $: labelVertical = position.side === 'top' || position.side === 'bottom';
+  // #799: while folded, the idle-name band hugs the card's lower edge — a
+  // bottom pill would land inside it, so it slides down its own link line
+  // past the band (200ms transition) and its markers ride along beside it.
+  $: pillRelocated = collapse > 0.5 && position.side === 'bottom';
   $: pinnedLabelStyle = (() => {
     // North/south ports get a vertical pill (text reads top→bottom), east/
     // west ports a horizontal one (#254) — the pill hugs the link tangent.
     const writingMode = labelVertical ? 'writing-mode: vertical-rl;' : '';
+    const gap = pillRelocated ? 28 : 6;
     switch (position.side) {
       case 'top':
-        return `${writingMode} bottom: calc(100% + 6px); left: 50%; transform: translate(-50%, 0);`;
+        return `${writingMode} bottom: calc(100% + ${gap}px); left: 50%; transform: translate(-50%, 0);`;
       case 'right':
-        return `${writingMode} left: calc(100% + 6px); top: 50%; transform: translate(0, -50%);`;
+        return `${writingMode} left: calc(100% + ${gap}px); top: 50%; transform: translate(0, -50%);`;
       case 'bottom':
-        return `${writingMode} top: calc(100% + 6px); left: 50%; transform: translate(-50%, 0);`;
+        return `${writingMode} top: calc(100% + ${gap}px); left: 50%; transform: translate(-50%, 0);`;
       case 'left':
       default:
-        return `${writingMode} right: calc(100% + 6px); top: 50%; transform: translate(0, -50%);`;
+        return `${writingMode} right: calc(100% + ${gap}px); top: 50%; transform: translate(0, -50%);`;
     }
   })();
 
   $: hasMismatch = liveMac?.state === 'mismatch';
+
+  // #799: the idle dot is fused into its link line — same stroke, no ring.
+  // The canvas resolves the stroke (link color, divergent/orphan overlay)
+  // onto the connection-point ref; the link record is the local fallback.
+  $: dotColor = newConnectionSlot
+    ? 'transparent'
+    : connectionPointRef?.stroke ||
+      linkForInterface($labState.links, nodeId, interfaceIndex)?.color ||
+      'var(--edge-default)';
 
   // #473: the receiving port holds its link's runtime control, so carrier
   // down / impaired / capturing show here as one small badge (the highest
@@ -445,24 +461,20 @@
   {/if}
   <span
     bind:this={portHandle}
-    class={`port-affordance port-handle block h-2.5 w-2.5 rounded-full border ${
-      newConnectionSlot ? 'border-dashed border-blue-300/80' : 'border-gray-950'
+    class={`port-affordance port-handle block h-[5px] w-[5px] rounded-full ${
+      newConnectionSlot ? 'border border-dashed border-blue-300/80 !h-[7px] !w-[7px]' : ''
     } ${
       isHovered ? 'port-handle-hover' : ''
     } ${
-      highlighted
-        ? 'bg-emerald-300 ring-2 ring-emerald-300/60 shadow-[0_0_8px_rgba(110,231,183,0.55)]'
-        : newConnectionSlot
-          ? 'bg-gray-950/60 hover:bg-blue-700/70'
-          : isSource
-          ? 'bg-blue-400'
-          : 'bg-gray-400 hover:bg-blue-300'
+      highlighted ? 'port-handle-highlight' : ''
     }`}
+    style={`background: ${highlighted ? 'rgb(var(--emerald-300-rgb))' : dotColor};`}
     data-testid={newConnectionSlot ? 'port-new-connection-handle' : 'port-handle'}
   ></span>
   {#if hasMismatch}
     <span
-      class="port-affordance pointer-events-none absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-amber-300 ring-1 ring-amber-100/80 shadow-[0_0_4px_rgba(252,211,77,0.7)]"
+      class="port-mismatch-dot port-affordance pointer-events-none absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-amber-300 ring-1 ring-amber-100/80 shadow-[0_0_4px_rgba(252,211,77,0.7)]"
+      style={pillRelocated ? 'right: -15px; top: calc(100% + 30px);' : ''}
       data-testid="port-mismatch-dot"
       aria-hidden="true"
     ></span>
@@ -476,6 +488,7 @@
             ? 'border-sky-400 text-sky-400'
             : 'border-amber-300 text-amber-300'
       }`}
+      style={pillRelocated ? 'left: -15px; top: calc(100% + 30px); bottom: auto;' : ''}
       data-testid="port-indicator"
       data-indicators={portBadges.map((entry) => entry.kind).join(' ')}
       title={portBadgeText}
@@ -488,7 +501,7 @@
          caps wide and the text sides thin — an ovular blob instead of the
          same pill shape as the horizontal labels, just rotated (#254). -->
     <span
-      class={`pointer-events-none absolute whitespace-nowrap rounded-full border border-gray-700/70 bg-gray-950/85 ${
+      class={`port-pinned-label pointer-events-none absolute whitespace-nowrap rounded-full border border-gray-700/70 bg-gray-950/85 ${
         labelVertical ? 'py-1.5 px-px' : 'px-1.5 py-px'
       } font-mono text-[7.5px] leading-none text-gray-200 shadow-sm shadow-black/30 backdrop-blur-sm`}
       style={pinnedLabelStyle}
@@ -518,5 +531,24 @@
   }
   .port-handle.port-handle-hover {
     transform: scale(1.5);
+  }
+  /* #799 near-target feedback: the inline stroke is swapped to emerald by
+     the parent; the class carries the ring/glow so it reads over links. */
+  .port-handle.port-handle-highlight {
+    box-shadow:
+      0 0 0 2px rgb(var(--emerald-300-rgb) / 0.6),
+      0 0 8px rgba(110, 231, 183, 0.55);
+  }
+  /* #799: bottom pills slide past the idle-name band while folded — glide
+     the relocation (and the markers riding beside the pill) instead of
+     snapping. */
+  .port-indicator,
+  :global(.port-pinned-label),
+  :global(.port-mismatch-dot) {
+    transition:
+      top 200ms ease-out,
+      bottom 200ms ease-out,
+      left 200ms ease-out,
+      right 200ms ease-out;
   }
 </style>
