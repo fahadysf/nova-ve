@@ -36,6 +36,10 @@ export function createIdentityStabilizer<T extends { id: string }>() {
       }
     },
 
+    forget(id: string): void {
+      cache.delete(id);
+    },
+
     clear(): void {
       cache.clear();
     },
