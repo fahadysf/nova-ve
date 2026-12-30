@@ -8,18 +8,12 @@
   import {
     ChevronLeft,
     LocateFixed,
-    LoaderCircle,
     Lock,
     LockOpen,
     Map as MapIcon,
     Minus,
-    Monitor,
-    RotateCcw,
-    Server,
-    Play,
     Plus,
     SlidersHorizontal,
-    Square,
     ZoomIn,
     ZoomOut,
   } from 'lucide-svelte';
@@ -50,16 +44,17 @@
     type CanvasNetworkPaletteItem,
     type CanvasNodeMenuAction,
   } from '$lib/components/canvas/CanvasContextMenu.svelte';
+  import CanvasWorkspacePanels, {
+    type ConsoleMinimizedBar, type ConsoleSelectorWindow,
+  } from '$lib/components/canvas/CanvasWorkspacePanels.svelte';
   import CustomNode from '$lib/components/canvas/CustomNode.svelte';
   import NodeConfigModal from '$lib/components/canvas/NodeConfigModal.svelte';
-  import ConfigBackupsDialog from '$lib/components/canvas/ConfigBackupsDialog.svelte';
-  import NvramRecoveryDialog from '$lib/components/canvas/NvramRecoveryDialog.svelte';
+  import CanvasNodeDialogs from '$lib/components/canvas/CanvasNodeDialogs.svelte';
   import NetworkNode from '$lib/components/canvas/NetworkNode.svelte';
   import LinkEdge from '$lib/components/canvas/LinkEdge.svelte';
   import AnnotationLayer from '$lib/components/canvas/AnnotationLayer.svelte';
   import LinkPreview from '$lib/components/canvas/LinkPreview.svelte';
   import LinkConfirmModal from '$lib/components/canvas/LinkConfirmModal.svelte';
-  import DeleteConfirmDialog from '$lib/components/DeleteConfirmDialog.svelte';
   import NetworkConfigModal from '$lib/components/canvas/NetworkConfigModal.svelte';
   import PortInfoPopover from '$lib/components/canvas/PortInfoPopover.svelte';
   import LinkInspector from '$lib/components/canvas/LinkInspector.svelte';
@@ -67,19 +62,14 @@
   import { selectedPortInfoStore, type SelectedPortInfo } from '$lib/stores/portInfo';
   import { canvasPrefs } from '$lib/stores/canvasPrefs';
   import { infoPanels } from '$lib/stores/infoPanels';
-  import { networkSharing, type NetworkModalType } from '$lib/services/networkSharing';
+  import type { NetworkModalType } from '$lib/services/networkSharing';
+  import { createCanvasNetworkMutations } from '$lib/services/canvasNetworkMutations';
   import {
     expandedNetworkFrameBox,
     NETWORK_CARD_HEIGHT,
     networkCardWidth,
   } from '$lib/services/canvasPlacement';
   import { frameFits, networkFrameRows } from '$lib/services/networkFrame';
-  import {
-    dhcpEnabled,
-    LEASES_KEPT_NOTE,
-    networkKind,
-    ONE_DHCP_SERVER_NOTE
-  } from '$lib/services/networkDhcp';
   import { fieldError } from '$lib/services/apiErrors';
   import { toastStore } from '$lib/stores/toasts';
   import {
@@ -102,7 +92,7 @@
   } from '$lib/services/canvasInteraction';
   import { createCanvasLinkMutations, type CanvasLinkConfirmationDetail } from '$lib/services/canvasLinkMutations';
   import {
-    createCanvasLabActions, isEligibleForLabAction, labActionHostGroups, type LabNodeAction,
+    createCanvasLabActions, isEligibleForLabAction, type LabNodeAction,
   } from '$lib/services/canvasLabActions';
   import {
     dragLinkStore,
@@ -150,16 +140,6 @@
     { kind: 'network', title: 'Bridge-Cloud', subtitle: 'Transparent host bridge', networkType: 'bridge_cloud' },
     { kind: 'network', title: 'Shared network', subtitle: 'Offered by another lab', networkType: 'shared_network' }
   ];
-  type ConsoleSelectorWindow = {
-    id: number;
-    nodeName: string;
-    isFront: boolean;
-    isMinimized: boolean;
-  };
-  type ConsoleMinimizedBar = {
-    id: number;
-    nodeName: string;
-  };
   type LinkEndpointKey = 'from' | 'to';
   type ConnectionPointTarget =
     | {
@@ -401,7 +381,6 @@
     iolExportLabId = labId;
     cancelIolExports();
   }
-  const labControlButtonClass = 'inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition enabled:hover:border-blue-500/40 enabled:hover:text-white disabled:cursor-not-allowed disabled:opacity-40';
 
   $: canStartLabNodes = Object.values($labState.nodes).some((node) => isEligibleForLabAction(node, 'start'));
   $: canStopLabNodes = Object.values($labState.nodes).some((node) => isEligibleForLabAction(node, 'stop'));
@@ -1457,95 +1436,27 @@
     if (decoded?.type === 'node') infoPanels.open('node', decoded.id);
   }
 
+  const { changeNetworkSharing, deleteNetwork, createNetworkAt, saveNetworkEdit, toggleNetworkDhcp } =
+    createCanvasNetworkMutations({
+      readState: () => $labState,
+      getLabId: () => labId,
+      adoptRevision,
+      publishFlowState,
+      dispatchCanvasChange,
+    });
+
   async function handleNetworkSharing(targetId: string, shared: boolean) {
     closeMenu();
     const decoded = decodeId(targetId);
-    if (!decoded || decoded.type !== 'network') {
-      return;
-    }
-    try {
-      const response = await apiRequest(`/labs/${labId}/networks/${decoded.id}/sharing`, {
-        method: 'PUT',
-        body: { shared }
-      });
-      if (!adoptRevision(response)) return;
-      const updated = (response as unknown as { network: NetworkData }).network;
-      const current = $labState.networks[String(decoded.id)];
-      if (current) {
-        labState.setNetworks({
-          ...$labState.networks,
-          [String(decoded.id)]: { ...current, shared: updated.shared === true }
-        });
-        publishFlowState();
-      }
-      toastStore.push(response.message, 'success');
-    } catch (_error) {
-      // apiRequest already surfaced a toast; nothing else to do here.
-    }
+    if (!decoded || decoded.type !== 'network') return;
+    return changeNetworkSharing(decoded.id, shared);
   }
 
   async function handleNetworkDelete(targetId: string) {
     closeMenu();
     const decoded = decodeId(targetId);
-    if (!decoded || decoded.type !== 'network') {
-      return;
-    }
-
-    const response = await apiRequest(`/labs/${labId}/networks/${decoded.id}`, { method: 'DELETE' });
-    if (!adoptRevision(response)) return;
-    const nextNetworks = { ...$labState.networks };
-    delete nextNetworks[String(decoded.id)];
-    labState.setNetworks(nextNetworks);
-    labState.setTopology($labState.topology.filter((link) => link.network_id !== decoded.id));
-    for (const node of Object.values($labState.nodes)) {
-      for (const iface of node.interfaces) {
-        if (iface.network_id === decoded.id) {
-          iface.network_id = 0;
-        }
-      }
-    }
-    labState.setNodes({ ...$labState.nodes });
-    publishFlowState();
-    dispatchCanvasChange('network-delete', {
-    });
-  }
-
-  async function createNetworkAt(
-    position: { x: number; y: number },
-    options: { name: string; type: NetworkType; config?: NetworkCreateConfig }
-  ) {
-    const body: {
-      name: string;
-      type: NetworkType;
-      left: number;
-      top: number;
-      config?: NetworkCreateConfig;
-    } = {
-      name: options.name,
-      type: options.type,
-      left: Math.round(position.x),
-      top: Math.round(position.y)
-    };
-    if (options.config && Object.keys(options.config).length > 0) {
-      body.config = options.config;
-    }
-    const response = await apiRequest<NetworkData>(`/labs/${labId}/networks`, {
-      method: 'POST',
-      body,
-      suppressToast: true
-    });
-    // POST /networks (US-063/US-064) returns ``{...,"network": <record>}`` — the
-    // single-record envelope chosen for write routes. List routes still use
-    // ``data:``; ApiResponse<T>.data is therefore unset here.
-    const created = (response as unknown as { network: NetworkData }).network;
-    if (!adoptRevision(response)) return;
-    labState.setNetworks({
-      ...$labState.networks,
-      [String(created.id)]: created
-    });
-    publishFlowState();
-    dispatchCanvasChange('network-create', {
-    });
+    if (!decoded || decoded.type !== 'network') return;
+    return deleteNetwork(decoded.id);
   }
 
   function nextAvailableNetworkName(): string {
@@ -1593,7 +1504,15 @@
   ) {
     if (networkSaving) return;
     if (editingNetwork) {
-      await saveNetworkEdit(editingNetwork, event.detail);
+      await saveNetworkEdit(editingNetwork, event.detail, {
+        start: () => {
+          networkSaving = true;
+          networkSaveError = null;
+        },
+        saved: onNetworkModalCancel,
+        error: showNetworkError,
+        finish: () => { networkSaving = false; },
+      });
       return;
     }
     // The modal stays open until the server accepts it, so a name conflict or
@@ -1639,81 +1558,11 @@
     const before = $labState.networks[String(id)];
     if (!before) return;
     dhcpPending = { ...dhcpPending, [id]: true };
-    try {
-      const response = await apiRequest<NetworkData>(`/labs/${labId}/networks/${id}`, {
-        method: 'PATCH',
-        body: { config: { dhcp: enable } },
-        suppressToast: true
-      });
-      const updated = (response as unknown as { network: NetworkData }).network;
-      if (!adoptRevision(response)) return;
-      labState.setNetworks({ ...$labState.networks, [String(updated.id)]: updated });
-      publishFlowState();
-      // The lease and second-server notes are longer, so they stay up longer.
-      const short = enable && networkKind(updated) !== 'linux_bridge';
-      toastStore.push(networkSavedMessage(before, updated, { dhcp: enable }), 'success', short ? 4000 : 8000);
-      dispatchCanvasChange('network-update', {});
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      toastStore.push(`Could not ${enable ? 'enable' : 'disable'} DHCP on ${before.name}: ${reason}`, 'error', 8000);
-    } finally {
+    return toggleNetworkDhcp(id, before, enable, () => {
       const { [id]: _done, ...rest } = dhcpPending;
       dhcpPending = rest;
       if (menu?.targetType === 'network' && decodeId(menu.targetId)?.id === id) closeMenu();
-    }
-  }
-
-  function networkSavedMessage(before: NetworkData, after: NetworkData, sent?: NetworkCreateConfig): string {
-    const wasOn = dhcpEnabled(before);
-    const isOn = dhcpEnabled(after);
-    if (wasOn && !isOn) return `DHCP disabled. ${LEASES_KEPT_NOTE}`;
-    const rangeChanged = ['dhcp_server', 'dhcp_start', 'dhcp_end'].some(
-      (key) => before.config?.[key] !== after.config?.[key]
-    );
-    // ``dhcp`` sent without changing it asks for a drifted server to be fixed.
-    if (sent?.dhcp === isOn && wasOn === isOn && !rangeChanged) {
-      if (!isOn) return 'DHCP server stopped.';
-      return Number(after.runtime?.dhcp_pid ?? 0) > 0 ? 'DHCP server started.' : 'Network settings saved.';
-    }
-    if (!isOn || (wasOn && !rangeChanged)) return 'Network settings saved.';
-    // The host reports a pid only for a server it verified as running.
-    const started = Number(after.runtime?.dhcp_pid ?? 0) > 0;
-    if (!wasOn) {
-      const enabled = started ? 'DHCP enabled; server running.' : 'DHCP enabled.';
-      return networkKind(after) === 'linux_bridge' ? `${enabled} ${ONE_DHCP_SERVER_NOTE}` : enabled;
-    }
-    return started ? 'DHCP range updated; server restarted.' : 'DHCP range updated.';
-  }
-
-  /** The modal stays open until the server accepts the change (#320). */
-  async function saveNetworkEdit(
-    network: NetworkData,
-    detail: { name: string; config?: NetworkCreateConfig }
-  ) {
-    const body: Record<string, unknown> = {};
-    if (detail.name !== network.name) body.name = detail.name;
-    if (detail.config && Object.keys(detail.config).length > 0) body.config = detail.config;
-    networkSaving = true;
-    networkSaveError = null;
-    try {
-      const response = await apiRequest<NetworkData>(`/labs/${labId}/networks/${network.id}`, {
-        method: 'PATCH',
-        body,
-        suppressToast: true
-      });
-      const updated = (response as unknown as { network: NetworkData }).network;
-      if (!adoptRevision(response)) return;
-      labState.setNetworks({ ...$labState.networks, [String(updated.id)]: updated });
-      publishFlowState();
-      toastStore.push(networkSavedMessage(network, updated, detail.config), 'success');
-      onNetworkModalCancel();
-      dispatchCanvasChange('network-update', {
-      });
-    } catch (error) {
-      showNetworkError(error);
-    } finally {
-      networkSaving = false;
-    }
+    });
   }
 
   function onNetworkModalCancel() {
@@ -2296,228 +2145,23 @@
       </Panel>
     {/if}
 
-    <Panel position="top-left">
-      <div class="flex items-center gap-2 rounded-full border border-gray-800 bg-gray-900/95 px-3 py-1.5 text-[10px] uppercase tracking-[0.05em] text-gray-500 shadow-lg shadow-black/20">
-        Topology editor
-        {#if focusedId}
-          <button type="button" data-testid="exit-focus" class="rounded border border-blue-500/50 px-2 py-0.5 text-blue-200 hover:text-white" on:click={() => setExplicitFocus(null)}>
-            Exit focus
-          </button>
-        {/if}
-      </div>
-    </Panel>
-
-    <Panel position="top-right">
-      <div class="flex flex-col items-end gap-2">
-        <div class="space-y-1 rounded-xl border border-gray-700 bg-gray-900/95 px-2.5 py-2 text-xs shadow-lg shadow-black/20 backdrop-blur">
-          <div class="flex items-center gap-1.5">
-            <span class="h-2.5 w-2.5 rounded-full bg-emerald-500"></span>
-            <span class="text-gray-200">Running</span>
-          </div>
-          <div class="flex items-center gap-1.5">
-            <span class="h-2.5 w-2.5 rounded-full bg-gray-500"></span>
-            <span class="text-gray-200">Stopped</span>
-          </div>
-          <div class="flex items-center gap-1.5">
-            <span class="h-2.5 w-2.5 rounded-full bg-blue-500"></span>
-            <span class="text-gray-200">Network</span>
-          </div>
-          {#if labHasClusterNodes}
-            <!-- #436 — opt-in host badges: only cluster-aware labs offer the
-                 toggle, so single-host canvases stay free of cluster chrome. -->
-            <button
-              type="button"
-              class={`mt-1 inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-normal transition ${
-                $canvasPrefs.showHostBadges
-                  ? 'border-sky-400/60 bg-sky-500/15 text-sky-300'
-                  : 'border-gray-700 bg-gray-950/80 text-gray-300 hover:border-blue-500/40 hover:text-white'
-              }`}
-              aria-pressed={$canvasPrefs.showHostBadges}
-              aria-label="Show host badges"
-              title="Show which compute host runs each device"
-              data-testid="host-badges-toggle"
-              on:click={() => canvasPrefs.toggleHostBadges()}
-            >
-              <Server class="h-3 w-3" aria-hidden="true" />
-              <span>Host badges</span>
-            </button>
-          {/if}
-        </div>
-        {#if consoleSelectorWindows.length}
-          <div class="rounded-xl border border-gray-700 bg-gray-900/95 px-2.5 py-2 text-xs shadow-lg shadow-black/20 backdrop-blur">
-            <div class="text-[9px] uppercase tracking-[0.18em] text-gray-500">Console selector</div>
-            <div class="mt-1.5 flex max-w-[14rem] flex-col items-stretch gap-1">
-              {#each consoleSelectorWindows as window (window.id)}
-                <button
-                  type="button"
-                  class={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-left text-[10px] transition ${window.isFront && !window.isMinimized ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-100' : 'border-gray-700 bg-gray-950/80 text-gray-300 hover:border-blue-500 hover:text-white'}`}
-                  aria-label={`Bring ${window.nodeName} console to front`}
-                  title={window.isMinimized ? `Restore ${window.nodeName}` : `Bring ${window.nodeName} to front`}
-                  on:click={() => dispatch('console-select', { tabId: window.id })}
-                >
-                  <span class={`inline-block h-1.5 w-1.5 rounded-full ${window.isMinimized ? 'bg-amber-300' : 'bg-emerald-400'}`}></span>
-                  <span class="truncate">{window.nodeName}</span>
-                </button>
-              {/each}
-            </div>
-          </div>
-        {/if}
-        {#each consoleMinimizedWindows as window (window.id)}
-          <div class="flex items-center gap-2.5 rounded-2xl border border-gray-700 bg-gray-900/95 px-3 py-1 shadow-lg shadow-black/20 backdrop-blur">
-            <div class="flex items-center gap-2">
-              <button
-                type="button"
-                class="h-3 w-3 rounded-full bg-red-400 transition hover:bg-red-300"
-                aria-label={`Close ${window.nodeName} console`}
-                on:click={() => dispatch('console-close', { tabId: window.id })}
-              ></button>
-              <button
-                type="button"
-                class="h-3 w-3 rounded-full bg-amber-300 transition hover:bg-amber-200"
-                aria-label={`Restore ${window.nodeName} console`}
-                on:click={() => dispatch('console-restore', { tabId: window.id })}
-              ></button>
-              <button
-                type="button"
-                class="h-3 w-3 rounded-full bg-emerald-400 transition hover:bg-emerald-300"
-                aria-label={`Maximize ${window.nodeName} console`}
-                on:click={() => dispatch('console-maximize', { tabId: window.id })}
-              ></button>
-            </div>
-            <div class="flex items-baseline gap-2">
-              <span class="text-[9px] uppercase tracking-[0.05em] text-gray-500">Console</span>
-              <span class="whitespace-nowrap text-sm font-semibold leading-none text-gray-100">{window.nodeName}</span>
-            </div>
-          </div>
-        {/each}
-      </div>
-    </Panel>
-
-    <Panel position="center-left" class="lab-controls-panel">
-      <div class="relative flex items-center">
-        <div
-          role="group"
-          aria-label="Lab controls"
-          aria-busy={$labNodeAction !== null}
-          class="flex flex-col gap-1 rounded-2xl border border-gray-700 bg-gray-900/95 p-1 shadow-2xl shadow-black/30 backdrop-blur"
-        >
-          <button
-            type="button"
-            class={labControlButtonClass}
-            disabled={$labNodeAction !== null || !canStartLabNodes}
-            aria-label="Start all nodes"
-            title="Start all nodes"
-            on:click={() => runLabNodeAction('start')}
-          >
-            {#if $labNodeAction?.action === 'start'}
-              <LoaderCircle class="h-5 w-5 animate-spin" aria-hidden="true" />
-            {:else}
-              <Play class="h-5 w-5" aria-hidden="true" />
-            {/if}
-          </button>
-          <button
-            type="button"
-            class={labControlButtonClass}
-            disabled={$labNodeAction !== null || !canStopLabNodes}
-            aria-label="Stop all nodes"
-            title="Stop all nodes"
-            on:click={() => runLabNodeAction('stop')}
-          >
-            {#if $labNodeAction?.action === 'stop'}
-              <LoaderCircle class="h-5 w-5 animate-spin" aria-hidden="true" />
-            {:else}
-              <Square class="h-5 w-5" aria-hidden="true" />
-            {/if}
-          </button>
-          <button
-            type="button"
-            class={labControlButtonClass}
-            disabled
-            aria-label="Restart all nodes"
-            title="Restart all nodes (unavailable)"
-          >
-            <RotateCcw class="h-5 w-5" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            class={labControlButtonClass}
-            disabled
-            aria-label="Open all consoles"
-            title="Open all consoles (unavailable)"
-          >
-            <Monitor class="h-5 w-5" aria-hidden="true" />
-          </button>
-        </div>
-        <div
-          role="status"
-          class="pointer-events-none absolute left-full ml-2 whitespace-nowrap"
-        >
-          {#if $labNodeAction}
-            <span
-              class="rounded-xl border border-gray-700 bg-gray-900/95 px-2.5 py-2 text-xs text-gray-200 shadow-lg"
-              data-testid="lab-node-action-progress"
-            >
-              {$labNodeAction.action === 'start' ? 'Starting' : 'Stopping'} nodes
-              ({$labNodeAction.completed}/{$labNodeAction.total})
-              {#each labActionHostGroups($labNodeAction) as group}
-                <span class="text-gray-400">· {group.host}: {group.done}/{group.total}</span>
-              {/each}
-            </span>
-          {/if}
-        </div>
-        {#if $labNodeFailures}
-          <!-- #436 — partial Start All failure: list the failed devices with
-               their host and reason; retry each individually. Working devices
-               and their consoles are untouched by this panel. -->
-          <div
-            role="alert"
-            aria-label="Failed lab action devices"
-            class="absolute left-full top-0 ml-2 w-64 rounded-xl border border-red-500/40 bg-gray-900/95 p-2.5 text-xs text-gray-200 shadow-lg shadow-black/30 backdrop-blur"
-            data-testid="lab-node-action-failures"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <span class="font-medium text-red-200">
-                Failed to {$labNodeFailures.action} {$labNodeFailures.entries.length}
-                {$labNodeFailures.entries.length === 1 ? 'device' : 'devices'}
-              </span>
-              <button
-                type="button"
-                class="inline-flex h-5 w-5 items-center justify-center rounded-md border border-gray-700 text-xs text-gray-400 transition hover:border-red-400/50 hover:text-white"
-                aria-label="Dismiss failed devices"
-                title="Dismiss"
-                on:click={dismissLabNodeFailures}
-              >
-                ×
-              </button>
-            </div>
-            <ul class="mt-1.5 space-y-1.5">
-              {#each $labNodeFailures.entries as entry (entry.nodeId)}
-                <li class="flex items-start justify-between gap-2" data-testid="lab-node-action-failure" data-node-id={entry.nodeId}>
-                  <div class="min-w-0">
-                    <span class="text-gray-100">{entry.name}</span>
-                    {#if entry.host}
-                      <span class="text-gray-400"> · {entry.host}</span>
-                    {/if}
-                    {#if entry.message}
-                      <div class="truncate text-[10px] text-gray-400" title={entry.message}>{entry.message}</div>
-                    {/if}
-                  </div>
-                  <button
-                    type="button"
-                    class="shrink-0 rounded-md border border-gray-700 px-2 py-0.5 text-[10px] text-gray-200 transition hover:border-blue-500/40 hover:text-white"
-                    aria-label={`Retry ${$labNodeFailures.action} for ${entry.name}`}
-                    title={`Retry ${$labNodeFailures.action} for ${entry.name}`}
-                    on:click={() => retryFailedLabNode(entry.nodeId)}
-                  >
-                    Retry
-                  </button>
-                </li>
-              {/each}
-            </ul>
-          </div>
-        {/if}
-      </div>
-    </Panel>
+    <CanvasWorkspacePanels
+      focused={Boolean(focusedId)}
+      {labHasClusterNodes}
+      showHostBadges={$canvasPrefs.showHostBadges}
+      {consoleSelectorWindows}
+      {consoleMinimizedWindows}
+      labNodeAction={$labNodeAction}
+      labNodeFailures={$labNodeFailures}
+      {canStartLabNodes}
+      {canStopLabNodes}
+      exitFocus={() => setExplicitFocus(null)}
+      toggleHostBadges={() => canvasPrefs.toggleHostBadges()}
+      consoleAction={(action, tabId) => dispatch(action, { tabId })}
+      {runLabNodeAction}
+      {dismissLabNodeFailures}
+      {retryFailedLabNode}
+    />
 
     <Panel position="bottom-left">
       <div class="flex items-end gap-3">
@@ -2762,67 +2406,30 @@
       on:cancel={handleLinkConfirmCancel}
     />
   </div>
-  {#if nodeDeleteConfirm && nodeDeleteConfirm.length > 0}
-    <DeleteConfirmDialog
-      title={nodeDeleteConfirm.length === 1
-        ? `Delete node "${nodeDeleteConfirm[0].name}"?`
-        : `Delete ${nodeDeleteConfirm.length} nodes?`}
-      message={nodeDeleteConfirm.length === 1
-        ? 'Its disks and data will be deleted immediately and may not be recoverable.'
-        : 'Their disks and data will be deleted immediately and may not be recoverable.'}
-      items={nodeDeleteConfirm.length > 1 ? nodeDeleteConfirm.map((target) => target.name) : []}
-      confirmLabel={nodeDeleteConfirm.length === 1
-        ? 'Delete node'
-        : `Delete ${nodeDeleteConfirm.length} nodes`}
-      busy={nodeDeleteBusy}
-      testId="node-delete-confirm"
-      on:confirm={confirmNodeDelete}
-      on:cancel={() => (nodeDeleteConfirm = null)}
-    />
-  {/if}
-  {#if nodeWipeConfirm}
-    <DeleteConfirmDialog
-      title={`Wipe node "${nodeWipeConfirm.name}"?`}
-      message="Its guest disks and saved configuration will be discarded. Platform-held configuration backups (IOL snapshots and disk configuration backups) are kept. This cannot be undone."
-      confirmLabel="Wipe node"
-      busy={nodeWipeBusy}
-      testId="node-wipe-confirm"
-      on:confirm={confirmNodeWipe}
-      on:cancel={() => (nodeWipeConfirm = null)}
-    />
-  {/if}
-  {#if nodePurgeConfirm}
-    <DeleteConfirmDialog
-      title={`Purge backups for "${nodePurgeConfirm.name}"?`}
-      message="Permanently deletes the node's retained IOL snapshot and disk configuration backups. Its guest disks are not touched. This cannot be undone."
-      confirmLabel="Purge backups"
-      busy={nodePurgeBusy}
-      testId="node-purge-confirm"
-      on:confirm={confirmNodePurge}
-      on:cancel={() => (nodePurgeConfirm = null)}
-    />
-  {/if}
-  {#if configBackupsNode}
-    <ConfigBackupsDialog
-      labId={labId}
-      nodeId={configBackupsNode.id}
-      nodeName={configBackupsNode.name || `node ${configBackupsNode.id}`}
-      nodeStopped={configBackupsNode.status === 0 && !configBackupsNode.transientStatus}
-      on:close={() => (configBackupsNode = null)}
-      on:restored={handleConfigRestored}
-    />
-  {/if}
-  {#if nvramRecoveryNode}
-    <NvramRecoveryDialog
-      labId={labId}
-      nodeId={nvramRecoveryNode.id}
-      nodeName={nvramRecoveryNode.name || `node ${nvramRecoveryNode.id}`}
-      nodeStopped={nvramRecoveryNode.status === 0 && !nvramRecoveryNode.transientStatus}
-      on:close={() => (nvramRecoveryNode = null)}
-      on:captured={handleNvramCaptured}
-      on:restored={handleNvramRestored}
-    />
-  {/if}
+  <CanvasNodeDialogs
+    {labId}
+    {nodeDeleteConfirm}
+    {nodeWipeConfirm}
+    {nodePurgeConfirm}
+    {nodeDeleteBusy}
+    {nodeWipeBusy}
+    {nodePurgeBusy}
+    {configBackupsNode}
+    {nvramRecoveryNode}
+    actions={{
+      confirmNodeDelete,
+      cancelNodeDelete: () => { nodeDeleteConfirm = null; },
+      confirmNodeWipe,
+      cancelNodeWipe: () => { nodeWipeConfirm = null; },
+      confirmNodePurge,
+      cancelNodePurge: () => { nodePurgeConfirm = null; },
+      closeConfigBackups: () => { configBackupsNode = null; },
+      handleConfigRestored,
+      closeNvramRecovery: () => { nvramRecoveryNode = null; },
+      handleNvramCaptured,
+      handleNvramRestored,
+    }}
+  />
   <div hidden={hideNetworkModal} inert={hideNetworkModal}>
     <NetworkConfigModal
       {labId}
