@@ -492,7 +492,67 @@ def _disk_backing_relative(spec: QemuDiskSpec, images_dir: Path) -> str | None:
         return None
 
 
-def _managed_disk_view(disk: ManagedDisk, *, report_exists: bool) -> dict[str, Any]:
+def _qcow2_virtual_size_mib(path: Path) -> int | None:
+    """The virtual size of the qcow2 at *path* in MiB, or ``None`` when unreadable (#827).
+
+    ``qemu-img info -U`` shares the lock, so this also reads an overlay a
+    running node holds — the inventory stays a read-only probe either way.
+    """
+    if not path.is_file():
+        return None
+    binary = get_settings().QEMU_IMG_BINARY
+    qemu_img = binary if Path(binary).exists() else shutil.which(binary)
+    if qemu_img is None:
+        return None
+    try:
+        result = subprocess.run(
+            [qemu_img, "info", "-U", "--output=json", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        info = json.loads(result.stdout)
+    except ValueError:
+        return None
+    if not isinstance(info, dict):
+        return None
+    size = info.get("virtual-size")
+    if type(size) is not int or size <= 0:
+        return None
+    return (size // (1024 * 1024)) or None
+
+
+def _inventory_size_mib(
+    recorded: int | None, *candidates: Path, cache: dict[str, int | None] | None = None
+) -> int | None:
+    """The size an inventory row reports: the recorded one, else the first file that probes.
+
+    Duplicate candidates (a blank disk's file and base path are the same file)
+    probe once, and *cache* shares one probe per path across an inventory.
+    """
+    if recorded is not None:
+        return recorded
+    for candidate in dict.fromkeys(candidates):
+        key = str(candidate)
+        if cache is not None and key in cache:
+            probed = cache[key]
+        else:
+            probed = _qcow2_virtual_size_mib(candidate)
+            if cache is not None:
+                cache[key] = probed
+        if probed is not None:
+            return probed
+    return None
+
+
+def _managed_disk_view(
+    disk: ManagedDisk, *, report_exists: bool, cache: dict[str, int | None] | None = None
+) -> dict[str, Any]:
     view: dict[str, Any] = {
         "id": disk.disk_id,
         "bus": disk.spec.bus,
@@ -500,7 +560,9 @@ def _managed_disk_view(disk: ManagedDisk, *, report_exists: bool) -> dict[str, A
         "slot_name": f"{disk.spec.bus}{disk.spec.slot_letter}",
         "boot": disk.boot,
         "backing": disk.backing,
-        "size_mib": disk.size_mib,
+        "size_mib": _inventory_size_mib(
+            disk.size_mib, disk.file_path, disk.spec.base_path, cache=cache
+        ),
     }
     if report_exists:
         view["exists"] = disk.file_path.is_file()
@@ -517,6 +579,7 @@ def node_disk_inventory(
     legacy node derives its view from the image media and today's planner,
     without creating anything. Never writes.
     """
+    probed_sizes: dict[str, int | None] = {}
     layout = disk_layout_from_extras(node)
     if layout is not None:
         planned = plan_disks_from_layout(layout, work_dir, images_dir)
@@ -527,12 +590,17 @@ def node_disk_inventory(
         return {
             "layout": "managed",
             "mode": layout["mode"],
-            "attached": [_managed_disk_view(disk, report_exists=True) for disk in planned],
+            "attached": [_managed_disk_view(disk, report_exists=True, cache=probed_sizes) for disk in planned],
             "detached": [
                 {
                     "id": entry["id"],
                     "backing": entry.get("backing"),
-                    "size_mib": entry.get("size_mib"),
+                    "size_mib": _inventory_size_mib(
+                        entry.get("size_mib"),
+                        work_dir / f"{entry['id']}.qcow2",
+                        *([images_dir / entry["backing"]] if entry.get("backing") else []),
+                        cache=probed_sizes,
+                    ),
                     "exists": (work_dir / f"{entry['id']}.qcow2").is_file(),
                 }
                 for entry in layout["detached"]
@@ -552,7 +620,9 @@ def node_disk_inventory(
             "slot_name": f"{spec.bus}{spec.slot_letter}",
             "boot": spec == first,
             "backing": _disk_backing_relative(spec, images_dir),
-            "size_mib": None,
+            # #827: legacy disks carry no recorded size, so probe the overlay
+            # (readable under a running node via -U), else the backing image.
+            "size_mib": _inventory_size_mib(None, work_dir / overlay_name, spec.base_path, cache=probed_sizes),
             "exists": (work_dir / overlay_name).is_file(),
         }
         for spec, overlay_name in plan

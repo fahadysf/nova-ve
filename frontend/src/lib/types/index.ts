@@ -665,7 +665,7 @@ export interface NodeDiskEntry {
   boot: boolean;
   /** Images-root-relative backing path (e.g. `qemu/<image>/hda.qcow2`), or null for a blank disk. */
   backing: string | null;
-  /** Size in MiB when recorded; null when unknown (legacy derivation). */
+  /** Size in MiB when recorded or probed from the disk file (#827); null when unknown. */
   size_mib: number | null;
   /** Whether the disk's data file exists in the node's work dir (local host only). */
   exists?: boolean;

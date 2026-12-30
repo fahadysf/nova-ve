@@ -134,6 +134,93 @@ async def test_a_running_node_is_still_readable(client, lab_root, monkeypatch):
     assert response.json()["data"]["layout"] == "managed"
 
 
+async def test_a_running_legacy_node_reports_probed_disk_sizes(client, lab_root, monkeypatch):
+    # #827: a legacy disk carries no recorded size, so the inventory probes
+    # the overlay file (readable under a running node) instead of reporting
+    # the em dash the UI used to show.
+    from app.services.node_runtime_service import NodeRuntimeService
+    import app.services.node_runtime_service as runtime_module
+
+    write_lab(lab_root)
+    work = _work_dir(lab_root)
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"CONFIG")
+    running = {"kind": "qemu", "pid": 4242, "state": "running"}
+    monkeypatch.setattr(NodeRuntimeService, "_runtime_record", lambda self, *a, **k: running)
+    monkeypatch.setattr(
+        runtime_module,
+        "_qcow2_virtual_size_mib",
+        lambda path: 10240 if path.name == "virtioa.qcow2" else None,
+    )
+
+    response = await client.get(DISKS.format(node_id=1))
+
+    assert response.status_code == 200
+    attached = response.json()["data"]["attached"]
+    assert attached[0]["size_mib"] == 10240
+    assert attached[0]["exists"] is True
+
+
+async def test_a_managed_disk_without_a_recorded_size_reports_its_probed_size(client, lab_root, monkeypatch):
+    # #827: migrated disks record no size_mib; the recorded size still wins.
+    import app.services.node_runtime_service as runtime_module
+
+    _write_managed_lab(lab_root, MANAGED_LAYOUT)
+    monkeypatch.setattr(
+        runtime_module,
+        "_qcow2_virtual_size_mib",
+        lambda path: 9999 if path.name == f"{'a' * 32}.qcow2" else 5120 if path.name == f"{'b' * 32}.qcow2" else None,
+    )
+
+    response = await client.get(DISKS.format(node_id=1))
+
+    assert response.status_code == 200
+    attached = response.json()["data"]["attached"]
+    assert attached[0]["size_mib"] == 10240  # recorded, not probed
+    assert attached[1]["size_mib"] == 5120  # probed: no recorded size
+
+
+async def test_a_legacy_node_without_an_overlay_reports_its_backing_size(client, lab_root, monkeypatch):
+    # #827: before the first start there is no overlay yet; the backing
+    # image's size is the disk's size. The overlay path probes to None.
+    import app.services.node_runtime_service as runtime_module
+
+    write_lab(lab_root)
+    monkeypatch.setattr(
+        runtime_module,
+        "_qcow2_virtual_size_mib",
+        lambda path: 10240 if path.name == "hda.qcow2" else None,
+    )
+
+    response = await client.get(DISKS.format(node_id=1))
+
+    assert response.status_code == 200
+    attached = response.json()["data"]["attached"]
+    assert attached[0]["size_mib"] == 10240
+    assert attached[0]["exists"] is False
+
+
+async def test_qcow2_virtual_size_mib_reads_a_real_qcow2(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+    from types import SimpleNamespace
+
+    import app.services.node_runtime_service as runtime_module
+    from app.services.node_runtime_service import _qcow2_virtual_size_mib
+
+    qemu_img = shutil.which("qemu-img")
+    if qemu_img is None:
+        pytest.skip("qemu-img is not installed")
+    monkeypatch.setattr(
+        runtime_module, "get_settings", lambda: SimpleNamespace(QEMU_IMG_BINARY=qemu_img)
+    )
+    image = tmp_path / "disk.qcow2"
+    subprocess.run([qemu_img, "create", "-f", "qcow2", str(image), "3G"], check=True, capture_output=True)
+
+    assert _qcow2_virtual_size_mib(image) == 3072
+    assert _qcow2_virtual_size_mib(tmp_path / "missing.qcow2") is None
+
+
 async def test_a_malformed_layout_is_a_typed_refusal_not_a_fallback(client, lab_root):
     _write_managed_lab(lab_root, {"version": 1, "mode": "single", "attached": [
         {"id": "a" * 32, "bus": "virtio", "slot": 0, "boot": False},

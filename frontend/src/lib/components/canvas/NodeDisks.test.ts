@@ -193,6 +193,31 @@ describe('NodeDisks', () => {
     expect(toastPushMock).toHaveBeenCalledWith('Node disks migrated to a managed layout.', 'success');
   });
 
+  it('shows probed sizes on a running legacy node instead of the em dash (#827)', async () => {
+    apiRequestMock.mockResolvedValueOnce(envelope({
+      ...LEGACY,
+      mode: 'multi',
+      attached: [
+        { id: null, bus: 'virtio', slot: 0, slot_name: 'virtioa', boot: true, backing: 'qemu/router-1.0/virtioa.qcow2', size_mib: 10240 },
+        { id: null, bus: 'virtio', slot: 1, slot_name: 'virtiob', boot: false, backing: 'qemu/router-1.0/virtiob.qcow2', size_mib: 5120 },
+      ],
+    }));
+    await renderPanel({ running: true });
+
+    expect(screen.getByTestId('node-disks-running-hint').textContent).toContain('Stop the node');
+    const rowA = screen.getByTestId('node-disk-row-virtioa');
+    expect(rowA.textContent).toContain('virtioa.qcow2');
+    expect(rowA.textContent).toContain('10 GiB');
+    expect(rowA.textContent).not.toContain('—');
+    const rowB = screen.getByTestId('node-disk-row-virtiob');
+    expect(rowB.textContent).toContain('virtiob.qcow2');
+    expect(rowB.textContent).toContain('5 GiB');
+    expect(rowB.textContent).not.toContain('—');
+    // Still read-only: no migrate upgrade, no row actions.
+    expect(screen.queryByTestId('node-disks-migrate')).toBeNull();
+    expect(screen.queryByTestId('node-disk-virtioa-move')).toBeNull();
+  });
+
   it('adds a blank disk with the chosen bus, slot and size', async () => {
     apiRequestMock
       .mockResolvedValueOnce(envelope(MANAGED))
