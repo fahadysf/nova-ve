@@ -8,6 +8,7 @@
   export interface CanvasNodeDialogActions {
     confirmNodeDelete: () => void;
     cancelNodeDelete: () => void;
+    stopNodeDelete: () => void;
     confirmNodeWipe: () => void;
     cancelNodeWipe: () => void;
     confirmNodePurge: () => void;
@@ -33,6 +34,8 @@
   export let nodeWipeConfirm: Target | null;
   export let nodePurgeConfirm: Target | null;
   export let nodeDeleteBusy: boolean;
+  export let nodeDeleteProgress: { completed: number; total: number } | null;
+  export let nodeDeleteStopping: boolean;
   export let nodeWipeBusy: boolean;
   export let nodePurgeBusy: boolean;
   export let configBackupsNode: NodeData | null;
@@ -53,9 +56,14 @@
       ? 'Delete node'
       : `Delete ${nodeDeleteConfirm.length} nodes`}
     busy={nodeDeleteBusy}
+    progress={nodeDeleteProgress
+      ? nodeDeleteStopping ? 'Finishing the current deletion…' : `Processed ${nodeDeleteProgress.completed} of ${nodeDeleteProgress.total} nodes`
+      : null}
+    canStop={!nodeDeleteStopping && nodeDeleteProgress !== null && nodeDeleteProgress.total - nodeDeleteProgress.completed > 1}
     testId="node-delete-confirm"
     on:confirm={actions.confirmNodeDelete}
     on:cancel={actions.cancelNodeDelete}
+    on:stop={actions.stopNodeDelete}
   />
 {/if}
 {#if nodeWipeConfirm}

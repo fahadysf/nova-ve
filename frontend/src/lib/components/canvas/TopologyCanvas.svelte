@@ -37,6 +37,9 @@
   import CanvasWorkspacePanels, {
     type ConsoleMinimizedBar, type ConsoleSelectorWindow,
   } from '$lib/components/canvas/CanvasWorkspacePanels.svelte';
+  import DeleteConfirmDialog from '$lib/components/DeleteConfirmDialog.svelte';
+  import CanvasSelectionActions from '$lib/components/canvas/CanvasSelectionActions.svelte';
+  import { decodeCanvasNodes, encodeCanvasNodes, prepareCanvasNodePaste } from '$lib/services/canvasNodeClipboard';
   import CanvasNodeSearch from '$lib/components/canvas/CanvasNodeSearch.svelte';
   import { canvasHasOpenModal, canvasNodeCenter, isCanvasFindShortcut } from '$lib/services/canvasNodeSearch';
   import CustomNode from '$lib/components/canvas/CustomNode.svelte';
@@ -381,6 +384,8 @@
   /** Nodes awaiting delete confirmation (#338, #527); no DELETE is sent until confirmed. */
   let nodeDeleteConfirm: Array<{ id: number; name: string }> | null = null;
   let nodeDeleteBusy = false;
+  let nodeDeleteProgress: { completed: number; total: number } | null = null;
+  let nodeDeleteStopping = false;
   /** Node awaiting wipe confirmation (#522); no wipe request is sent until confirmed. */
   let nodeWipeConfirm: { id: number; name: string } | null = null;
   let nodeWipeBusy = false;
@@ -509,7 +514,7 @@
 
   const {
     labNodeAction, labNodeFailures, beginNodeAction, noteRuntimeEvent, dismissLabNodeFailures,
-    retryFailedLabNode, runLabNodeAction, runNodeLifecycle,
+    retryFailedLabNode, runLabNodeAction, runNodeLifecycle, cancelSelectedRun,
   } = createCanvasLabActions({
     getLabId: () => labId,
     getNodes: () => $labState.nodes,
@@ -532,12 +537,24 @@
     focusedId = null;
     hoverFocus.reset();
     resetNodeSearch();
+    bulkSelectionConfirm = null;
+    lastCanvasPointer = null;
     publishFlowState();
   }
   onDestroy(hoverFocus.dispose);
 
   let lastProjectedLab: LabEditorState | undefined;
   let projectionDeferred = false;
+  let projectedLabId: string | undefined;
+
+  function preserveFlowSelection<T extends { id: string; selected?: boolean }>(current: T[], projected: T[]): void {
+    const selected = new Set(current.filter(item => item.selected).map(item => item.id));
+    // Selection is a Flow-owned runtime property, not authored lab data.
+    for (const item of projected) {
+      const keep = selected.has(item.id);
+      if (Boolean(item.selected) !== keep) item.selected = keep;
+    }
+  }
 
   const projectionActions: CanvasProjectionActions = {
     lifecycle: handleCardLifecycle,
@@ -579,6 +596,10 @@
       reconciliation: reconciliationSnapshot(),
     });
     focusedId = projected.focusedId;
+    const sameLab = projectedLabId === labId && lastProjectedLab?.labId === $labState.labId;
+    preserveFlowSelection(sameLab ? get(nodesStore) : [], projected.nodes);
+    preserveFlowSelection(sameLab ? get(edgesStore) : [], projected.edges);
+    projectedLabId = labId;
     nodesStore.set(projected.nodes);
     edgesStore.set(projected.edges);
     lastProjectedLab = $labState;
@@ -806,6 +827,7 @@
       closeNodeSearch();
       return;
     }
+    if (handleSelectionShortcut(event)) return;
     if (!isCanvasFindShortcut(event, canvasElement) || !canSearchCanvas()) return;
     event.preventDefault();
     event.stopPropagation();
@@ -838,11 +860,234 @@
     locateFlashTimer = setTimeout(clearLocateFlash, 1250);
   }
 
+  type SelectionTarget = { id: number; name: string };
+  let bulkSelectionConfirm: { action: LabNodeAction; targets: SelectionTarget[] } | null = null;
+  let lastCanvasPointer: { x: number; y: number } | null = null;
+  let pasteBusy = false;
+  $: selectedFlowNodes = $nodesStore.filter(node => node.selected);
+  $: selectedDevices = selectedFlowNodes.flatMap(node => {
+    const decoded = decodeId(node.id);
+    const device = decoded?.type === 'node' ? $labState.nodes[String(decoded.id)] : undefined;
+    return device ? [device] : [];
+  });
+
+  function requestSelectedLifecycle(action: LabNodeAction) {
+    if ($labNodeAction) return;
+    const targets = selectedDevices.filter(node => isEligibleForLabAction(node, action))
+      .map(node => ({ id: node.id, name: node.name }));
+    if (targets.length) bulkSelectionConfirm = { action, targets };
+  }
+
+  function confirmSelectedLifecycle() {
+    const confirm = bulkSelectionConfirm;
+    bulkSelectionConfirm = null;
+    if (confirm) void runLabNodeAction(confirm.action, confirm.targets.map(target => target.id));
+  }
+
+  function requestSelectedDelete() {
+    if (canvasLocked || nodeDeleteBusy || !selectedDevices.length) return;
+    const ids = new Set(selectedDevices.map(node => `node${node.id}`));
+    void handleBeforeDelete({ nodes: selectedFlowNodes.filter(node => ids.has(node.id)), edges: [] });
+  }
+
+  function zoomToSelection() {
+    if (!canvasLocked && selectedFlowNodes.length) {
+      void fitView({ nodes: selectedFlowNodes, padding: 0.2, duration: 0 });
+    }
+  }
+
+  function clipboardLabKey() {
+    return $labState.meta?.id ?? labId;
+  }
+
+  function canvasCopyText(): string | null {
+    if (!selectedDevices.length) return null;
+    const templates = nodeCatalog?.templates ?? [];
+    if (selectedDevices.some(node => findNodeTemplate(templates, node)?.paired_parent)) {
+      toastStore.push('Paired-template nodes must be created as a pair and cannot be pasted individually.', 'error');
+      return null;
+    }
+    return encodeCanvasNodes(selectedDevices, clipboardLabKey());
+  }
+
+  function notifyCanvasCopy(count: number) {
+    toastStore.push(`Copied ${count} ${count === 1 ? 'node' : 'nodes'}.`, 'success');
+  }
+
+  async function copyCanvasSelection() {
+    const text = canvasCopyText();
+    if (text === null) return;
+    const count = selectedDevices.length;
+    if (!navigator.clipboard?.writeText) {
+      const doc = canvasElement.ownerDocument;
+      let wrote = false;
+      const write = (event: ClipboardEvent) => {
+        if (!event.clipboardData) return;
+        event.clipboardData.setData('text/plain', text);
+        event.preventDefault();
+        wrote = true;
+      };
+      // On plain HTTP the browser's copy command may target the document body.
+      // Scope the listener to this synchronous button action.
+      doc.addEventListener('copy', write, true);
+      try {
+        doc.execCommand('copy');
+      } finally {
+        doc.removeEventListener('copy', write, true);
+      }
+      if (wrote) {
+        notifyCanvasCopy(count);
+      } else {
+        canvasElement.focus({ preventScroll: true });
+        toastStore.push('Press Ctrl+C or Cmd+C to copy the selected nodes.', 'info');
+      }
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      notifyCanvasCopy(count);
+    } catch {
+      toastStore.push('Could not write to the clipboard.', 'error');
+    }
+  }
+
+  function trackCanvasPointer(event: PointerEvent) {
+    if (event.target instanceof Element && event.target.closest('.svelte-flow__pane') &&
+      !event.target.closest('.svelte-flow__panel')) {
+      lastCanvasPointer = { x: event.clientX, y: event.clientY };
+    }
+  }
+
+  function canPasteCanvasSelection() {
+    return !canvasLocked && !zenMode && !canvasHasOpenModal(canvasElement.ownerDocument);
+  }
+
+  async function pasteCanvasSelection(nativeText?: string) {
+    if (pasteBusy || !canPasteCanvasSelection()) return;
+    if (nativeText === undefined && !navigator.clipboard?.readText) {
+      canvasElement.focus({ preventScroll: true });
+      toastStore.push('Press Ctrl+V or Cmd+V to paste nodes.', 'info');
+      return;
+    }
+    const pasteLab = labId;
+    const sourceKey = clipboardLabKey();
+    const isCurrent = () => !canvasDestroyed && pasteLab === labId && sourceKey === clipboardLabKey();
+    pasteBusy = true;
+    let created = 0;
+    const failures: string[] = [];
+    try {
+      let text: string;
+      try {
+        text = nativeText ?? await navigator.clipboard.readText();
+      } catch {
+        if (isCurrent()) toastStore.push('Could not read the clipboard.', 'error');
+        return;
+      }
+      if (!isCurrent() || !canPasteCanvasSelection()) return;
+      const decoded = decodeCanvasNodes(text, sourceKey);
+      if (!decoded) {
+        toastStore.push('The clipboard does not contain copied nodes from this lab.', 'error');
+        return;
+      }
+
+      const anchor = lastCanvasPointer
+        ? screenToFlowPosition(lastCanvasPointer, { snapToGrid: true })
+        : centerFlowPosition();
+      const positions = prepareCanvasNodePaste(decoded, Object.values($labState.nodes).map(node => node.name), anchor);
+      for (const payload of positions) {
+        if (!isCurrent()) return;
+        if (!canPasteCanvasSelection()) break;
+        try {
+          const response = await apiRequest<NodeData>(`/labs/${pasteLab}/nodes`, {
+            method: 'POST', body: { ...payload }, suppressToast: true,
+          });
+          if (!isCurrent() || !adoptRevision(response)) break;
+          labState.upsertNode(response.data.id, response.data);
+          created++;
+        } catch {
+          failures.push(payload.name);
+        }
+      }
+
+      if (!isCurrent()) return;
+      if (created) {
+        publishFlowState();
+        dispatchCanvasChange('node-create');
+      }
+      if (failures.length) {
+        toastStore.push(`Pasted ${created}. Could not paste ${failures.join(', ')}.`, 'error');
+      } else if (created) {
+        toastStore.push(`Pasted ${created} ${created === 1 ? 'node' : 'nodes'}.`, 'success');
+      }
+    } finally {
+      pasteBusy = false;
+    }
+  }
+
+  function ownsCanvasClipboardFocus(event: Event): boolean {
+    const target = event.composedPath()[0] ?? event.target;
+    return target === canvasElement || (
+      target instanceof Element && target.matches('.svelte-flow__node') && canvasElement.contains(target)
+    );
+  }
+
+  function handleCanvasCopy(event: ClipboardEvent) {
+    if (!ownsCanvasClipboardFocus(event) || event.defaultPrevented || !event.clipboardData ||
+      zenMode || canvasHasOpenModal(canvasElement.ownerDocument) ||
+      canvasElement.ownerDocument.getSelection()?.toString() || !selectedDevices.length) return;
+    event.preventDefault();
+    const text = canvasCopyText();
+    if (text !== null) {
+      event.clipboardData.setData('text/plain', text);
+      notifyCanvasCopy(selectedDevices.length);
+    }
+  }
+
+  function handleCanvasPaste(event: ClipboardEvent) {
+    if (!ownsCanvasClipboardFocus(event) || event.defaultPrevented || !event.clipboardData ||
+      !canPasteCanvasSelection()) return;
+    event.preventDefault();
+    void pasteCanvasSelection(event.clipboardData.getData('text/plain'));
+  }
+
+  function handleSelectionShortcut(event: KeyboardEvent): boolean {
+    if (!ownsCanvasClipboardFocus(event) || event.defaultPrevented || event.isComposing || event.altKey || event.repeat ||
+      zenMode || canvasHasOpenModal(canvasElement.ownerDocument)) return false;
+
+    if (event.shiftKey && !event.ctrlKey && !event.metaKey && event.code === 'Digit1' &&
+      !canvasLocked && selectedFlowNodes.length) {
+      event.preventDefault();
+      event.stopPropagation();
+      zoomToSelection();
+      return true;
+    }
+    if (event.shiftKey || (!event.ctrlKey && !event.metaKey)) return false;
+    const key = event.key.toLowerCase();
+    if (key === 'c' && typeof navigator.clipboard?.writeText === 'function' &&
+      selectedDevices.length && !canvasElement.ownerDocument.getSelection()?.toString()) {
+      event.preventDefault();
+      event.stopPropagation();
+      void copyCanvasSelection();
+      return true;
+    }
+    if (key === 'v' && typeof navigator.clipboard?.readText === 'function' && !canvasLocked) {
+      event.preventDefault();
+      event.stopPropagation();
+      void pasteCanvasSelection();
+      return true;
+    }
+    return false;
+  }
+
   const toolbarActions: CanvasToolbarActions = {
     handleZoomIn,
     handleZoomOut,
     handleFitView,
     findNode: openNodeSearch,
+    pasteNodes: () => {
+      closeAddMenu();
+      void pasteCanvasSelection();
+    },
     toggleCanvasLock,
     backToCategories: () => {
       addMenuStep = 'kind';
@@ -1352,7 +1597,12 @@
     deleteDialog: {
       read: () => ({ target: nodeDeleteConfirm, busy: nodeDeleteBusy }),
       setTarget: (target) => { nodeDeleteConfirm = target; },
-      setBusy: (busy) => { nodeDeleteBusy = busy; },
+      setBusy: (busy) => {
+        nodeDeleteStopping = false;
+        nodeDeleteBusy = busy;
+      },
+      setProgress: (progress) => { nodeDeleteProgress = progress; },
+      stopRequested: () => nodeDeleteStopping,
     },
     wipeDialog: {
       read: () => ({ target: nodeWipeConfirm, busy: nodeWipeBusy }),
@@ -1768,6 +2018,9 @@
   class:zen-mode={zenMode}
   class:canvas-morphing={$isMorphing}
   on:keydown={handleCanvasKeyDown}
+  on:copy={handleCanvasCopy}
+  on:paste={handleCanvasPaste}
+  on:pointermove={trackCanvasPointer}
 >
   <SvelteFlow
     nodes={nodesStore}
@@ -1899,11 +2152,38 @@
       consoleAction={(action, tabId) => dispatch(action, { tabId })}
       {runLabNodeAction}
       {dismissLabNodeFailures}
+      {cancelSelectedRun}
       {retryFailedLabNode}
     />
 
     <CanvasToolbar {canvasLocked} {addMenuStep} {networkPaletteItems} actions={toolbarActions} />
+    {#if selectedFlowNodes.length && !zenMode && !nodeSearchOpen && addMenuStep === 'closed'}
+      <CanvasSelectionActions
+        count={selectedFlowNodes.length}
+        nodeCount={selectedDevices.length}
+        locked={canvasLocked}
+        canStart={!$labNodeAction && selectedDevices.some(node => isEligibleForLabAction(node, 'start'))}
+        canStop={!$labNodeAction && selectedDevices.some(node => isEligibleForLabAction(node, 'stop'))}
+        onLifecycle={requestSelectedLifecycle}
+        onDelete={requestSelectedDelete}
+        onZoom={zoomToSelection}
+        onCopy={() => void copyCanvasSelection()}
+      />
+    {/if}
   </SvelteFlow>
+
+  {#if bulkSelectionConfirm}
+    <DeleteConfirmDialog
+      title={bulkSelectionConfirm.action === 'start' ? 'Start selected nodes?' : 'Stop selected nodes?'}
+      message="Only the listed nodes will be affected."
+      items={bulkSelectionConfirm.targets.map(target => target.name)}
+      confirmLabel={bulkSelectionConfirm.action === 'start' ? 'Start nodes' : 'Stop nodes'}
+      destructive={false}
+      testId="selection-lifecycle-confirm"
+      on:confirm={confirmSelectedLifecycle}
+      on:cancel={() => { bulkSelectionConfirm = null; }}
+    />
+  {/if}
 
   {#if nodeSearchOpen}
     <CanvasNodeSearch
@@ -2014,6 +2294,8 @@
     {nodeWipeConfirm}
     {nodePurgeConfirm}
     {nodeDeleteBusy}
+    {nodeDeleteProgress}
+    {nodeDeleteStopping}
     {nodeWipeBusy}
     {nodePurgeBusy}
     {configBackupsNode}
@@ -2021,6 +2303,7 @@
     actions={{
       confirmNodeDelete,
       cancelNodeDelete: () => { nodeDeleteConfirm = null; },
+      stopNodeDelete: () => { nodeDeleteStopping = true; },
       confirmNodeWipe,
       cancelNodeWipe: () => { nodeWipeConfirm = null; },
       confirmNodePurge,

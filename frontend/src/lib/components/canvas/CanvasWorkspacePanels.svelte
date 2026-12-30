@@ -36,6 +36,7 @@
   export let consoleAction: (action: CanvasConsoleAction, tabId: number) => void;
   export let runLabNodeAction: (action: LabNodeAction) => void;
   export let dismissLabNodeFailures: () => void;
+  export let cancelSelectedRun: () => void;
   export let retryFailedLabNode: (id: number) => void;
 
   const labControlButtonClass = 'inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition enabled:hover:border-blue-500/40 enabled:hover:text-white disabled:cursor-not-allowed disabled:opacity-40';
@@ -154,7 +155,7 @@
         title="Start all nodes"
         on:click={() => runLabNodeAction('start')}
       >
-        {#if labNodeAction?.action === 'start'}
+        {#if labNodeAction?.action === 'start' && !labNodeAction.selectedRun}
           <LoaderCircle class="h-5 w-5 animate-spin" aria-hidden="true" />
         {:else}
           <Play class="h-5 w-5" aria-hidden="true" />
@@ -168,7 +169,7 @@
         title="Stop all nodes"
         on:click={() => runLabNodeAction('stop')}
       >
-        {#if labNodeAction?.action === 'stop'}
+        {#if labNodeAction?.action === 'stop' && !labNodeAction.selectedRun}
           <LoaderCircle class="h-5 w-5 animate-spin" aria-hidden="true" />
         {:else}
           <Square class="h-5 w-5" aria-hidden="true" />
@@ -207,6 +208,12 @@
           {#each labActionHostGroups(labNodeAction) as group}
             <span class="text-gray-400">· {group.host}: {group.done}/{group.total}</span>
           {/each}
+          {#if labNodeAction.selectedRun}
+            <button type="button" on:click={cancelSelectedRun} disabled={labNodeAction.cancelling}
+              class="pointer-events-auto ml-1 rounded border border-gray-700 px-1.5 py-0.5 text-gray-200 disabled:opacity-50">
+              {labNodeAction.cancelling ? 'Finishing current node…' : 'Cancel remaining'}
+            </button>
+          {/if}
         </span>
       {/if}
     </div>

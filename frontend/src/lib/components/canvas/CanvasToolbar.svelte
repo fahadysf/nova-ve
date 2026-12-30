@@ -9,6 +9,7 @@
     handleZoomOut: () => void;
     handleFitView: () => void;
     findNode: () => void;
+    pasteNodes: () => void;
     toggleCanvasLock: () => void;
     backToCategories: () => void;
     closeAddMenu: () => void;
@@ -152,6 +153,13 @@
                 Choose a network container type
               </div>
             </button>
+            <button
+              type="button"
+              class="block w-full rounded-xl border border-gray-800 bg-gray-950/80 px-3 py-2.5 text-left text-[11px] font-medium text-gray-100 transition hover:border-blue-500/40 hover:bg-gray-900 disabled:opacity-40"
+              on:click={actions.pasteNodes}
+              disabled={canvasLocked}
+              aria-keyshortcuts="Control+V Meta+V"
+            >Paste nodes</button>
           {:else}
             {#if networkPaletteItems.length === 0}
               <div class="rounded-xl border border-gray-800 bg-gray-950/80 px-3 py-2 text-[11px] text-gray-500">

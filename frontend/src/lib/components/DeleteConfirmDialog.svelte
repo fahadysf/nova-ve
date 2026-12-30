@@ -3,21 +3,39 @@
 
 <!-- Shared destructive-confirm popup for node/lab deletes (#338). -->
 <script lang="ts">
-  import { createEventDispatcher, onMount } from 'svelte';
+  import { createEventDispatcher, onDestroy, onMount } from 'svelte';
 
   export let title: string;
   export let message: string;
   export let items: string[] = [];
   export let confirmLabel = 'Delete';
   export let busy = false;
+  export let destructive = true;
+  export let progress: string | null = null;
+  export let canStop = false;
   export let testId = 'delete-confirm';
 
-  const dispatch = createEventDispatcher<{ confirm: void; cancel: void }>();
+  const dispatch = createEventDispatcher<{ confirm: void; cancel: void; stop: void }>();
 
+  let dialog: HTMLDivElement | null = null;
   let cancelButton: HTMLButtonElement | null = null;
+  let confirmButton: HTMLButtonElement | null = null;
+  let stopButton: HTMLButtonElement | null = null;
+  let returnFocus: HTMLElement | SVGElement | null = null;
 
   onMount(() => {
-    cancelButton?.focus();
+    const active = document.activeElement;
+    if (active instanceof HTMLElement || active instanceof SVGElement) returnFocus = active;
+    (busy ? stopButton ?? dialog : cancelButton)?.focus();
+  });
+
+  $: if (busy && dialog) (stopButton ?? dialog).focus();
+
+  onDestroy(() => {
+    if (returnFocus?.isConnected &&
+      (document.activeElement === document.body || dialog?.contains(document.activeElement))) {
+      returnFocus.focus();
+    }
   });
 
   function cancel() {
@@ -26,9 +44,16 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing) return;
     if (event.key === 'Escape') {
       event.preventDefault();
+      event.stopPropagation();
       cancel();
+    } else if (event.key === 'Tab') {
+      event.preventDefault();
+      if (busy) (stopButton ?? dialog)?.focus();
+      else if (document.activeElement === cancelButton) confirmButton?.focus();
+      else cancelButton?.focus();
     }
   }
 </script>
@@ -40,6 +65,9 @@
   on:keydown={handleKeydown}
 >
   <div
+    bind:this={dialog}
+    tabindex="-1"
+    aria-busy={busy}
     class="w-full max-w-md rounded-2xl border border-gray-700 bg-gray-900 p-5 shadow-2xl"
     role="dialog"
     aria-modal="true"
@@ -59,7 +87,16 @@
         {/each}
       </ul>
     {/if}
+    {#if progress}
+      <p role="status" class="mt-3 text-xs text-gray-300">{progress}</p>
+    {/if}
     <div class="mt-5 flex justify-end gap-2">
+      {#if busy && canStop}
+        <button type="button" bind:this={stopButton} on:click={() => dispatch('stop')}
+          class="rounded-md border border-gray-700 px-3 py-2 text-[10px] uppercase tracking-[0.05em] text-gray-300 hover:border-blue-500">
+          Stop remaining
+        </button>
+      {/if}
       <button
         type="button"
         bind:this={cancelButton}
@@ -70,7 +107,11 @@
       >
       <button
         type="button"
-        class="rounded-md border border-red-500/60 px-3 py-2 text-[10px] uppercase tracking-[0.05em] text-red-200 transition hover:bg-red-500/10 disabled:opacity-40"
+        bind:this={confirmButton}
+        class={`rounded-md border px-3 py-2 text-[10px] uppercase tracking-[0.05em] transition disabled:opacity-40 ${
+          destructive ? 'border-red-500/60 text-red-200 hover:bg-red-500/10'
+            : 'border-blue-500/60 text-blue-100 hover:bg-blue-500/15'
+        }`}
         disabled={busy}
         on:click={() => dispatch('confirm')}
         data-testid="{testId}-confirm">{confirmLabel}</button
