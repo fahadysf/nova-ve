@@ -6,16 +6,9 @@
   import { onMount } from 'svelte';
   import { writable, get } from 'svelte/store';
   import {
-    ChevronLeft,
-    LocateFixed,
-    Lock,
-    LockOpen,
     Map as MapIcon,
     Minus,
-    Plus,
     SlidersHorizontal,
-    ZoomIn,
-    ZoomOut,
   } from 'lucide-svelte';
   import {
     Background,
@@ -35,9 +28,10 @@
     type CanvasProjectionActions,
   } from '$lib/services/canvasProjection';
   import { collapseCols, foldNodes, forgetCollapse, isMorphing } from '$lib/stores/nodeCollapse';
-  import { primeHostNames, snapshotHostNames } from '$lib/services/cluster';
   import { appearance, type SavedTheme } from '$lib/stores/appearance';
-  import ThemeToggle from '$lib/components/ThemeToggle.svelte';
+  import CanvasToolbar, {
+    type CanvasAddMenuStep, type CanvasToolbarActions,
+  } from '$lib/components/canvas/CanvasToolbar.svelte';
   import CanvasContextMenu, {
     type CanvasMenu,
     type CanvasMenuActions,
@@ -78,10 +72,9 @@
     type LayoutDebouncer,
   } from '$lib/services/labApi';
   import type { NodeBox } from '$lib/services/portLayout';
-  import { createWsClient, type WsClient, type WsMessage } from '$lib/services/wsClient';
+  import { mountCanvasConnections } from '$lib/services/canvasConnections';
   import { labState, type LabEditorState } from '$lib/stores/labState';
   import {
-    createLabWsStores,
     type LabWsStores,
     type LinkChangeEvent,
     type NodeRuntimeEvent,
@@ -341,7 +334,7 @@
   let paletteLoading = true;
   let paletteItems: PaletteItem[] = [];
   let networkPaletteItems: CanvasNetworkPaletteItem[] = [];
-  let addMenuStep: 'closed' | 'kind' | 'item' = 'closed';
+  let addMenuStep: CanvasAddMenuStep = 'closed';
   let addMenuKind: 'network' | null = null;
   let canvasLocked = false;
   let nodeCatalog: NodeCatalog | null = null;
@@ -375,8 +368,6 @@
   let hostNames: ReadonlyMap<string, string> = new Map();
   /** #436: trailing-edge throttle for cluster-runtime-driven re-snapshots. */
   let runtimeResnapshotTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Unsubscribe handle for the cluster node_runtime event feed. */
-  let nodeRuntimeUnsub: (() => void) | null = null;
   $: if (iolExportLabId !== labId) {
     iolExportLabId = labId;
     cancelIolExports();
@@ -772,6 +763,21 @@
     portMenuTarget = null;
     paneMenuPosition = null;
   }
+
+  const toolbarActions: CanvasToolbarActions = {
+    handleZoomIn,
+    handleZoomOut,
+    handleFitView,
+    toggleCanvasLock,
+    backToCategories: () => {
+      addMenuStep = 'kind';
+      addMenuKind = null;
+    },
+    closeAddMenu,
+    openAddKind,
+    addPaletteItem,
+    toggleAddMenu,
+  };
 
   function closeAddMenu() {
     addMenuStep = 'closed';
@@ -1744,104 +1750,27 @@
     dragLinkSourceAnchor = null;
   }
 
-  // ── lifecycle: WS hub flush hook & cleanup ───────────────────────────────
-  let wsClient: WsClient | null = null;
   let labWsStores: LabWsStores | null = null;
-  /** Unsubscribe handle for the unified linkReconciliation store (US-403/404). */
-  let reconUnsub: (() => void) | null = null;
-  /** #153: unsubscribe handle for the per-link mutation forwarder. */
-  let linkChangeUnsub: (() => void) | null = null;
 
   onMount(() => {
-    if (typeof window !== 'undefined') {
-      window.addEventListener('mousemove', handleWindowMouseMove);
-      window.addEventListener('mouseup', handleWindowMouseUp);
-      window.addEventListener('keydown', handleWindowKeyDown);
-      // Closing the tab inside the 500ms debounce window used to silently
-      // lose the last drag. keepalive fetch survives page teardown.
-      window.addEventListener('beforeunload', handleBeforeUnloadFlush);
-    }
-
-    if (typeof window !== 'undefined') {
-      const client = createWsClient({ labId });
-      wsClient = client;
-      labWsStores = createLabWsStores(client);
-      for (const event of [
-        'hello', 'force_resnapshot', 'lab_topology', 'layout_updated', 'node_created',
-        'nodes_created', 'node_updated', 'node_deleted', 'network_created',
-        'network_updated', 'network_deleted', 'network_promoted', 'interface_updated',
-        'link_created', 'link_updated', 'link_deleted', 'link_patched', 'topology_updated'
-      ]) {
-        client.on(event, () => dispatch('snapshot-needed'));
-      }
-      client.on('node_catalog_updated', () => catalogLoader?.refresh());
-      client.on('__open', () => catalogLoader?.refresh());
-      client.on('lab_topology', (_msg: WsMessage) => {
-        // lab_topology resets the reconciliation store (done inside labWs);
-        // republish edges so overlays clear from the canvas immediately.
-        publishFlowState();
-      });
-      // Subscribe to the unified reconciliation store so the canvas repaints
-      // whenever a link_divergent or link_divergence_cleared WS event lands.
-      // Skip the synchronous first emission (store fires on subscribe before
-      // any WS events have arrived; publishFlowState already ran via $:).
-      let primed = false;
-      reconUnsub = labWsStores.linkReconciliation.subscribe(() => {
-        if (!primed) {
-          primed = true;
-          return;
-        }
-        publishFlowState();
-      });
-      // #153: forward per-link mutation events up to the page so it can
-      // splice links[] reactively. The page is the source of truth for
-      // links[]; the canvas just relays.
-      linkChangeUnsub = labWsStores.onLinkChange((event) => {
-        dispatch('link-change', event);
-      });
-      // #436: cluster runtime feed — placement transitions re-adopt the
-      // server snapshot (node read models), and progress events update the
-      // Start All per-device report.
-      nodeRuntimeUnsub = labWsStores.onNodeRuntime(handleNodeRuntimeEvent);
-      void primeHostNames().then(() => {
-        if (canvasDestroyed) return;
-        hostNames = snapshotHostNames();
-      });
-      if (import.meta.env.DEV) {
-        (window as unknown as { __novaWsClient?: WsClient }).__novaWsClient = client;
-      }
-      client.connect();
-    }
-
-    return () => {
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('mousemove', handleWindowMouseMove);
-        window.removeEventListener('mouseup', handleWindowMouseUp);
-        window.removeEventListener('keydown', handleWindowKeyDown);
-        window.removeEventListener('beforeunload', handleBeforeUnloadFlush);
-      }
-      void layoutDebouncer.flush();
-      if (reconUnsub) {
-        reconUnsub();
-        reconUnsub = null;
-      }
-      if (linkChangeUnsub) {
-        linkChangeUnsub();
-        linkChangeUnsub = null;
-      }
-      if (nodeRuntimeUnsub) {
-        nodeRuntimeUnsub();
-        nodeRuntimeUnsub = null;
-      }
-      if (wsClient) {
-        wsClient.close();
-        if (typeof window !== 'undefined' && import.meta.env.DEV) {
-          delete (window as unknown as { __novaWsClient?: WsClient }).__novaWsClient;
-        }
-        wsClient = null;
-        labWsStores = null;
-      }
-    };
+    const flush = () => { void layoutDebouncer.flush(); };
+    if (typeof window === 'undefined') return flush;
+    return mountCanvasConnections(window, {
+      labId,
+      handleWindowMouseMove,
+      handleWindowMouseUp,
+      handleWindowKeyDown,
+      handleBeforeUnload: handleBeforeUnloadFlush,
+      flush,
+      connectStores: (stores) => { labWsStores = stores; },
+      requestSnapshot: () => dispatch('snapshot-needed'),
+      refreshCatalog: () => catalogLoader?.refresh(),
+      publishFlowState,
+      handleLinkChange: (event) => dispatch('link-change', event),
+      handleNodeRuntimeEvent,
+      isDestroyed: () => canvasDestroyed,
+      assignHostNames: (names) => { hostNames = names; },
+    });
   });
 
   onDestroy(() => {
@@ -2163,153 +2092,7 @@
       {retryFailedLabNode}
     />
 
-    <Panel position="bottom-left">
-      <div class="flex items-end gap-3">
-        <div class="flex flex-col items-center gap-2">
-          <!-- #515 — vertical theme switcher right above zoom controls in matching pill format. -->
-          <div
-            class="flex flex-col rounded-2xl border border-gray-700 bg-gray-900/95 p-1 shadow-2xl shadow-black/30 backdrop-blur"
-            data-testid="canvas-theme-toggle"
-          >
-            <ThemeToggle orientation="vertical" variant="canvas" />
-          </div>
-          <div class="flex flex-col gap-1 rounded-2xl border border-gray-700 bg-gray-900/95 p-1 shadow-2xl shadow-black/30 backdrop-blur">
-            <button
-              type="button"
-              class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition hover:border-blue-500/40 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
-              on:click={handleZoomIn}
-              title="zoom in"
-              aria-label="zoom in"
-              disabled={canvasLocked}
-            >
-              <ZoomIn class="h-5 w-5" />
-            </button>
-            <button
-              type="button"
-              class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition hover:border-blue-500/40 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
-              on:click={handleZoomOut}
-              title="zoom out"
-              aria-label="zoom out"
-              disabled={canvasLocked}
-            >
-              <ZoomOut class="h-5 w-5" />
-            </button>
-            <button
-              type="button"
-              class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition hover:border-blue-500/40 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
-              on:click={handleFitView}
-              title="center content"
-              aria-label="center content"
-              disabled={canvasLocked}
-            >
-              <LocateFixed class="h-5 w-5" />
-            </button>
-            <button
-              type="button"
-              class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition hover:border-blue-500/40 hover:text-white"
-              on:click={toggleCanvasLock}
-              title={canvasLocked ? 'unlock canvas' : 'lock canvas'}
-              aria-label={canvasLocked ? 'unlock canvas' : 'lock canvas'}
-            >
-              {#if canvasLocked}
-                <Lock class="h-5 w-5" />
-              {:else}
-                <LockOpen class="h-5 w-5" />
-              {/if}
-            </button>
-          </div>
-        </div>
-
-        {#if addMenuStep !== 'closed'}
-          <div class="w-72 overflow-hidden rounded-2xl border border-gray-700 bg-gray-900/95 shadow-2xl shadow-black/30 backdrop-blur">
-            <div class="flex items-center justify-between border-b border-gray-800 px-3 py-2">
-              <div class="flex items-center gap-2">
-                {#if addMenuStep === 'item'}
-                  <button
-                    type="button"
-                    class="inline-flex h-7 w-7 items-center justify-center rounded-md border border-gray-800 bg-gray-950/80 text-gray-300 transition hover:border-blue-500/40 hover:text-white"
-                    aria-label="Back to add categories"
-                    on:click={() => {
-                      addMenuStep = 'kind';
-                      addMenuKind = null;
-                    }}
-                  >
-                    <ChevronLeft class="h-4 w-4" />
-                  </button>
-                {/if}
-                <div class="text-[10px] uppercase tracking-[0.05em] text-gray-500">
-                  {#if addMenuStep === 'kind'}
-                    Add element
-                  {:else}
-                    Choose network
-                  {/if}
-                </div>
-              </div>
-              <button
-                type="button"
-                class="inline-flex h-7 w-7 items-center justify-center rounded-md border border-gray-800 bg-gray-950/80 text-gray-300 transition hover:border-blue-500/40 hover:text-white"
-                aria-label="Close add menu"
-                on:click={closeAddMenu}
-              >
-                ×
-              </button>
-            </div>
-
-            <div class="max-h-80 space-y-2 overflow-y-auto p-2">
-              {#if addMenuStep === 'kind'}
-                <button
-                  type="button"
-                  class="block w-full rounded-xl border border-gray-800 bg-gray-950/80 px-3 py-2.5 text-left transition hover:border-blue-500/40 hover:bg-gray-900"
-                  on:click={() => openAddKind('node')}
-                >
-                  <div class="text-[11px] font-medium text-gray-100">Node</div>
-                  <div class="mt-1 text-[10px] uppercase tracking-[0.05em] text-gray-500">
-                    Choose a template and image
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  class="block w-full rounded-xl border border-gray-800 bg-gray-950/80 px-3 py-2.5 text-left transition hover:border-blue-500/40 hover:bg-gray-900"
-                  on:click={() => openAddKind('network')}
-                >
-                  <div class="text-[11px] font-medium text-gray-100">Network</div>
-                  <div class="mt-1 text-[10px] uppercase tracking-[0.05em] text-gray-500">
-                    Choose a network container type
-                  </div>
-                </button>
-              {:else}
-                {#if networkPaletteItems.length === 0}
-                  <div class="rounded-xl border border-gray-800 bg-gray-950/80 px-3 py-2 text-[11px] text-gray-500">
-                    No network types are available.
-                  </div>
-                {:else}
-                  {#each networkPaletteItems as item}
-                    <button
-                      type="button"
-                      class="block w-full rounded-xl border border-gray-800 bg-gray-950/80 px-3 py-2.5 text-left transition hover:border-blue-500/40 hover:bg-gray-900"
-                      on:click={() => addPaletteItem(item)}
-                    >
-                      <div class="text-[11px] font-medium text-gray-100">{item.title}</div>
-                      <div class="mt-1 text-[10px] uppercase tracking-[0.05em] text-gray-500">{item.subtitle}</div>
-                    </button>
-                  {/each}
-                {/if}
-              {/if}
-            </div>
-          </div>
-        {:else}
-          <button
-            type="button"
-            class="inline-flex h-12 w-12 items-center justify-center rounded-full border border-blue-500/40 bg-blue-500/15 text-blue-100 shadow-2xl shadow-black/30 transition hover:bg-blue-500/25"
-            aria-label="Open add element menu"
-            aria-expanded="false"
-            on:click={toggleAddMenu}
-          >
-            <Plus class="h-5 w-5" />
-          </button>
-        {/if}
-      </div>
-    </Panel>
+    <CanvasToolbar {canvasLocked} {addMenuStep} {networkPaletteItems} actions={toolbarActions} />
   </SvelteFlow>
 
   {#if !zenMode && selectedEdgeId}
