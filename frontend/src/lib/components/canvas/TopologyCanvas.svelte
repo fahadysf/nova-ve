@@ -108,6 +108,7 @@
   } from '$lib/stores/labWs';
   import { createNodeCatalogLoader, findNodeTemplate, type NodeCatalogLoader } from '$lib/services/nodeCatalogLoader';
   import { deriveEdges, attachRouteObstacles, slotPosition } from '$lib/services/canvasEdges';
+  import { createIdentityStabilizer } from '$lib/services/flowIdentity';
   import { createdFromLinkResponse, type LinkCreateResponse } from '$lib/services/linkCreate';
   import { reservedMgmtInterfaceIndex } from '$lib/services/mgmtNic';
   import {
@@ -787,19 +788,34 @@
       hoverFocusId && builtNodes.some((node) => node.id === hoverFocusId)
         ? computeHoverFocus(hoverFocusId, builtEdges)
         : null;
-    nodesStore.set(builtNodes.map((node) => {
+    // #801: stabilize identity — entries whose content is unchanged since
+    // the last projection keep their object, so Svelte Flow, LinkEdge and
+    // Port skip them entirely during morph frames instead of re-diffing and
+    // re-routing the whole canvas.
+    const stabilizedNodes = builtNodes.map((node) => {
       const classes = [node.class];
       if (focusNodes?.has(node.id)) classes.push('nv-focus-pulse');
       if (focusedNodes && !focusedNodes.has(node.id)) classes.push('nv-focus-dimmed');
-      return classes.filter(Boolean).length ? { ...node, class: classes.filter(Boolean).join(' ') } : node;
-    }));
-    edgesStore.set(builtEdges.map((edge) => {
+      const resolved = classes.filter(Boolean).length
+        ? { ...node, class: classes.filter(Boolean).join(' ') }
+        : node;
+      return stableFlowNodes.stabilize(resolved);
+    });
+    const stabilizedEdges = builtEdges.map((edge) => {
       const onPath = edge.source === focusedId || edge.target === focusedId ||
         focusedNetworks.has(edge.source) || focusedNetworks.has(edge.target);
-      return focusedId && !onPath
+      const resolved = focusedId && !onPath
         ? { ...edge, class: `${edge.class ? `${edge.class} ` : ''}nv-focus-dimmed` }
         : edge;
-    }));
+      return stableFlowEdges.stabilize(resolved);
+    });
+    const liveFlowIds = new Set<string>();
+    for (const node of stabilizedNodes) liveFlowIds.add(node.id);
+    for (const edge of stabilizedEdges) liveFlowIds.add(edge.id);
+    stableFlowNodes.retain(liveFlowIds);
+    stableFlowEdges.retain(liveFlowIds);
+    nodesStore.set(stabilizedNodes);
+    edgesStore.set(stabilizedEdges);
     lastProjectedLab = $labState;
     projectionDeferred = false;
   }
@@ -924,6 +940,27 @@
     publishFlowState();
   }
 
+  // #801: box identity stabilization — a box whose geometry is unchanged
+  // keeps its object across per-frame projections, so downstream obstacle
+  // arrays and placement math compare by reference. Frozen: callers must
+  // treat boxes as read-only.
+  const stableBoxes = new Map<string, { sig: string; box: NodeBox }>();
+  function stableBox(key: string, box: NodeBox): NodeBox {
+    const sig = `${box.x},${box.y},${box.w},${box.h}`;
+    const hit = stableBoxes.get(key);
+    if (hit && hit.sig === sig) return hit.box;
+    const frozen = Object.freeze(box);
+    stableBoxes.set(key, { sig, box: frozen });
+    return frozen;
+  }
+
+  // #801: flow entry identity stabilization — see services/flowIdentity.ts.
+  // Without it, each of the ~19 tween frames rebuilt every node/edge object,
+  // forcing Svelte Flow to re-diff and LinkEdge to re-route the WHOLE canvas
+  // per frame while only one card actually changes.
+  const stableFlowNodes = createIdentityStabilizer<Node>();
+  const stableFlowEdges = createIdentityStabilizer<Edge>();
+
   function nodeBox(nodeId: number): NodeBox | null {
     const node = $labState.nodes[String(nodeId)];
     if (!node) return null;
@@ -933,23 +970,26 @@
     // COLLAPSE_SIZE tall in both states (the expanded card is 72px too),
     // so the height stays constant.
     const col = collapseCol(nodeId);
-    return {
+    // #801: stable identity when unchanged — per-frame morph projections
+    // reuse the same box object so obstacle arrays and port placement can
+    // compare by reference instead of rediffing values.
+    return stableBox(`node:${nodeId}`, {
       x: node.left,
       y: node.top,
       w: collapseLerp(nodeCardWidth(node), col),
       h: COLLAPSE_SIZE,
-    };
+    });
   }
 
   function networkBox(networkId: number): NodeBox | null {
     const network = $labState.networks[String(networkId)];
     if (!network) return null;
-    return {
+    return stableBox(`network:${networkId}`, {
       x: network.left || 100,
       y: network.top || 100,
       w: networkCardWidth(network),
       h: frameIsExpanded(networkId) ? networkFrameHeight(frameRows(networkId).length) : NETWORK_CARD_HEIGHT,
-    };
+    });
   }
 
   function endpointBox(endpoint: Link['from'] | Link['to'] | null | undefined): NodeBox | null {

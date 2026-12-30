@@ -176,10 +176,18 @@
 
   // Edge endpoints anchor at Svelte Flow's MEASURED handle center; re-measure
   // whenever the port moves so paths track relocations exactly (#258).
+  // #801: gate on the port's VALUES, not the prop's identity — the per-frame
+  // morph projection hands every port a fresh object each frame, and the
+  // identity chase made every port of every node re-measure its handles per
+  // frame (forced layout). Morph movement of the whole card is covered by
+  // CustomNode's own per-frame re-mark of the morphing node.
+  let internalsPositionKey = '';
   $: if (insideFlow && updateNodeInternals && flowNodeId) {
-    void position.side;
-    void position.offset;
-    updateNodeInternals(flowNodeId);
+    const key = `${position.side}:${position.offset}`;
+    if (key !== internalsPositionKey) {
+      internalsPositionKey = key;
+      updateNodeInternals(flowNodeId);
+    }
   }
   if (currentNodeStore) {
     unsubscribeCurrentNode = currentNodeStore.subscribe((value) => {
