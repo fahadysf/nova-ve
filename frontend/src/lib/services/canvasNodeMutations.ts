@@ -26,7 +26,10 @@ interface CanvasNodeMutationOptions {
   publishFlowState: () => void;
   dispatchCanvasChange: (reason: NodeChangeReason, detail: { nodeId?: number; node?: NodeData }) => void;
   runNodeLifecycle: (action: 'wipe', node: NodeData) => Promise<boolean>;
-  deleteDialog: NodeConfirmation<NodeTarget[]>;
+  deleteDialog: NodeConfirmation<NodeTarget[]> & {
+    setProgress?: (progress: { completed: number; total: number } | null) => void;
+    stopRequested?: () => boolean;
+  };
   wipeDialog: NodeConfirmation<NodeTarget>;
   purgeDialog: NodeConfirmation<NodeTarget>;
   nodeModal: {
@@ -62,11 +65,17 @@ export function createCanvasNodeMutations({
     if (!target || target.length === 0 || busy) return;
     const targets = [...target];
     deleteDialog.setBusy(true);
+    if (targets.length > 1) deleteDialog.setProgress?.({ completed: 0, total: targets.length });
     const deletedIds: number[] = [];
     const failedTargets: NodeTarget[] = [];
     let staleRevision = false;
+    let remainingTargets: NodeTarget[] = [];
     try {
-      for (const target of targets) {
+      for (const [index, target] of targets.entries()) {
+        if (deleteDialog.stopRequested?.()) {
+          remainingTargets = targets.slice(index);
+          break;
+        }
         if (!isActiveLab()) {
           staleRevision = true;
           break;
@@ -83,6 +92,7 @@ export function createCanvasNodeMutations({
         } catch {
           failedTargets.push(target);
         }
+        if (targets.length > 1) deleteDialog.setProgress?.({ completed: index + 1, total: targets.length });
       }
 
       if (deletedIds.length > 0 && isActiveLab()) {
@@ -112,8 +122,10 @@ export function createCanvasNodeMutations({
         }
       }
 
-      deleteDialog.setTarget(staleRevision || failedTargets.length === 0 ? null : failedTargets);
+      const retry = [...failedTargets, ...remainingTargets];
+      deleteDialog.setTarget(staleRevision || retry.length === 0 ? null : retry);
     } finally {
+      deleteDialog.setProgress?.(null);
       deleteDialog.setBusy(false);
     }
   }

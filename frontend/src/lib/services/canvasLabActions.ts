@@ -35,6 +35,8 @@ export type LabNodeActionState = {
   completed: number;
   total: number;
   entries: LabNodeActionEntry[];
+  selectedRun?: true;
+  cancelling?: true;
 };
 
 export function isEligibleForLabAction(node: NodeData, action: LabNodeAction) {
@@ -78,6 +80,7 @@ export function createCanvasLabActions({
   const labNodeFailures = writable<{ action: LabNodeAction; entries: LabNodeActionEntry[] } | null>(null);
   const nodeActionTokens = new Map<number, number>();
   let nodeActionSequence = 0;
+  let cancellationRequested = false;
 
   // Snapshot and lifecycle requests use the same per-node exclusion.
   function beginNodeAction(nodeId: number) {
@@ -196,9 +199,19 @@ export function createCanvasLabActions({
     void runNodeLifecycle(failures.action, node);
   }
 
-  async function runLabNodeAction(action: LabNodeAction) {
+  function cancelSelectedRun() {
+    const active = get(labNodeAction);
+    if (!active?.selectedRun) return;
+    cancellationRequested = true;
+    labNodeAction.set({ ...active, cancelling: true });
+  }
+
+  async function runLabNodeAction(action: LabNodeAction, selectedIds?: readonly number[]) {
     if (get(labNodeAction)) return;
-    const candidates = Object.values(getNodes()).filter((node) => isEligibleForLabAction(node, action));
+    const selected = selectedIds ? new Set(selectedIds) : undefined;
+    const candidates = Object.values(getNodes()).filter(node =>
+      (!selected || selected.has(node.id)) && isEligibleForLabAction(node, action)
+    );
     if (!candidates.length) return;
 
     const actionLabId = getLabId();
@@ -206,8 +219,10 @@ export function createCanvasLabActions({
     const failures: Array<{ name: string; message: string }> = [];
     let succeeded = 0;
     dismissLabNodeFailures();
+    cancellationRequested = false;
     labNodeAction.set({
       action,
+      ...(selected ? { selectedRun: true as const } : {}),
       completed: 0,
       total: candidates.length,
       // #436: one entry per device so the run can report its host, live
@@ -225,6 +240,7 @@ export function createCanvasLabActions({
       // runtime with concurrent image copies, launches, or status requests.
       for (const [index, candidate] of candidates.entries()) {
         if (!stillInLab()) return;
+        if (cancellationRequested) break;
         const currentNode = getNodes()[String(candidate.id)];
         if (currentNode && isEligibleForLabAction(currentNode, action) && !nodeActionTokens.has(currentNode.id)) {
           // The read model may have refreshed since the run was queued. A
@@ -260,7 +276,8 @@ export function createCanvasLabActions({
 
       if (!stillInLab()) return;
       const pastTense = action === 'start' ? 'Started' : 'Stopped';
-      const success = `${pastTense} ${succeeded} ${succeeded === 1 ? 'node' : 'nodes'}.`;
+      const progress = `${pastTense} ${succeeded} ${succeeded === 1 ? 'node' : 'nodes'}.`;
+      const success = cancellationRequested ? `Cancelled remaining actions. ${progress}` : progress;
       if (failures.length) {
         const [first, ...remaining] = failures;
         const more = remaining.length ? ` and ${remaining.length} more` : '';
@@ -321,6 +338,7 @@ export function createCanvasLabActions({
     beginNodeAction,
     noteRuntimeEvent,
     dismissLabNodeFailures,
+    cancelSelectedRun,
     retryFailedLabNode,
     runLabNodeAction,
     runNodeLifecycle,
