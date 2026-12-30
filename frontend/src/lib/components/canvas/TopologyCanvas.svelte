@@ -41,7 +41,7 @@
     type CanvasProjectionActions,
   } from '$lib/services/canvasProjection';
   import { collapseCols, foldNodes, forgetCollapse, isMorphing } from '$lib/stores/nodeCollapse';
-  import { nodeHostBadgeLabel, primeHostNames, snapshotHostNames } from '$lib/services/cluster';
+  import { primeHostNames, snapshotHostNames } from '$lib/services/cluster';
   import { appearance, type SavedTheme } from '$lib/stores/appearance';
   import ThemeToggle from '$lib/components/ThemeToggle.svelte';
   import CanvasContextMenu, {
@@ -100,7 +100,10 @@
   import {
     cancelCanvasLinkDrag, createCanvasHoverFocus, moveCanvasLinkDrag, releaseCanvasLinkDrag,
   } from '$lib/services/canvasInteraction';
-  import { createdFromLinkResponse, type LinkCreateResponse } from '$lib/services/linkCreate';
+  import { createCanvasLinkMutations, type CanvasLinkConfirmationDetail } from '$lib/services/canvasLinkMutations';
+  import {
+    createCanvasLabActions, isEligibleForLabAction, labActionHostGroups, type LabNodeAction,
+  } from '$lib/services/canvasLabActions';
   import {
     dragLinkStore,
     getDragLinkSnapshot,
@@ -158,8 +161,6 @@
     nodeName: string;
   };
   type LinkEndpointKey = 'from' | 'to';
-  type LabNodeAction = 'start' | 'stop';
-  type NodeLifecycleAction = LabNodeAction | 'wipe';
   type ConnectionPointTarget =
     | {
         kind: 'node';
@@ -384,44 +385,10 @@
   $: if (!zenMode) zenDialog = null;
   $: hideNodeModal = zenMode && zenDialog !== 'node';
   $: hideNetworkModal = zenMode && zenDialog !== 'network';
-  let nodeActionSequence = 0;
-  const nodeActionTokens = new Map<number, number>();
-  const nodeActionPollSchedule = [0, 250, 500, 1000, 2000];
   let canvasDestroyed = false;
-  let labNodeAction: LabNodeActionState | null = null;
-  /**
-   * #436 — devices whose last bulk lab action failed, kept after the run so
-   * each can be retried individually. Cleared on retry, dismissal, lab
-   * change, and a fresh bulk run.
-   */
-  let labNodeFailures: { action: LabNodeAction; entries: LabNodeActionEntry[] } | null = null;
   let iolSnapshotPending: Record<number, boolean> = {};
   let iolExportPending: Partial<Record<number, AbortController>> = {};
   let iolExportLabId = labId;
-
-  /**
-   * #436 — per-device report of one bulk lab action: the assigned host,
-   * live state, and the failure reason once known. Host labels resolve from
-   * the node read model (`assigned_host_id`/`assigned_host_name`) and from
-   * `node_runtime` events (which carry `host_id`), so a Start All started
-   * before placement still reports the host the controller chose.
-   */
-  type LabNodeActionEntry = {
-    nodeId: number;
-    name: string;
-    /** Host display name once placement is known; null while placing. */
-    host: string | null;
-    state: 'pending' | 'active' | 'done' | 'failed';
-    /** Live progress message or the failure reason. */
-    message: string | null;
-  };
-
-  type LabNodeActionState = {
-    action: LabNodeAction;
-    completed: number;
-    total: number;
-    entries: LabNodeActionEntry[];
-  };
 
   // #436 — host display names for badges and Start All reporting; the
   // placement-name cache primes once per session (see services/cluster.ts).
@@ -579,68 +546,16 @@
     });
   }
 
-  function pause(ms: number) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-  }
-
-  async function settleNodeAction(
-    nodeId: number,
-    actionLabId: string,
-    actionIsCurrent: () => boolean,
-    action: NodeLifecycleAction,
-    targetStatus: 0 | 2,
-    transientStatus: 'starting' | 'stopping',
-    bulk: boolean
-  ) {
-    for (const delayMs of nodeActionPollSchedule) {
-      if (delayMs > 0) {
-        await pause(delayMs);
-      }
-      if (!actionIsCurrent()) return false;
-
-      const nodesPath = `/labs/${actionLabId}/nodes`;
-      const options = { suppressToast: true };
-      // Bulk actions only need to refresh the affected node. Listing every
-      // node here would reconcile the entire lab once per action and poll.
-      const refreshedNode = bulk
-        ? (await apiRequest<NodeData>(`${nodesPath}/${nodeId}`, options)).data
-        : (await apiRequest<Record<string, NodeData>>(nodesPath, options)).data?.[String(nodeId)];
-      const currentNode = $labState.nodes[String(nodeId)];
-      if (!actionIsCurrent() || !refreshedNode || !currentNode) return false;
-
-      // A bulk run can outlast local canvas edits. Adopt just the refreshed
-      // runtime fields and preserve the current node's geometry and config.
-      const nextNode = bulk
-        ? {
-          ...currentNode,
-          status: refreshedNode.status,
-          cpu_usage: refreshedNode.cpu_usage,
-          ram_usage: refreshedNode.ram_usage,
-          // #436 F12: placement and the controller's runtime truth move with
-          // the status; copy them or the node keeps a stale host and state.
-          runtime_state: refreshedNode.runtime_state,
-          runtime_error: refreshedNode.runtime_error,
-          assigned_host_id: refreshedNode.assigned_host_id,
-          assigned_host_name: refreshedNode.assigned_host_name,
-          data_host_id: refreshedNode.data_host_id,
-        }
-        : { ...refreshedNode };
-      // #436 F12: `status` stays 2 while the controller reports `unknown` or
-      // `reserved`; only an observed `running` settles a start.
-      const observedRunning = action !== 'start'
-        || !refreshedNode.runtime_state
-        || refreshedNode.runtime_state === 'running';
-      if (refreshedNode.status === targetStatus && observedRunning) {
-        delete nextNode.transientStatus;
-        publishNodeAction(nextNode, `node-${action}`);
-        return true;
-      }
-      nextNode.transientStatus = transientStatus;
-      publishNodeAction(nextNode, `node-${action}-pending`);
-    }
-
-    return false;
-  }
+  const {
+    labNodeAction, labNodeFailures, beginNodeAction, noteRuntimeEvent, dismissLabNodeFailures,
+    retryFailedLabNode, runLabNodeAction, runNodeLifecycle,
+  } = createCanvasLabActions({
+    getLabId: () => labId,
+    getNodes: () => $labState.nodes,
+    getHostNames: () => hostNames,
+    isCanvasDestroyed: () => canvasDestroyed,
+    publishNodeAction,
+  });
 
   function publishNodeAction(node: NodeData, reason: string) {
     labState.upsertNode(node.id, node);
@@ -762,12 +677,7 @@
 
   function handleNodeRuntimeEvent(event: NodeRuntimeEvent) {
     scheduleRuntimeResnapshot();
-    if (!labNodeAction) return;
-    const patch: Partial<LabNodeActionEntry> = {};
-    if (event.host_id) patch.host = runtimeHostLabel(event.host_id);
-    const message = typeof event.message === 'string' ? event.message.trim() : '';
-    if (message) patch.message = message;
-    if (Object.keys(patch).length > 0) markEntry(event.node_id, patch);
+    noteRuntimeEvent(event);
   }
 
   $: networkPaletteItems = paletteItems.filter(
@@ -1133,121 +1043,18 @@
       .filter((index) => index >= 0);
   }
 
-  async function deleteLink(edgeId: string) {
-    const indexes = getLinkIndexesForEdge(edgeId);
-    if (indexes.length === 0) {
-      return;
-    }
-
-    const deleteIndexes = new Set(indexes);
-    const linksToDelete = indexes
-      .map((index) => $labState.links[index])
-      .filter((link): link is Link => !!link?.id);
-    for (const v2Link of linksToDelete) {
-      if (
-        typeof v2Link.from?.node_id === 'number' &&
-        typeof v2Link.from.interface_index === 'number'
-      ) {
-        const node = $labState.nodes[String(v2Link.from.node_id)];
-        const iface = node?.interfaces[v2Link.from.interface_index];
-        if (iface) iface.network_id = 0;
-      }
-      if (
-        typeof v2Link.to?.node_id === 'number' &&
-        typeof v2Link.to.interface_index === 'number'
-      ) {
-        const node = $labState.nodes[String(v2Link.to.node_id)];
-        const iface = node?.interfaces[v2Link.to.interface_index];
-        if (iface) iface.network_id = 0;
-      }
-    }
-
-    labState.setNodes({ ...$labState.nodes });
-    labState.setTopology($labState.topology.filter((_, currentIndex) => !deleteIndexes.has(currentIndex)));
-    labState.setLinks($labState.links.filter((_, currentIndex) => !deleteIndexes.has(currentIndex)));
-    recalculateNetworks();
-    publishFlowState();
-    dispatchCanvasChange('topology', {
-    });
-
-    // Issue #174 follow-up: link deletion is a v2 link operation. Use
-    // DELETE /links/{id} (the proper REST surface) instead of the legacy
-    // PUT /topology — that endpoint regenerates links[] from topology[]
-    // and used to silently wipe ALL surviving links on this lab when the
-    // delete trimmed an entry from a $labState.topology that was already empty
-    // (v2-only labs). tmp_ ids are placeholders for in-flight POST /links;
-    // skip the DELETE because there's no server-side link yet.
-    const persistedLinks = linksToDelete.filter((link) => !String(link.id).startsWith('tmp_'));
-    if (persistedLinks.length === 0) return;
-
-    try {
-      const responses = await Promise.all(
-        persistedLinks.map((link) =>
-          apiRequest(`/labs/${labId}/links/${encodeURIComponent(link.id)}`, {
-            method: 'DELETE',
-            suppressToast: true,
-          })
-        )
-      );
-      responses.forEach(adoptRevision);
-    } catch (error) {
-      if (canvasDestroyed || $labState.labId !== labId) return;
-      dispatch('snapshot-needed');
-      const message =
-        error instanceof ApiError
-          ? error.message
-          : error instanceof Error
-            ? error.message
-            : 'Failed to delete link';
-      toastStore.push(message, 'error');
-    }
-  }
-
-  async function setLinkStyle(edgeId: string, style: LinkStyle | null) {
-    const indexes = getLinkIndexesForEdge(edgeId);
-    if (indexes.length === 0) return;
-
-    const updateIndexes = new Set(indexes);
-    const targets = indexes
-      .map((index) => $labState.links[index])
-      .filter((link): link is Link => !!link?.id);
-    if (targets.length === 0) return;
-
-    labState.setLinks($labState.links.map((link, i) =>
-      updateIndexes.has(i) ? { ...link, style_override: style } : link
-    ));
-    publishFlowState();
-
-    // tmp_ ids are placeholders for in-flight POST /links; the eventual
-    // server response will carry the override, so skip the PATCH.
-    const persistedTargets = targets.filter((link) => !String(link.id).startsWith('tmp_'));
-    if (persistedTargets.length === 0) return;
-
-    try {
-      const responses = await Promise.all(
-        persistedTargets.map((link) =>
-          apiRequest(`/labs/${labId}/links/${encodeURIComponent(link.id)}`, {
-            method: 'PATCH',
-            body: { style_override: style },
-            suppressToast: true,
-          })
-        )
-      );
-      responses.forEach(adoptRevision);
-    } catch (error) {
-      if (canvasDestroyed || $labState.labId !== labId) return;
-      dispatch('snapshot-needed');
-      const message = error instanceof Error ? error.message : 'Failed to update link style';
-      toastStore.push(message, 'error');
-    }
-  }
-
-  // #268 — pill label for a console mode. A paired-template serial primary
-  // is served by the runtime as a telnet server, so the HTML5 session (and
-  // the pill) reports telnet.
-  function isEligibleForLabAction(node: NodeData, action: LabNodeAction) {
-    return node.status === (action === 'start' ? 0 : 2) && !node.transientStatus;
-  }
+  const { deleteLink, setLinkStyle, confirmLink } = createCanvasLinkMutations({
+    readState: () => $labState,
+    getLabId: () => labId,
+    isCurrentLab: () => !canvasDestroyed && $labState.labId === labId,
+    getLinkIndexesForEdge,
+    adoptRevision,
+    recalculateNetworks,
+    publishFlowState,
+    requestSnapshot: () => dispatch('snapshot-needed'),
+    dispatchCanvasChange,
+    clearDragSourceAnchor: () => { dragLinkSourceAnchor = null; },
+  });
 
   function supportsIolSnapshots(node: NodeData) {
     if (node.config_capabilities) return node.config_capabilities.snapshot === 'nvram';
@@ -1281,181 +1088,13 @@
   }
 
   /** Patch one per-device entry of the active bulk run (no-op when absent). */
-  function markEntry(nodeId: number, patch: Partial<LabNodeActionEntry>) {
-    if (!labNodeAction) return;
-    labNodeAction = {
-      ...labNodeAction,
-      entries: labNodeAction.entries.map((entry) =>
-        entry.nodeId === nodeId ? { ...entry, ...patch } : entry
-      ),
-    };
-  }
-
-  /** Host display name for a runtime event's host id (cache, then raw id). */
-  function runtimeHostLabel(hostId: string): string {
-    return hostNames.get(hostId) ?? hostId;
-  }
-
-  /**
-   * #436 — per-host progress lines for the bulk action chip. Only cluster
-   * runs report hosts: a run with no placement yet (standalone labs) keeps
-   * the plain completed/total count.
-   */
-  function labActionHostGroups(action: LabNodeActionState): Array<{ host: string; done: number; total: number }> {
-    if (!action.entries.some((entry) => entry.host)) return [];
-    const groups = new Map<string, { done: number; total: number }>();
-    for (const entry of action.entries) {
-      const key = entry.host ?? 'placing…';
-      const group = groups.get(key) ?? { done: 0, total: 0 };
-      group.total += 1;
-      if (entry.state === 'done' || entry.state === 'failed') group.done += 1;
-      groups.set(key, group);
-    }
-    return Array.from(groups.entries(), ([host, counts]) => ({ host, ...counts }));
-  }
-
-  /** #436 — retry one failed device from the last bulk run, individually. */
-  function retryFailedLabNode(nodeId: number) {
-    const failures = labNodeFailures;
-    if (!failures) return;
-    const entry = failures.entries.find((failed) => failed.nodeId === nodeId);
-    if (!entry) return;
-    const remaining = failures.entries.filter((failed) => failed.nodeId !== nodeId);
-    labNodeFailures = remaining.length ? { ...failures, entries: remaining } : null;
-    const node = $labState.nodes[String(nodeId)];
-    if (!node || !isEligibleForLabAction(node, failures.action)) return;
-    void runNodeLifecycle(failures.action, node);
-  }
-
-  async function runLabNodeAction(action: LabNodeAction) {
-    if (labNodeAction) return;
-    const candidates = Object.values($labState.nodes).filter((node) => isEligibleForLabAction(node, action));
-    if (!candidates.length) return;
-
-    const actionLabId = labId;
-    const stillInLab = () => !canvasDestroyed && labId === actionLabId;
-    const failures: Array<{ name: string; message: string }> = [];
-    let succeeded = 0;
-    labNodeFailures = null;
-    labNodeAction = {
-      action,
-      completed: 0,
-      total: candidates.length,
-      // #436: one entry per device so the run can report its host, live
-      // progress, and failure reason (node_runtime events fill these in).
-      entries: candidates.map((candidate) => ({
-        nodeId: candidate.id,
-        name: candidate.name,
-        host: nodeHostBadgeLabel(candidate, hostNames),
-        state: 'pending',
-        message: null,
-      })),
-    };
-    try {
-      // Run one lifecycle operation at a time so large labs don't flood the
-      // runtime with concurrent image copies, launches, or status requests.
-      for (const [index, candidate] of candidates.entries()) {
-        if (!stillInLab()) return;
-        const currentNode = $labState.nodes[String(candidate.id)];
-        if (currentNode && isEligibleForLabAction(currentNode, action) && !nodeActionTokens.has(currentNode.id)) {
-          // The read model may have refreshed since the run was queued. A
-          // cluster event may already have reported this device's host —
-          // only override it when the read model actually carries one.
-          const readModelHost = nodeHostBadgeLabel(currentNode, hostNames);
-          markEntry(candidate.id, {
-            state: 'active',
-            ...(readModelHost ? { host: readModelHost } : {}),
-          });
-          try {
-            const settled = await runNodeLifecycle(action, currentNode, true);
-            if (settled) {
-              succeeded += 1;
-              markEntry(candidate.id, { state: 'done' });
-            } else {
-              const message = 'Node did not reach the requested state.';
-              failures.push({ name: currentNode.name, message });
-              markEntry(candidate.id, { state: 'failed', message });
-            }
-          } catch (error) {
-            const message = error instanceof Error ? error.message : 'The lifecycle request failed.';
-            failures.push({ name: currentNode.name, message });
-            markEntry(candidate.id, { state: 'failed', message });
-          }
-        } else if (currentNode) {
-          // Became ineligible mid-run (another session reached the target
-          // first, or a transition is in flight): report it as settled.
-          markEntry(candidate.id, { state: 'done' });
-        }
-        labNodeAction = { ...labNodeAction!, completed: index + 1 };
-      }
-
-      if (!stillInLab()) return;
-      const pastTense = action === 'start' ? 'Started' : 'Stopped';
-      const success = `${pastTense} ${succeeded} ${succeeded === 1 ? 'node' : 'nodes'}.`;
-      if (failures.length) {
-        const [first, ...remaining] = failures;
-        const more = remaining.length ? ` and ${remaining.length} more` : '';
-        toastStore.push(`${success} Failed to ${action} ${first.name}${more}. ${first.message}`, 'error');
-        // #436: keep the failed devices listed with their host and reason so
-        // each can be retried individually; working devices stay untouched.
-        labNodeFailures = {
-          action,
-          entries: (labNodeAction?.entries ?? []).filter((entry) => entry.state === 'failed'),
-        };
-      } else {
-        toastStore.push(success, 'success');
-      }
-    } finally {
-      labNodeAction = null;
-    }
-  }
-
-  async function runNodeLifecycle(action: NodeLifecycleAction, node: NodeData, bulk = false) {
-    const { id: nodeId } = node;
-    if (nodeActionTokens.has(nodeId)) return false;
-    const actionLabId = labId;
-    const token = ++nodeActionSequence;
-    const actionIsCurrent = () => !canvasDestroyed && labId === actionLabId && nodeActionTokens.get(nodeId) === token;
-    const transientStatus = action === 'start' ? 'starting' : 'stopping';
-    const targetStatus = action === 'start' ? 2 : 0;
-
-    nodeActionTokens.set(nodeId, token);
-    publishNodeAction({ ...node, transientStatus }, `node-${action}-pending`);
-    try {
-      const options = bulk ? { suppressToast: true, retry: 0 } : undefined;
-      const response = await apiRequest<{ retained?: Array<{ name: string }> }>(
-        `/labs/${actionLabId}/nodes/${nodeId}/${action}`,
-        options
-      );
-      const retainedCount = action === 'wipe' ? (response?.data?.retained?.length ?? 0) : 0;
-      if (retainedCount > 0 && actionIsCurrent()) {
-        toastStore.push(
-          `Node wiped. Kept ${retainedCount} platform configuration backup${retainedCount === 1 ? '' : 's'}.`,
-          'success'
-        );
-      }
-      return await settleNodeAction(nodeId, actionLabId, actionIsCurrent, action, targetStatus, transientStatus, bulk);
-    } finally {
-      if (actionIsCurrent()) {
-        const currentNode = $labState.nodes[String(nodeId)];
-        if (currentNode?.transientStatus === transientStatus) {
-          const cleanedNode = { ...currentNode };
-          delete cleanedNode.transientStatus;
-          publishNodeAction(cleanedNode, 'node-edit');
-        }
-      }
-      if (nodeActionTokens.get(nodeId) === token) nodeActionTokens.delete(nodeId);
-    }
-  }
-
   async function runIolSnapshot(node: NodeData) {
     const { id: nodeId } = node;
-    if (!isEligibleForIolSnapshot(node) || nodeActionTokens.has(nodeId)) return;
-    const actionLabId = labId;
-    const token = ++nodeActionSequence;
-    const actionIsCurrent = () => !canvasDestroyed && labId === actionLabId && nodeActionTokens.get(nodeId) === token;
+    if (!isEligibleForIolSnapshot(node)) return;
+    const active = beginNodeAction(nodeId);
+    if (!active) return;
+    const { labId: actionLabId, isCurrent: actionIsCurrent, finish } = active;
 
-    nodeActionTokens.set(nodeId, token);
     iolSnapshotPending = { ...iolSnapshotPending, [nodeId]: true };
     try {
       const response = await apiRequest(nvramSnapshotPath(actionLabId, nodeId, node), { method: 'POST' });
@@ -1463,8 +1102,7 @@
     } catch (_error) {
       // apiRequest already surfaced a toast; nothing else to do here.
     } finally {
-      if (nodeActionTokens.get(nodeId) === token) {
-        nodeActionTokens.delete(nodeId);
+      if (finish()) {
         const pending = { ...iolSnapshotPending };
         delete pending[nodeId];
         iolSnapshotPending = pending;
@@ -2248,132 +1886,8 @@
     }
   }
 
-  /** Whether the other half of an implicit bridge's pair is already in local state. */
-  function hasPeerHalf(networkId: number, linkId: string): boolean {
-    return $labState.links.some(
-      (entry) =>
-        entry.id !== linkId &&
-        !String(entry.id).startsWith('tmp_') &&
-        entry.to?.network_id === networkId
-    );
-  }
-
-  async function handleLinkConfirm(
-    event: CustomEvent<{
-      styleOverride: LinkStyle;
-      sourceInterfaceIndex?: number;
-      targetInterfaceIndex?: number;
-    }>
-  ) {
-    const snap = getDragLinkSnapshot();
-    if (!snap.source || !snap.target || !snap.idempotencyKey) {
-      dragLinkStore.cancel();
-      return;
-    }
-
-    const idempotencyKey = snap.idempotencyKey;
-    const styleOverride = event.detail.styleOverride;
-    const tempId = `tmp_${idempotencyKey}`;
-
-    function endpointForPost(
-      endpoint: NonNullable<DragLinkSnapshot['source']>,
-      selectedInterfaceIndex: number | undefined
-    ) {
-      if (endpoint.kind === 'network') {
-        return { network_id: endpoint.networkId };
-      }
-      if (endpoint.kind === 'interface') {
-        return { node_id: endpoint.nodeId, interface_index: endpoint.interfaceIndex };
-      }
-      if (typeof selectedInterfaceIndex !== 'number') {
-        return null;
-      }
-      return { node_id: endpoint.nodeId, interface_index: selectedInterfaceIndex };
-    }
-
-    const fromEndpoint = endpointForPost(snap.source, event.detail.sourceInterfaceIndex);
-    const toEndpoint = endpointForPost(snap.target, event.detail.targetInterfaceIndex);
-    if (!fromEndpoint || !toEndpoint) {
-      toastStore.push('Choose an unused interface for the new link.', 'error');
-      return;
-    }
-
-    // The wire contract requires the node-side endpoint as ``from`` whenever
-    // exactly one side is a node; flip the orientation if the user dragged
-    // from a network onto an interface.
-    let postFrom = fromEndpoint;
-    let postTo = toEndpoint;
-    if (
-      snap.source.kind === 'network' &&
-      (snap.target.kind === 'interface' || snap.target.kind === 'node-slot')
-    ) {
-      postFrom = toEndpoint;
-      postTo = { network_id: snap.source.networkId };
-    }
-
-    // Optimistic insertion: append to $labState.links with a temporary id so the
-    // edge renders immediately. The server response replaces the temp id.
-    const optimisticLink: Link = {
-      id: tempId,
-      from: postFrom,
-      to: postTo,
-      style_override: styleOverride,
-      label: '',
-      color: '',
-      width: '1',
-    };
-
-    labState.setLinks([...$labState.links, optimisticLink]);
-    publishFlowState();
-    dragLinkStore.cancel();
-    dragLinkSourceAnchor = null;
-
-    try {
-      const response = await apiRequest<LinkCreateResponse>(`/labs/${labId}/links`, {
-        method: 'POST',
-        headers: { 'Idempotency-Key': idempotencyKey },
-        body: {
-          from: postFrom,
-          to: postTo,
-          style_override: styleOverride,
-        },
-        suppressToast: true,
-      });
-      const created = createdFromLinkResponse(response);
-      if (!adoptRevision(response)) return;
-
-      // The lab can only be patched in place from a complete result. A
-      // node-to-node link is stored as an implicit bridge with two halves, but
-      // the response carries just the half that was requested — the other
-      // arrives over the WebSocket, usually before this response. Adopting
-      // the bridge without both halves would paint it as a broken (orphaned)
-      // bridge until the peer lands. So when the result is incomplete, let the
-      // lab reload pick it up; the optimistic line stays on screen until the
-      // snapshot replaces it, so the link never blinks out.
-      const bridge = created.network;
-      const incomplete =
-        !created.link || (bridge?.implicit === true && !hasPeerHalf(bridge.id, created.link.id));
-      if (incomplete || !created.link) {
-        dispatchCanvasChange('link-create-reload', {
-        });
-        return;
-      }
-
-      labState.applyCreatedLink(created.link, created.network, tempId);
-      publishFlowState();
-      dispatchCanvasChange('topology', {
-      });
-    } catch (error) {
-      labState.setLinks($labState.links.filter((entry) => entry.id !== tempId));
-      publishFlowState();
-      const message =
-        error instanceof ApiError
-          ? error.message
-          : error instanceof Error
-            ? error.message
-            : 'Failed to create link';
-      toastStore.push(message, 'error');
-    }
+  function handleLinkConfirm(event: CustomEvent<CanvasLinkConfirmationDetail>) {
+    return confirmLink(event.detail);
   }
 
   function handleLinkConfirmCancel() {
@@ -2884,18 +2398,18 @@
         <div
           role="group"
           aria-label="Lab controls"
-          aria-busy={labNodeAction !== null}
+          aria-busy={$labNodeAction !== null}
           class="flex flex-col gap-1 rounded-2xl border border-gray-700 bg-gray-900/95 p-1 shadow-2xl shadow-black/30 backdrop-blur"
         >
           <button
             type="button"
             class={labControlButtonClass}
-            disabled={labNodeAction !== null || !canStartLabNodes}
+            disabled={$labNodeAction !== null || !canStartLabNodes}
             aria-label="Start all nodes"
             title="Start all nodes"
             on:click={() => runLabNodeAction('start')}
           >
-            {#if labNodeAction?.action === 'start'}
+            {#if $labNodeAction?.action === 'start'}
               <LoaderCircle class="h-5 w-5 animate-spin" aria-hidden="true" />
             {:else}
               <Play class="h-5 w-5" aria-hidden="true" />
@@ -2904,12 +2418,12 @@
           <button
             type="button"
             class={labControlButtonClass}
-            disabled={labNodeAction !== null || !canStopLabNodes}
+            disabled={$labNodeAction !== null || !canStopLabNodes}
             aria-label="Stop all nodes"
             title="Stop all nodes"
             on:click={() => runLabNodeAction('stop')}
           >
-            {#if labNodeAction?.action === 'stop'}
+            {#if $labNodeAction?.action === 'stop'}
               <LoaderCircle class="h-5 w-5 animate-spin" aria-hidden="true" />
             {:else}
               <Square class="h-5 w-5" aria-hidden="true" />
@@ -2938,20 +2452,20 @@
           role="status"
           class="pointer-events-none absolute left-full ml-2 whitespace-nowrap"
         >
-          {#if labNodeAction}
+          {#if $labNodeAction}
             <span
               class="rounded-xl border border-gray-700 bg-gray-900/95 px-2.5 py-2 text-xs text-gray-200 shadow-lg"
               data-testid="lab-node-action-progress"
             >
-              {labNodeAction.action === 'start' ? 'Starting' : 'Stopping'} nodes
-              ({labNodeAction.completed}/{labNodeAction.total})
-              {#each labActionHostGroups(labNodeAction) as group}
+              {$labNodeAction.action === 'start' ? 'Starting' : 'Stopping'} nodes
+              ({$labNodeAction.completed}/{$labNodeAction.total})
+              {#each labActionHostGroups($labNodeAction) as group}
                 <span class="text-gray-400">· {group.host}: {group.done}/{group.total}</span>
               {/each}
             </span>
           {/if}
         </div>
-        {#if labNodeFailures}
+        {#if $labNodeFailures}
           <!-- #436 — partial Start All failure: list the failed devices with
                their host and reason; retry each individually. Working devices
                and their consoles are untouched by this panel. -->
@@ -2963,21 +2477,21 @@
           >
             <div class="flex items-center justify-between gap-2">
               <span class="font-medium text-red-200">
-                Failed to {labNodeFailures.action} {labNodeFailures.entries.length}
-                {labNodeFailures.entries.length === 1 ? 'device' : 'devices'}
+                Failed to {$labNodeFailures.action} {$labNodeFailures.entries.length}
+                {$labNodeFailures.entries.length === 1 ? 'device' : 'devices'}
               </span>
               <button
                 type="button"
                 class="inline-flex h-5 w-5 items-center justify-center rounded-md border border-gray-700 text-xs text-gray-400 transition hover:border-red-400/50 hover:text-white"
                 aria-label="Dismiss failed devices"
                 title="Dismiss"
-                on:click={() => (labNodeFailures = null)}
+                on:click={dismissLabNodeFailures}
               >
                 ×
               </button>
             </div>
             <ul class="mt-1.5 space-y-1.5">
-              {#each labNodeFailures.entries as entry (entry.nodeId)}
+              {#each $labNodeFailures.entries as entry (entry.nodeId)}
                 <li class="flex items-start justify-between gap-2" data-testid="lab-node-action-failure" data-node-id={entry.nodeId}>
                   <div class="min-w-0">
                     <span class="text-gray-100">{entry.name}</span>
@@ -2991,8 +2505,8 @@
                   <button
                     type="button"
                     class="shrink-0 rounded-md border border-gray-700 px-2 py-0.5 text-[10px] text-gray-200 transition hover:border-blue-500/40 hover:text-white"
-                    aria-label={`Retry ${labNodeFailures.action} for ${entry.name}`}
-                    title={`Retry ${labNodeFailures.action} for ${entry.name}`}
+                    aria-label={`Retry ${$labNodeFailures.action} for ${entry.name}`}
+                    title={`Retry ${$labNodeFailures.action} for ${entry.name}`}
                     on:click={() => retryFailedLabNode(entry.nodeId)}
                   >
                     Retry
