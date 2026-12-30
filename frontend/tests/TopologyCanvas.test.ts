@@ -150,6 +150,7 @@ import { appearance } from '$lib/stores/appearance';
 import { tick } from 'svelte';
 import type { Edge, Node } from '@xyflow/svelte';
 import { makeCanvasProjectionFixture, summarizeCanvasProjection } from './fixtures/canvasProjection';
+import canvasProjectionGolden from './fixtures/canvasProjection.golden.json';
 
 function makeNode(
   id: number,
@@ -3074,7 +3075,7 @@ describe('TopologyCanvas projection fixture (#816)', () => {
     await tick();
     const flow = screen.getByTestId('svelte-flow-mock');
 
-    for (const collapse of [1, 0.5, 0]) {
+    for (const collapse of [1, 0.5, 0] as const) {
       setCollapseTarget(1, collapse, 0);
       flushCollapse();
       await tick();
@@ -3087,7 +3088,7 @@ describe('TopologyCanvas projection fixture (#816)', () => {
         },
       }));
       expect(projected?.nodes.find(node => node.id === 'node1')?.collapse).toBe(collapse);
-      expect(projected).toMatchSnapshot(`collapse ${collapse}`);
+      expect(JSON.parse(JSON.stringify(projected))).toEqual(canvasProjectionGolden[`${collapse}`]);
     }
   });
 });

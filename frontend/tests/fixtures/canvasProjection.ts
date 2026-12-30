@@ -8,7 +8,7 @@ import type { NetworkData, NodeData } from '$lib/types';
 function device(id: number, name: string, left: number, top: number): NodeData {
   return {
     id, name, left, top, type: 'qemu', template: 'vyos', image: 'vyos',
-    status: 0, console: 'telnet', ethernet: 3, ram: 512, cpu: 1, delay: 0,
+    status: 0, console: 'telnet', ethernet: 3, ram: 512, cpu: 1, delay: 0, icon: '',
     interfaces: Array.from({ length: 3 }, (_, index) => ({
       index, name: `eth${index}`, network_id: 0,
     })),
