@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { PortRef, RouteRequest, RouteResult } from './index';
+import { cubicLaneIsClear, parallelLaneShift } from './parallelLane';
 
 /**
  * Cubic bezier router. Control points placed at `0.5*|dx|` along the port
@@ -15,7 +16,7 @@ import type { PortRef, RouteRequest, RouteResult } from './index';
  * keep the curve smooth regardless of orientation).
  */
 export function routeBezier(req: RouteRequest): RouteResult {
-  const { from, to } = req;
+  const { from, to, laneOffset } = req;
   const [tx1, ty1] = tangentFor(from);
   const [tx2, ty2] = tangentFor(to);
 
@@ -25,10 +26,20 @@ export function routeBezier(req: RouteRequest): RouteResult {
   // bezier shapes proportionate to horizontal distance and vertical to vertical.
   const mag = 0.5 * Math.max(dx, dy, 1);
 
-  const cx1 = from.x + mag * tx1;
-  const cy1 = from.y + mag * ty1;
-  const cx2 = to.x + mag * tx2;
-  const cy2 = to.y + mag * ty2;
+  const control1 = { x: from.x + mag * tx1, y: from.y + mag * ty1 };
+  const control2 = { x: to.x + mag * tx2, y: to.y + mag * ty2 };
+  // The two controls carry 3/4 of the midpoint weight. Shift only the
+  // controls so the route still begins and ends on its actual handles.
+  const shift = laneOffset ? parallelLaneShift(from, to, laneOffset * 4 / 3, req.laneAxis) : null;
+  let { x: cx1, y: cy1 } = control1;
+  let { x: cx2, y: cy2 } = control2;
+  const shifted1 = { x: cx1 + (shift?.x ?? 0), y: cy1 + (shift?.y ?? 0) };
+  const shifted2 = { x: cx2 + (shift?.x ?? 0), y: cy2 + (shift?.y ?? 0) };
+  const inLane = shift !== null && cubicLaneIsClear([from, shifted1, shifted2, to], req.obstacles);
+  if (inLane) {
+    ({ x: cx1, y: cy1 } = shifted1);
+    ({ x: cx2, y: cy2 } = shifted2);
+  }
 
   const d = `M ${from.x},${from.y} C ${cx1},${cy1} ${cx2},${cy2} ${to.x},${to.y}`;
 
@@ -45,7 +56,14 @@ export function routeBezier(req: RouteRequest): RouteResult {
     16,
   );
 
-  return { d, bends: 0, lengthPx };
+  if (!inLane) return { d, bends: 0, lengthPx };
+  return {
+    d, bends: 0, lengthPx,
+    labelPosition: {
+      x: (from.x + 3 * cx1 + 3 * cx2 + to.x) / 8,
+      y: (from.y + 3 * cy1 + 3 * cy2 + to.y) / 8,
+    },
+  };
 }
 
 /** Return the unit tangent direction for a port given its side. */

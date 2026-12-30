@@ -42,6 +42,9 @@
     style_override?: LinkStyle | null;
     default_style?: LinkStyle;
     obstacles?: Obstacle[];
+    lane_offset?: number;
+    lane_axis?: RouteRequest['laneAxis'];
+    parallel_peer?: boolean;
     divergent?: boolean;
     last_checked?: string | null;
     endpoints?: EdgeEndpointRef[];
@@ -65,7 +68,7 @@
   } satisfies PortRef;
   $: obstacles = data?.obstacles ?? noObstacles;
   $: routeStyle = data?.style_override ?? data?.default_style ?? 'orthogonal';
-  $: updateRoute(from, to, obstacles, routeStyle);
+  $: updateRoute(from, to, obstacles, routeStyle, data?.lane_offset ?? 0, data?.lane_axis);
 
   function samePort(a: PortRef, b: PortRef): boolean {
     return a.x === b.x && a.y === b.y && a.side === b.side;
@@ -85,26 +88,35 @@
     return true;
   }
 
-  function updateRoute(from: PortRef, to: PortRef, obstacles: Obstacle[], style: Style): void {
+  function updateRoute(
+    from: PortRef,
+    to: PortRef,
+    obstacles: Obstacle[],
+    style: Style,
+    laneOffset: number,
+    laneAxis: RouteRequest['laneAxis'],
+  ): void {
     // Projection publishes immutable geometry. Reuse references when possible
     // and compare coordinates when a lab update supplies equivalent boxes.
-    if (lastRoute && style === lastRoute.style &&
+        if (lastRoute && style === lastRoute.style &&
+      laneOffset === lastRoute.laneOffset && laneAxis === lastRoute.laneAxis &&
       samePort(from, lastRoute.from) && samePort(to, lastRoute.to) &&
       sameObstacles(obstacles, lastRoute.obstacles)) return;
 
-    lastRoute = { from, to, obstacles, style };
+    lastRoute = { from, to, obstacles, style, laneOffset, laneAxis };
     void scheduleRoute(lastRoute);
   }
 
   async function scheduleRoute(request: RouteRequest) {
     try {
       const r = await defaultScheduler.route(id, request);
-      result = r;
+      if (request === lastRoute) result = r;
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
+      if (request !== lastRoute || (err instanceof DOMException && err.name === 'AbortError')) {
         return;
       }
       // Fall back to a straight line; never throw out of the edge component.
+      const { from, to } = request;
       result = {
         d: `M ${from.x},${from.y} L ${to.x},${to.y}`,
         bends: 0,
@@ -114,12 +126,13 @@
   }
 
   onDestroy(() => {
+    lastRoute = undefined;
     defaultScheduler.cancel(id);
   });
 
   $: dAttr = result?.d ?? `M ${from.x},${from.y} L ${to.x},${to.y}`;
-  $: midX = (from.x + to.x) / 2;
-  $: midY = (from.y + to.y) / 2;
+  $: midX = result?.labelPosition?.x ?? (from.x + to.x) / 2;
+  $: midY = result?.labelPosition?.y ?? (from.y + to.y) / 2;
   // #473: a capture running on one of this edge's endpoints (same lab).
   $: capturing = (() => {
     const session = $captureSession;
@@ -185,8 +198,8 @@
     d={dAttr}
     fill="none"
     stroke="transparent"
-    stroke-width="8"
-    vector-effect="non-scaling-stroke"
+    stroke-width={data?.parallel_peer ? 10 : 8}
+    vector-effect={data?.parallel_peer ? undefined : 'non-scaling-stroke'}
     pointer-events="stroke"
     role="button"
     tabindex="0"
@@ -206,8 +219,8 @@
     d={dAttr}
     fill="none"
     stroke="transparent"
-    stroke-width="8"
-    vector-effect="non-scaling-stroke"
+    stroke-width={data?.parallel_peer ? 10 : 8}
+    vector-effect={data?.parallel_peer ? undefined : 'non-scaling-stroke'}
     pointer-events="stroke"
     aria-hidden="true"
     on:pointerenter={() => (hovered = true)}

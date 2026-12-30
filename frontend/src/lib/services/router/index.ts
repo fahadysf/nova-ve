@@ -25,12 +25,15 @@ export interface RouteRequest {
   to: PortRef;
   obstacles: Obstacle[];
   style: Style;
+  laneOffset?: number;
+  laneAxis?: 'x' | 'y';
 }
 
 export interface RouteResult {
   d: string;
   bends: number;
   lengthPx: number;
+  labelPosition?: { x: number; y: number };
 }
 
 export interface RouterService {

@@ -404,6 +404,116 @@ describe('canvasEdges.deriveEdges — implicit-bridge collapse and orphan', () =
   });
 });
 
+describe('canvasEdges.deriveEdges — parallel peer lanes (#811)', () => {
+  function bridgeHalf(id: string, node: number, iface: number, network: number): Link {
+    return {
+      id,
+      from: { node_id: node, interface_index: iface },
+      to: { network_id: network },
+    };
+  }
+
+  function direct(id: string, fromNode: number, fromInterface: number, toNode: number, toInterface: number): Link {
+    return {
+      id,
+      from: { node_id: fromNode, interface_index: fromInterface },
+      to: { node_id: toNode, interface_index: toInterface },
+    };
+  }
+
+  const hiddenBridge = { implicit: true, visibility: false };
+
+  function offsets(edges: ReturnType<typeof deriveEdges>) {
+    return Object.fromEntries(edges.map(({ id, data }) => [id, data?.lane_offset]));
+  }
+
+  it('fans out editor-created peer pairs while preserving their endpoints and bridge identities', () => {
+    const networks = { '7': hiddenBridge, '9': hiddenBridge };
+    const links = [
+      bridgeHalf('nine-right', 11, 1, 9),
+      bridgeHalf('seven-left', 2, 0, 7),
+      bridgeHalf('nine-left', 2, 3, 9),
+      bridgeHalf('seven-right', 11, 4, 7),
+    ];
+    const edges = deriveEdges(links, null, null, networks);
+    const seven = edges.find((edge) => edge.id === 'pair:net7');
+    expect(seven).toMatchObject({
+      source: 'node2',
+      target: 'node11',
+      sourceHandle: 'iface-0',
+      targetHandle: 'iface-4',
+      data: {
+        parallel_peer: true,
+        implicit_bridge_network_id: 7,
+        implicit_bridge_link_ids: ['seven-left', 'seven-right'],
+        endpoints: [
+          { link_id: 'seven-left', node_id: 2, interface_index: 0, network_id: 7 },
+          { link_id: 'seven-right', node_id: 11, interface_index: 4, network_id: 7 },
+        ],
+      },
+    });
+
+    expect(offsets(edges)).toEqual({ 'pair:net7': -6, 'pair:net9': 6 });
+    expect(offsets(deriveEdges([...links].reverse(), null, null, networks))).toEqual(offsets(edges));
+    const withObstacles = attachRouteObstacles(edges, new Map());
+    expect(offsets(withObstacles)).toEqual(offsets(edges));
+    expect(withObstacles.every(({ data }) => data?.parallel_peer === true)).toBe(true);
+  });
+
+  it('groups legacy and collapsed links together and keeps canonical lanes through reversals and reordering', () => {
+    const networks = { '7': hiddenBridge };
+    const forward = direct('b', 2, 2, 11, 3);
+    const reverse = direct('a', 11, 3, 2, 2);
+    // The bridge sorts first on node2's interface, then on node11's.
+    // The two legacy links with identical indexes use edge id as the tie break.
+    const links = [
+      direct('c', 2, 6, 11, 0),
+      forward,
+      bridgeHalf('left', 2, 2, 7),
+      reverse,
+      bridgeHalf('right', 11, 1, 7),
+    ];
+    const original = offsets(deriveEdges(links, null, null, networks));
+    expect(original).toEqual({ 'pair:net7': -18, 'link:a': -6, 'link:b': 6, 'link:c': 18 });
+    expect(offsets(deriveEdges([...links].reverse(), null, null, networks))).toEqual(original);
+
+    const reorderedAndReversed = [
+      { ...forward, from: forward.to, to: forward.from },
+      ...links.filter((link) => link.id !== forward.id).reverse(),
+    ];
+    expect(offsets(deriveEdges(reorderedAndReversed, null, null, networks))).toEqual(original);
+  });
+
+  it('marks the center lane as parallel while leaving single links, loopbacks and network edges untouched', () => {
+    const links = [
+      direct('first', 1, 0, 2, 2),
+      direct('center', 1, 1, 2, 1),
+      direct('last', 1, 2, 2, 0),
+      direct('singleton', 1, 3, 3, 0),
+      direct('self1', 1, 4, 1, 5),
+      direct('self2', 1, 6, 1, 7),
+      bridgeHalf('self-left', 1, 8, 7),
+      bridgeHalf('self-right', 1, 9, 7),
+      bridgeHalf('network-one', 1, 10, 2),
+      bridgeHalf('network-two', 1, 11, 2),
+    ];
+    const edges = deriveEdges(links, null, null, {
+      '2': { visibility: true },
+      '7': hiddenBridge,
+    });
+    expect(edges.filter((edge) => edge.data?.lane_offset !== undefined).map((edge) => edge.id))
+      .toEqual(['link:first', 'link:last']);
+    expect(offsets(edges)).toMatchObject({ 'link:first': -12, 'link:last': 12 });
+    expect(edges.filter((edge) => edge.data?.parallel_peer === true).map((edge) => edge.id))
+      .toEqual(['link:first', 'link:center', 'link:last']);
+    expect(edges.find(({ id }) => id === 'link:center')?.data).not.toHaveProperty('lane_offset');
+    for (const edge of edges.filter((edge) => !edge.data?.parallel_peer)) {
+      expect(edge.data).not.toHaveProperty('parallel_peer');
+      expect(edge.data).not.toHaveProperty('lane_offset');
+    }
+  });
+});
+
 describe('canvasEdges.attachRouteObstacles (#254/#258)', () => {
   const boxes = new Map([
     ['node1', { x: 0, y: 0, w: 100, h: 40 }],

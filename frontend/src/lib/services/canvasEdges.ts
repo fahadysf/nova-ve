@@ -183,6 +183,58 @@ export function controlIndicatorsFor(links: readonly Link[]): {
   };
 }
 
+const PARALLEL_LANE_GAP = 12;
+
+interface PeerLaneMember {
+  edge: Edge;
+  firstInterface: number;
+  secondInterface: number;
+}
+
+function collectPeerLane(
+  groups: Map<string, PeerLaneMember[]>,
+  edge: Edge,
+  fromNode: number,
+  toNode: number,
+  fromInterface: number | undefined,
+  toInterface: number | undefined
+): void {
+  if (fromNode === toNode) return;
+  const forward = fromNode < toNode;
+  const key = forward ? `${fromNode}:${toNode}` : `${toNode}:${fromNode}`;
+  const group = groups.get(key) ?? [];
+  group.push({
+    edge,
+    firstInterface: laneInterfaceIndex(forward ? fromInterface : toInterface),
+    secondInterface: laneInterfaceIndex(forward ? toInterface : fromInterface),
+  });
+  groups.set(key, group);
+}
+
+function laneInterfaceIndex(index: number | undefined): number {
+  return typeof index === 'number' && Number.isFinite(index) ? index : Number.POSITIVE_INFINITY;
+}
+
+/** Sort at the lower node ID first, regardless of the edge's traversal direction. */
+function assignPeerLanes(groups: Map<string, PeerLaneMember[]>): void {
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    group.sort((a, b) =>
+      a.firstInterface - b.firstInterface ||
+      a.secondInterface - b.secondInterface ||
+      (a.edge.id < b.edge.id ? -1 : a.edge.id > b.edge.id ? 1 : 0)
+    );
+    const middle = (group.length - 1) / 2;
+    group.forEach(({ edge }, index) => {
+      const offset = (index - middle) * PARALLEL_LANE_GAP;
+      // The router uses a screen-consistent normal, so ranks stay fixed
+      // when a link is traversed in the opposite direction.
+      edge.data = { ...edge.data, parallel_peer: true };
+      if (offset !== 0) edge.data.lane_offset = offset;
+    });
+  }
+}
+
 /**
  * Derive SvelteFlow edges from:
  *  1. ``links``           — declared links from ``lab.json`` (source of truth).
@@ -206,6 +258,7 @@ export function deriveEdges(
 
   const defaultStyle: LinkStyle = defaults?.link_style ?? 'orthogonal';
   const edges: Edge[] = [];
+  const peerLanes = new Map<string, PeerLaneMember[]>();
   const slotMapByNetwork = buildNetworkSlotMap(links);
 
   // Identify implicit-bridge networks so paired halves can collapse into a
@@ -246,7 +299,7 @@ export function deriveEdges(
     const widthValue = parseInt(a.width ?? '1', 10);
     const strokeWidth = Number.isFinite(widthValue) && widthValue > 0 ? widthValue : 1;
     const strokeColor = a.color && a.color.length > 0 ? a.color : 'var(--edge-default)';
-    edges.push({
+    const edge: Edge = {
       id: `pair:net${networkId}`,
       source: `node${srcNode}`,
       target: `node${dstNode}`,
@@ -270,7 +323,9 @@ export function deriveEdges(
           .filter((entry): entry is EdgeEndpointRef => entry !== null),
         indicators: controlIndicatorsFor([a, b]),
       },
-    });
+    };
+    edges.push(edge);
+    collectPeerLane(peerLanes, edge, srcNode, dstNode, srcIface, dstIface);
   }
 
   if (hasLinks) for (const link of links!) {
@@ -284,6 +339,7 @@ export function deriveEdges(
 
     let target: string | null = null;
     let targetHandle: string | null = null;
+    let peerNodeId: number | undefined;
 
     if (typeof link.to?.network_id === 'number') {
       target = `network${link.to.network_id}`;
@@ -292,7 +348,8 @@ export function deriveEdges(
       const resolvedSlot = typeof slotIdx === 'number' ? slotIdx : (networkSlots?.size ?? 0);
       targetHandle = slotHandleId(link.to.network_id, resolvedSlot);
     } else if (typeof link.to?.node_id === 'number') {
-      target = `node${link.to.node_id}`;
+      peerNodeId = link.to.node_id;
+      target = `node${peerNodeId}`;
       const toIfaceIndex = link.to.interface_index;
       targetHandle =
         typeof toIfaceIndex === 'number' ? `iface-${toIfaceIndex}` : 'default';
@@ -337,7 +394,7 @@ export function deriveEdges(
       edgeStyle = `stroke: ${strokeColor}; stroke-width: ${strokeWidth}px;`;
     }
 
-    edges.push({
+    const edge: Edge = {
       id: `link:${link.id}`,
       source: `node${fromNodeId}`,
       target,
@@ -360,9 +417,14 @@ export function deriveEdges(
         endpoints: [endpointRef(link)].filter((entry): entry is EdgeEndpointRef => entry !== null),
         indicators: controlIndicatorsFor([link]),
       },
-    });
+    };
+    edges.push(edge);
+    if (peerNodeId !== undefined) {
+      collectPeerLane(peerLanes, edge, fromNodeId, peerNodeId, fromInterfaceIndex, link.to.interface_index);
+    }
   }
 
+  assignPeerLanes(peerLanes);
   return edges;
 }
 
@@ -386,7 +448,19 @@ export function attachRouteObstacles(
       if (flowId === edge.source || flowId === edge.target) continue;
       obstacles.push(box);
     }
-    return { ...edge, data: { ...(edge.data ?? {}), obstacles } };
+    const data: Record<string, unknown> = { ...edge.data, obstacles };
+    if (data.parallel_peer) {
+      const sourceBox = boxesByFlowId.get(edge.source);
+      const targetBox = boxesByFlowId.get(edge.target);
+      if (sourceBox && targetBox) {
+        // Origins stay fixed during a card morph. All links between these
+        // cards therefore use the same lane orientation even near 45°.
+        const dx = targetBox.x - sourceBox.x;
+        const dy = targetBox.y - sourceBox.y;
+        data.lane_axis = Math.abs(dx) >= Math.abs(dy) ? 'y' : 'x';
+      }
+    }
+    return { ...edge, data };
   });
 }
 
