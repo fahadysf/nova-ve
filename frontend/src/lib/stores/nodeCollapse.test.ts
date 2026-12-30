@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { get } from 'svelte/store';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   COLLAPSE_REST_RADIUS,
   COLLAPSE_SIZE,
@@ -36,6 +36,51 @@ describe('nodeCollapse (#799)', () => {
     flushCollapse();
     expect(collapseCol(2)).toBe(1);
     expect(get(collapseCols).get(2)).toBe(1);
+  });
+
+  // Regression: the reversal used to keep the old timeline (start/dur), so
+  // late in the unfold the eased position was applied to the new range and
+  // the card teleported from nearly-unfolded to folded in one frame.
+  it('reverses mid-flight continuously on a fresh timeline', () => {
+    let now = 1000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const rafQueue: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    const cancelSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+    try {
+      setCollapseTarget(11, 0, 320); // unfold starts at t=1000
+      now = 1288; // t = 0.9 → eased ≈ 0.996 → nearly unfolded
+      rafQueue.splice(0).forEach((cb) => cb(now));
+      const mid = collapseCol(11);
+      expect(mid).toBeLessThan(0.1);
+
+      setCollapseTarget(11, 1, 280); // hover-out reverses mid-flight
+      now = 1344; // 56ms into the reversal (~20% of the fresh timeline)
+      rafQueue.splice(0).forEach((cb) => cb(now));
+      const reversed = collapseCol(11);
+      expect(reversed).toBeGreaterThan(mid); // moving back toward folded…
+      expect(reversed).toBeLessThan(0.2); // …continuously, not snapped to 1
+    } finally {
+      nowSpy.mockRestore();
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+      flushCollapse();
+    }
+  });
+
+  // Regression: the store was initialized with the live internal map, so a
+  // subscriber holding the first snapshot saw in-place mutations with no
+  // notification.
+  it('emits copies — an early snapshot never mutates in place', () => {
+    const initial = get(collapseCols);
+    setCollapseTarget(12, 0, 0);
+    flushCollapse();
+    expect(initial.has(12)).toBe(false);
+    expect(get(collapseCols).get(12)).toBe(0);
+    forgetCollapse(12);
   });
 
   it('forgets deleted nodes so they fall back to the folded default', () => {

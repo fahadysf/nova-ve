@@ -468,7 +468,7 @@
     } ${
       highlighted ? 'port-handle-highlight' : ''
     }`}
-    style={`background: ${highlighted ? 'var(--emerald-300)' : dotColor};`}
+    style={`background: ${highlighted ? 'rgb(var(--emerald-300-rgb))' : dotColor};`}
     data-testid={newConnectionSlot ? 'port-new-connection-handle' : 'port-handle'}
   ></span>
   {#if hasMismatch}

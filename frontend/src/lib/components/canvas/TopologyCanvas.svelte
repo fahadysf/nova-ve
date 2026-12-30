@@ -51,7 +51,7 @@
   import { apiGetBlob, apiRequest, ApiError } from '$lib/api';
   import { anchoredMenu } from '$lib/services/menuPlacement';
   import { resolveNodeIcon } from '$lib/services/nodeIcons';
-  import { COLLAPSE_SIZE, collapseCol, collapseCols, collapseLerp } from '$lib/stores/nodeCollapse';
+  import { COLLAPSE_SIZE, collapseCol, collapseCols, collapseLerp, foldNodes, forgetCollapse } from '$lib/stores/nodeCollapse';
   import { nodeHostBadgeLabel, primeHostNames, snapshotHostNames } from '$lib/services/cluster';
   import { appearance, type SavedTheme } from '$lib/stores/appearance';
   import ThemeToggle from '$lib/components/ThemeToggle.svelte';
@@ -274,7 +274,6 @@
     max_nics: 8,
     machine: 'q35',
   };
-  const NODE_CARD_HEIGHT = 58;
   const NETWORK_CARD_HEIGHT = 50;
   let requestedFrameId: number | null = null;
   let activeFrameBox: NodeBox | null = null;
@@ -930,13 +929,15 @@
     if (!node) return null;
     // #799: collapsed (or morphing) nodes present their interpolated
     // squircle box so port placement, spread and edge routing track the
-    // animation frame by frame.
+    // animation frame by frame. Only the width interpolates — the card is
+    // COLLAPSE_SIZE tall in both states (the expanded card is 72px too),
+    // so the height stays constant.
     const col = collapseCol(nodeId);
     return {
       x: node.left,
       y: node.top,
       w: collapseLerp(nodeCardWidth(node), col),
-      h: NODE_CARD_HEIGHT + (COLLAPSE_SIZE - NODE_CARD_HEIGHT) * col,
+      h: COLLAPSE_SIZE,
     };
   }
 
@@ -1352,7 +1353,7 @@
     return divergentByLinkId;
   }
 
-  function buildFlowEdges(divergentByLinkId: Record<string, LinkReconciliation> = {}): Edge[] {
+  function buildFlowEdges(divergentByLinkId: Record<string, LinkReconciliation>): Edge[] {
     // Obstacle-avoiding orthogonal routes (#254/#258): hand every edge the
     // other cards' boxes so the router adds joints and detours around them
     // instead of passing underneath. Hidden implicit bridges stay
@@ -1381,6 +1382,40 @@
     // port placement and edge obstacles track the animation.
     void $collapseCols;
     publishFlowState();
+  }
+
+  // #799: the collapse store is module-scoped but node ids are per-lab small
+  // integers — resync it whenever the lab's node set (or the lab itself)
+  // changes, so a card left expanded in one lab never leaks into the next
+  // and deleted nodes stop holding state.
+  let collapseResyncKey = '';
+  $: {
+    const ids = Object.values($labState.nodes)
+      .map((node) => node.id)
+      .sort((a, b) => a - b);
+    const labKey = String($labState.labId ?? '');
+    const key = `${labKey}:${ids.join(',')}`;
+    if (key !== collapseResyncKey) {
+      const sep = collapseResyncKey.indexOf(':');
+      const previousLab = sep >= 0 ? collapseResyncKey.slice(0, sep) : null;
+      const previousIds = sep >= 0
+        ? collapseResyncKey
+            .slice(sep + 1)
+            .split(',')
+            .filter(Boolean)
+            .map(Number)
+        : [];
+      collapseResyncKey = key;
+      const next = new Set(ids);
+      const added = ids.filter((id) => !previousIds.includes(id));
+      const removed = previousIds.filter((id) => !next.has(id));
+      // A different lab (or the initial bind) rests every card — ids repeat
+      // across labs, so only the lab part changing is signal enough. Within
+      // one lab, new nodes fold in and deleted ones are forgotten.
+      if (previousLab === null || previousLab !== labKey) foldNodes(ids);
+      else if (added.length) foldNodes(added);
+      for (const id of removed) forgetCollapse(id);
+    }
   }
 
   function closeMenu() {
@@ -1628,7 +1663,7 @@
       return index >= 0 ? [index] : [];
     }
 
-    const edge = buildFlowEdges().find((entry) => entry.id === edgeId);
+    const edge = buildFlowEdges(divergentMapByLinkId()).find((entry) => entry.id === edgeId);
     const implicitLinkIds = (edge?.data as { implicit_bridge_link_ids?: unknown } | undefined)
       ?.implicit_bridge_link_ids;
     if (!Array.isArray(implicitLinkIds)) return [];

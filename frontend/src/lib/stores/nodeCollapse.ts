@@ -30,7 +30,7 @@ const cols = new Map<number, number>();
 const tweens = new Map<number, { from: number; to: number; start: number; dur: number }>();
 let rafId: number | null = null;
 
-export const collapseCols = writable<Map<number, number>>(cols);
+export const collapseCols = writable<Map<number, number>>(new Map(cols));
 
 /** Current morph progress for one node (1 = folded, unknown nodes start folded). */
 export function collapseCol(nodeId: number): number {
@@ -64,11 +64,17 @@ export function setCollapseTarget(nodeId: number, to: number, dur = 300): void {
   }
   if (tweens.has(nodeId)) {
     const running = tweens.get(nodeId)!;
-    // replace from the *current* value so hover-in mid-fold reverses smoothly
-    tweens.set(nodeId, { from: collapseCol(nodeId), to: target, start: running.start, dur: running.dur });
+    // Already heading to this target: let the running timeline finish instead
+    // of restarting it on every hover tick.
+    if (Math.abs(running.to - target) < 0.0005) return;
+    // Reverse: a fresh timeline from the *current* value. Reusing the old
+    // start would apply the old eased position to the new range and snap.
+    tweens.set(nodeId, { from: collapseCol(nodeId), to: target, start: performance.now(), dur });
     if (rafId === null) rafId = requestAnimationFrame(step);
     return;
   }
+  // Already at rest at the target: no tween, no per-frame churn.
+  if (Math.abs(target - collapseCol(nodeId)) < 0.0005) return;
   tweens.set(nodeId, { from: collapseCol(nodeId), to: target, start: performance.now(), dur });
   if (rafId === null) rafId = requestAnimationFrame(step);
 }

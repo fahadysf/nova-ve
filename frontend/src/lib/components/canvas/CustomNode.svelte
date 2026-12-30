@@ -183,17 +183,42 @@
   let infoEl: HTMLButtonElement | null = null;
   let idleNameEl: HTMLDivElement | null = null;
 
+  let hoverInside = false;
+
   function unfoldOnHover(): void {
+    hoverInside = true;
     if (transitioning) return;
     if ($dragLinkStore.state !== 'idle' && $dragLinkStore.state !== 'confirming') return;
     if (typeof nodeId === 'number' && nodeId > 0) setCollapseTarget(nodeId, 0, 320);
   }
 
   function foldOnLeave(): void {
+    hoverInside = false;
     if ($dragLinkStore.state === 'port_pressed' || $dragLinkStore.state === 'dragging' || $dragLinkStore.state === 'near_target') {
       return;
     }
     if (typeof nodeId === 'number' && nodeId > 0) setCollapseTarget(nodeId, 1, 280);
+  }
+
+  // #799 keyboard path: mouseenter/leave never fire from keyboard focus, and
+  // the folded card hides its controls — tabbing into the card must unfold it
+  // (focusin bubbles from the inner buttons) and leaving it must re-fold.
+  function unfoldOnFocusIn(): void {
+    unfoldOnHover();
+  }
+
+  function foldOnFocusOut(event: FocusEvent): void {
+    if (cardEl && event.relatedTarget instanceof Node && cardEl.contains(event.relatedTarget)) return;
+    foldOnLeave();
+  }
+
+  // #799: foldOnLeave stays out of the way during a link drag, so when the
+  // drag ends (confirm modal or cancel) the source card would stay expanded
+  // — fold it here unless the pointer is genuinely back over the card.
+  $: if ($dragLinkStore.state === 'idle' || $dragLinkStore.state === 'confirming') {
+    if (!hoverInside && col < 0.5 && typeof nodeId === 'number' && nodeId > 0) {
+      setCollapseTarget(nodeId, 1, 280);
+    }
   }
 
   // Per-frame morph application: interpolated geometry + reveal opacities,
@@ -246,6 +271,8 @@
   on:dblclick={handleCardDblClick}
   on:mouseenter={unfoldOnHover}
   on:mouseleave={foldOnLeave}
+  on:focusin={unfoldOnFocusIn}
+  on:focusout={foldOnFocusOut}
 >
   <Handle
     type="source"
@@ -460,7 +487,7 @@
     white-space: nowrap;
     font-size: 13px;
     color: var(--card-canvas-name-fg);
-    background: var(--bg-app);
+    background: var(--bg-canvas);
     padding: 2px 8px;
     border-radius: 4px;
     pointer-events: none;

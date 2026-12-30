@@ -21,6 +21,7 @@ vi.mock('@xyflow/svelte', async () => {
 import CustomNode from '$lib/components/canvas/CustomNode.svelte';
 import { dragLinkStore } from '$lib/stores/dragLink';
 import { nodeIconSources } from '$lib/services/nodeIcons';
+import { collapseCol, flushCollapse } from '$lib/stores/nodeCollapse';
 
 afterEach(() => {
   dragLinkStore.cancel();
@@ -594,5 +595,39 @@ describe('CustomNode host badge (#436)', () => {
     const label = badge.querySelector('span')!;
     expect(label).toHaveClass('truncate');
     expect(badge.closest('div')).toHaveClass('overflow-hidden');
+  });
+});
+
+describe('CustomNode collapse interaction guards (#799)', () => {
+  it('refolds an expanded card once a link drag ends with the pointer elsewhere', async () => {
+    render(CustomNode, { props: { data: { label: 'r1', nodeId: 301, collapse: 0 } } });
+    await tick();
+    // The drag ended (store idle) and no mouseleave ever fired on the source
+    // card — the drag-end guard must fold it anyway.
+    flushCollapse();
+    expect(collapseCol(301)).toBe(1);
+  });
+
+  it('keeps a hovered card unfolded when the drag ends over it', async () => {
+    render(CustomNode, { props: { data: { label: 'r2', nodeId: 302, collapse: 0 } } });
+    const card = screen.getByTestId('custom-node-card');
+    await fireEvent.mouseEnter(card);
+    dragLinkStore.start({ source: { kind: 'node-slot', nodeId: 302, port: { side: 'right', offset: 0.5 } } });
+    await tick();
+    dragLinkStore.cancel();
+    await tick();
+    flushCollapse();
+    expect(collapseCol(302)).toBe(0);
+  });
+
+  it('unfolds from keyboard focus and refolds when focus leaves', async () => {
+    render(CustomNode, { props: { data: { label: 'r3', nodeId: 303, collapse: 1 } } });
+    const card = screen.getByTestId('custom-node-card');
+    await fireEvent.focusIn(card);
+    flushCollapse();
+    expect(collapseCol(303)).toBe(0);
+    await fireEvent.focusOut(card);
+    flushCollapse();
+    expect(collapseCol(303)).toBe(1);
   });
 });
