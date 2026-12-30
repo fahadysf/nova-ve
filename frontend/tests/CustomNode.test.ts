@@ -53,8 +53,10 @@ describe('CustomNode', () => {
     const overrideImage = icon.querySelector('img')!;
     expect(overrideImage).toHaveAttribute('src', '/api/list/icons/custom%20node.png');
     await fireEvent.load(overrideImage);
-    expect(overrideImage).toHaveClass('h-6', 'w-6', 'object-contain');
+    // #799: the glyph is sized by the morph (--nv-glyph), not fixed utilities.
+    expect(overrideImage).toHaveClass('object-contain');
     expect(overrideImage).not.toHaveClass('hidden');
+    expect(icon.style.getPropertyValue('--nv-glyph')).not.toBe('');
 
     await fireEvent.error(overrideImage);
     const templateImage = icon.querySelector('img')!;
@@ -62,7 +64,7 @@ describe('CustomNode', () => {
 
     await fireEvent.error(templateImage);
     expect(icon.querySelector('img')).toBeNull();
-    expect(icon.querySelector('svg')).toHaveClass('h-6', 'w-6');
+    expect(icon.querySelector('svg')).not.toBeNull();
   });
 
   it('swaps only the artwork for a theme fallback glyph, keeping card, outline and handles (#421)', async () => {
@@ -78,7 +80,7 @@ describe('CustomNode', () => {
     const icon = card.querySelector('[data-testid="node-icon-container"]')!;
     const glyph = icon.querySelector('svg')!;
     expect(glyph.classList.contains('lucide-waypoints')).toBe(true);
-    expect(glyph).toHaveClass('h-6', 'w-6');
+    expect(glyph).toHaveClass('shrink-0');
     // The image still owns the box until it fails; the glyph is the fallback.
     const image = icon.querySelector('img')!;
     expect(image).toHaveAttribute('src', '/api/list/icons/missing.png');
@@ -106,7 +108,7 @@ describe('CustomNode', () => {
     const [before, after] = screen.getAllByTestId('node-icon-container');
     expect(before.querySelector('svg')!.classList.contains('lucide-server')).toBe(true);
     const icon = after.querySelector('[data-library-icon="cisco-iosxr"]')!;
-    expect(icon).toHaveClass('h-9', 'w-9');
+    expect(icon).toHaveClass('inline-flex');
     expect(after.className).toBe(before.className);
     expect(library.container.querySelector('[data-testid="custom-node-card"]')!.className).toBe(
       classic.container.querySelector('[data-testid="custom-node-card"]')!.className
@@ -143,7 +145,9 @@ describe('CustomNode', () => {
       },
     });
 
-    expect(screen.getByText('edge-router-core-01')).toBeInTheDocument();
+    // The name appears twice by design (#799): the in-card title and the
+    // idle-state label under the folded squircle.
+    expect(screen.getAllByText('edge-router-core-01')).toHaveLength(2);
     expect(screen.queryByText('vyos')).toBeNull();
     expect(screen.queryByText('QEMU')).toBeNull();
     expect(screen.queryByText('running')).toBeNull();
@@ -333,10 +337,13 @@ describe('CustomNode netbird-style card visuals (#254)', () => {
     expect(card).toHaveClass('bg-[var(--card-canvas-bg)]');
     expect(card).not.toHaveClass('border-emerald-500/80');
 
-    // Status is a dot, never text, and never the legacy indicator testid.
-    const dot = screen.getByTestId('node-status-dot');
-    expect(dot).toHaveClass('bg-emerald-400');
+    // #799: status is carried by the icon ring — the in-card dot is gone,
+    // and the idle name rides under the squircle (never the legacy testid).
+    expect(screen.queryByTestId('node-status-dot')).toBeNull();
     expect(screen.queryByTestId('node-status-indicator')).toBeNull();
+    expect(screen.getByTestId('node-icon-container')).toHaveClass(
+      'shadow-[0_0_0_2px_rgb(var(--emerald-400-rgb))]'
+    );
 
     // Secondary line: NIC count + console, no template/type metadata.
     expect(screen.getByText('2 NICs · telnet')).toBeInTheDocument();
@@ -344,11 +351,12 @@ describe('CustomNode netbird-style card visuals (#254)', () => {
     expect(screen.queryByText('qemu')).toBeNull();
   });
 
-  it('renders an amber pulsing dot while transitioning and gray when stopped', () => {
+  it('never renders the in-card status dot, in any lifecycle state (#799)', () => {
     const stopped = render(CustomNode, {
       props: { data: { label: 'n1', status: 0, nodeId: 1, interfaces: [] } },
     });
-    expect(screen.getByTestId('node-status-dot')).toHaveClass('bg-gray-500');
+    expect(screen.queryByTestId('node-status-dot')).toBeNull();
+    expect(screen.getByTestId('node-icon-container')).toHaveClass('shadow-[0_0_0_2px_rgb(var(--gray-500-rgb))]');
     stopped.unmount();
 
     render(CustomNode, {
@@ -356,7 +364,8 @@ describe('CustomNode netbird-style card visuals (#254)', () => {
         data: { label: 'n1', status: 0, transientStatus: 'starting', nodeId: 1, interfaces: [] },
       },
     });
-    expect(screen.getByTestId('node-status-dot')).toHaveClass('bg-amber-300', 'animate-pulse');
+    expect(screen.queryByTestId('node-status-dot')).toBeNull();
+    expect(screen.getByTestId('node-icon-container')).toHaveClass('shadow-[0_0_0_2px_rgb(var(--amber-300-rgb))]');
   });
 });
 

@@ -51,6 +51,7 @@
   import { apiGetBlob, apiRequest, ApiError } from '$lib/api';
   import { anchoredMenu } from '$lib/services/menuPlacement';
   import { resolveNodeIcon } from '$lib/services/nodeIcons';
+  import { COLLAPSE_SIZE, collapseCol, collapseCols, collapseLerp } from '$lib/stores/nodeCollapse';
   import { nodeHostBadgeLabel, primeHostNames, snapshotHostNames } from '$lib/services/cluster';
   import { appearance, type SavedTheme } from '$lib/stores/appearance';
   import ThemeToggle from '$lib/components/ThemeToggle.svelte';
@@ -174,7 +175,7 @@
     nodeName: string;
   };
   type LinkEndpointKey = 'from' | 'to';
-  type ConnectionPointRef = { linkId: string; endpointKey: LinkEndpointKey };
+  type ConnectionPointRef = { linkId: string; endpointKey: LinkEndpointKey; stroke?: string };
   type LabNodeAction = 'start' | 'stop';
   type NodeLifecycleAction = LabNodeAction | 'wipe';
   type ConnectionPointTarget =
@@ -766,8 +767,9 @@
     activeFrameBox = requestedFrameId !== null && frameZoomHigh && frameHasSpace(requestedFrameId)
       ? frameCandidate(requestedFrameId)
       : null;
-    const builtNodes = buildFlowNodes();
-    const builtEdges = buildFlowEdges();
+    const divergentByLinkId = divergentMapByLinkId();
+    const builtNodes = buildFlowNodes(divergentByLinkId);
+    const builtEdges = buildFlowEdges(divergentByLinkId);
     if (focusedId && !builtNodes.some((node) => node.id === focusedId)) {
       focusedId = null;
     }
@@ -926,11 +928,15 @@
   function nodeBox(nodeId: number): NodeBox | null {
     const node = $labState.nodes[String(nodeId)];
     if (!node) return null;
+    // #799: collapsed (or morphing) nodes present their interpolated
+    // squircle box so port placement, spread and edge routing track the
+    // animation frame by frame.
+    const col = collapseCol(nodeId);
     return {
       x: node.left,
       y: node.top,
-      w: nodeCardWidth(node),
-      h: NODE_CARD_HEIGHT,
+      w: collapseLerp(nodeCardWidth(node), col),
+      h: NODE_CARD_HEIGHT + (COLLAPSE_SIZE - NODE_CARD_HEIGHT) * col,
     };
   }
 
@@ -1021,7 +1027,7 @@
     return bestRouteAwarePortPosition(ownBox, peerBox, obstacles);
   }
 
-  function buildConnectionPointPositions(): {
+  function buildConnectionPointPositions(divergentByLinkId: Record<string, LinkReconciliation> = {}): {
     node: Map<number, Record<string, PortPosition>>;
     nodeRefs: Map<number, Record<string, ConnectionPointRef>>;
     network: Map<number, Record<string, PortPosition>>;
@@ -1056,6 +1062,20 @@
     }
 
     for (const link of $labState.links) {
+      // #799: idle port dots fuse into their link line — carry the resolved
+      // edge stroke (link color, or the divergent/orphan overlay color) on
+      // the connection-point ref so Port can paint the dot with it.
+      const orphanImplicit =
+        typeof link.to?.network_id === 'number' &&
+        implicitPairs.has(link.to.network_id) &&
+        (implicitPairs.get(link.to.network_id)?.length ?? 0) !== 2;
+      const linkStroke = divergentByLinkId[link.id]
+        ? 'var(--edge-divergent)'
+        : orphanImplicit
+          ? 'var(--edge-warning)'
+          : link.color && link.color.length > 0
+            ? link.color
+            : 'var(--edge-default)';
       for (const key of ['from', 'to'] as const) {
         const endpoint = link[key];
         const port = endpointPortPosition(link, key, implicitPairs, routeBoxes);
@@ -1067,7 +1087,7 @@
           node.set(endpoint.node_id, perNode);
 
           const refs = nodeRefs.get(endpoint.node_id) ?? {};
-          refs[String(endpoint.interface_index)] = { linkId: link.id, endpointKey: key };
+          refs[String(endpoint.interface_index)] = { linkId: link.id, endpointKey: key, stroke: linkStroke };
           nodeRefs.set(endpoint.node_id, refs);
         } else if (typeof endpoint.network_id === 'number') {
           const perNetwork = network.get(endpoint.network_id) ?? {};
@@ -1224,9 +1244,9 @@
     void handleNodeAction(action, `node${nodeId}`);
   }
 
-  function buildFlowNodes(): Node[] {
+  function buildFlowNodes(divergentByLinkId: Record<string, LinkReconciliation> = {}): Node[] {
     const flowNodes: Node[] = [];
-    const connectionPointPositions = buildConnectionPointPositions();
+    const connectionPointPositions = buildConnectionPointPositions(divergentByLinkId);
 
     for (const node of Object.values($labState.nodes)) {
       flowNodes.push({
@@ -1258,9 +1278,15 @@
           newConnectionPortPosition: connectionPointPositions.nodeOpenSlot.get(node.id) ?? null,
           highlightedInterfaceIndex: highlightedTargetForNode(node.id),
           highlightedNewConnection: highlightedNewConnectionForNode(node.id),
-          interface_naming_scheme: node.interface_naming_scheme ?? null
+          interface_naming_scheme: node.interface_naming_scheme ?? null,
+          // #799 — collapsing presentation: morph progress (0 = expanded
+          // card, 1 = idle squircle) and the expanded width the canvas
+          // geometry uses (nodeCardWidth) so the card's inline size matches
+          // the box the placement math sees.
+          collapse: collapseCol(node.id),
+          cardWidth: nodeCardWidth(node)
         },
-        style: `width: ${nodeCardWidth(node)}px;`
+        style: `width: ${collapseLerp(nodeCardWidth(node), collapseCol(node.id)).toFixed(0)}px;`
       });
     }
 
@@ -1312,21 +1338,21 @@
     return projectNodeIcons(flowNodes);
   }
 
-  function buildFlowEdges(): Edge[] {
+  function divergentMapByLinkId(): Record<string, LinkReconciliation> {
     // Partition the unified reconciliation store into the two visual overlays.
     // When labWsStores is not yet mounted (SSR / pre-mount) both maps are empty
     // and links render with their default styling.
     const recon = labWsStores ? get(labWsStores.linkReconciliation) : {};
-    const entries = Object.values(recon);
-
-    // US-404: declared links with no kernel veth/TAP → keyed by link_id.
     const divergentByLinkId: Record<string, LinkReconciliation> = {};
-    for (const entry of entries) {
+    for (const entry of Object.values(recon)) {
       if (entry.kind === 'divergent' && entry.link_id) {
         divergentByLinkId[entry.link_id] = entry;
       }
     }
+    return divergentByLinkId;
+  }
 
+  function buildFlowEdges(divergentByLinkId: Record<string, LinkReconciliation> = {}): Edge[] {
     // Obstacle-avoiding orthogonal routes (#254/#258): hand every edge the
     // other cards' boxes so the router adds joints and detours around them
     // instead of passing underneath. Hidden implicit bridges stay
@@ -1351,6 +1377,9 @@
   }
 
   $: {
+    // #799: collapse morphs emit once per frame — re-project so node boxes,
+    // port placement and edge obstacles track the animation.
+    void $collapseCols;
     publishFlowState();
   }
 

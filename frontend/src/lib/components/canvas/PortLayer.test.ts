@@ -23,4 +23,40 @@ describe('PortLayer', () => {
 
     expect(screen.queryByTestId('port-mgmt-badge')).toBeNull();
   });
+
+  // #799: the mgmt pill takes no link — it folds away with the rectangle.
+  it('fades the mgmt pill while the node is folded', () => {
+    render(PortLayer, {
+      props: { nodeId: 1, interfaces, reservedMgmtInterfaceIndex: 0, collapse: 1 }
+    });
+
+    expect(screen.getByTestId('port-mgmt-badge').style.opacity).toBe('0');
+  });
+
+  it('keeps the mgmt pill visible on the expanded card', () => {
+    render(PortLayer, {
+      props: { nodeId: 1, interfaces, reservedMgmtInterfaceIndex: 0, collapse: 0 }
+    });
+
+    expect(screen.getByTestId('port-mgmt-badge').style.opacity).toBe('1');
+  });
+
+  // #799: connected ports hand their resolved edge stroke to the port dot.
+  it('threads the connection-point stroke ref to connected ports', () => {
+    render(PortLayer, {
+      props: {
+        nodeId: 1,
+        interfaces,
+        connectedInterfaceIndexes: [0],
+        portRefsByInterfaceIndex: {
+          0: { linkId: 'l1', endpointKey: 'from', stroke: '#ff8800' }
+        },
+        portPositionsByInterfaceIndex: { 0: { side: 'right', offset: 0.5 } },
+        collapse: 1
+      }
+    });
+
+    const dot = screen.getByTestId('port-handle');
+    expect(dot.style.background).toBe('rgb(255, 136, 0)'); // jsdom normalizes
+  });
 });

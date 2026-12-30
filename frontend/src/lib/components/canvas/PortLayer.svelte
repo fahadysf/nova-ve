@@ -7,7 +7,7 @@
   import type { NodeInterface, PortPosition } from '$lib/types';
   import Port from './Port.svelte';
 
-  type NodeConnectionPointRef = { linkId: string; endpointKey: 'from' | 'to' };
+  type NodeConnectionPointRef = { linkId: string; endpointKey: 'from' | 'to'; stroke?: string };
 
   export let nodeId: number;
   export let nodeName: string | undefined = undefined;
@@ -15,6 +15,8 @@
   export let connectedInterfaceIndexes: number[] = [];
   /** Interface index the node's management NIC occupies; links never use it. */
   export let reservedMgmtInterfaceIndex: number | null = null;
+  /** #799 morph progress: 0 = expanded card, 1 = idle icon squircle. */
+  export let collapse = 1;
   export let portPositionsByInterfaceIndex: Record<string, PortPosition> = {};
   export let portRefsByInterfaceIndex: Record<string, NodeConnectionPointRef> = {};
   /** Canvas-computed position for the dotted new-connection slot (#258). */
@@ -80,6 +82,7 @@
         interfaceIndex={entry.interfaceIndex}
         connectionPointRef={portRefsByInterfaceIndex[String(entry.interfaceIndex)]}
         connected={true}
+        {collapse}
         highlighted={highlightedInterfaceIndex === entry.interfaceIndex}
         on:port:mousedown={(e) => handlePortMouseDown(e.detail)}
         on:port:mouseup={(e) => dispatch('port:mouseup', e.detail)}
@@ -100,6 +103,7 @@
         interfaceIndex={firstAvailableEntry.interfaceIndex}
         connected={false}
         newConnectionSlot={true}
+        {collapse}
         highlighted={highlightedNewConnection}
         on:port:mousedown={(e) => handlePortMouseDown(e.detail)}
         on:port:mouseup={(e) => dispatch('port:mouseup', e.detail)}
@@ -112,13 +116,15 @@
     {@const port = resolvedPorts[reservedMgmtEntry.index]}
     <div
       class="pointer-events-none absolute z-10"
-      style={port.side === 'top'
-        ? `top: 0; left: ${(port.offset * 100).toFixed(2)}%; transform: translate(-50%, -50%);`
-        : port.side === 'right'
-          ? `right: 0; top: ${(port.offset * 100).toFixed(2)}%; transform: translate(50%, -50%);`
-          : port.side === 'bottom'
-            ? `bottom: 0; left: ${(port.offset * 100).toFixed(2)}%; transform: translate(-50%, 50%);`
-            : `left: 0; top: ${(port.offset * 100).toFixed(2)}%; transform: translate(-50%, -50%);`}
+      style={`${
+        port.side === 'top'
+          ? `top: 0; left: ${(port.offset * 100).toFixed(2)}%; transform: translate(-50%, -50%);`
+          : port.side === 'right'
+            ? `right: 0; top: ${(port.offset * 100).toFixed(2)}%; transform: translate(50%, -50%);`
+            : port.side === 'bottom'
+              ? `bottom: 0; left: ${(port.offset * 100).toFixed(2)}%; transform: translate(-50%, 50%);`
+              : `left: 0; top: ${(port.offset * 100).toFixed(2)}%; transform: translate(-50%, -50%);`
+      } opacity: ${(1 - Math.min(Math.max(collapse, 0), 1)).toFixed(2)};`}
       data-testid="port-mgmt-badge"
       title={`${reservedMgmtEntry.iface.name} is the management NIC`}
     >

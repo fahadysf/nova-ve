@@ -3,7 +3,7 @@
 
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
-  import { Handle, Position } from '@xyflow/svelte';
+  import { Handle, Position, useUpdateNodeInternals } from '@xyflow/svelte';
   import { Info, Play, Server, Square } from 'lucide-svelte';
   import { consoleIconFor, consoleLabelFor } from '$lib/services/consoleIcons';
   import PortLayer from './PortLayer.svelte';
@@ -12,9 +12,21 @@
   import type { NodeIconColors, NodeIconStyle } from '$lib/icons/library';
   import { infoPanels } from '$lib/stores/infoPanels';
   import { dragLinkStore } from '$lib/stores/dragLink';
+  import {
+    COLLAPSE_REST_RADIUS,
+    COLLAPSE_SIZE,
+    ICON_TILE_SIZE,
+    glyphSize,
+    setCollapseTarget
+  } from '$lib/stores/nodeCollapse';
   import type { NodeInterface, PortPosition } from '$lib/types';
 
-  type NodeConnectionPointRef = { linkId: string; endpointKey: 'from' | 'to' };
+  type NodeConnectionPointRef = {
+    linkId: string;
+    endpointKey: 'from' | 'to';
+    /** Resolved edge stroke for the link — idle port dots fuse into it (#799). */
+    stroke?: string;
+  };
 
   export let data: {
     label: string;
@@ -50,6 +62,10 @@
     newConnectionPortPosition?: PortPosition | null;
     highlightedInterfaceIndex?: number | null;
     highlightedNewConnection?: boolean;
+    /** #799 morph progress: 0 = expanded card, 1 = idle icon squircle. */
+    collapse?: number;
+    /** Expanded card width the canvas geometry uses (nodeCardWidth). */
+    cardWidth?: number;
   };
 
   const dispatch = createEventDispatcher<{
@@ -120,11 +136,10 @@
   $: interfaces = data.interfaces ?? [];
   $: nodeId = data.nodeId ?? 0;
 
-  // #274: run-state outline on the icon container, in addition to the
-  // status dot. Ring colors track the dot palette (amber-300 transient,
-  // emerald-400 running, gray-500 stopped); box-shadow keeps the card's
-  // layout and hit area untouched. #421: the ring reads the palette
-  // variables so it follows the active theme like the dot does.
+  // #274: run-state outline on the icon container. The ring is the only
+  // status signal — the in-card status dot is gone (#799: the squircle's
+  // ring carries the state in both presentations). Colors track the
+  // palette variables so they follow the active theme.
   $: iconStateRing = transitioning
     ? 'shadow-[0_0_0_2px_rgb(var(--amber-300-rgb))]'
     : running
@@ -136,14 +151,101 @@
   $: primaryConsoleIcon = consoleIconFor(data.console);
   $: secondConsoleLabel = secondConsoleValue ? consoleLabelFor(secondConsoleValue) : null;
   $: secondConsoleIcon = secondConsoleValue ? consoleIconFor(secondConsoleValue) : null;
+
+  // --- #799 collapsing presentation ----------------------------------------
+  // col: 0 = expanded card, 1 = idle icon squircle. The canvas publishes the
+  // per-node progress (topology tween) and this component writes the
+  // interpolated geometry onto its DOM per frame, re-marking the node so
+  // Svelte Flow re-measures the handles → edges glide with the fold.
+  $: col = typeof data.collapse === 'number' ? Math.min(Math.max(data.collapse, 0), 1) : 1;
+  $: fullWidth = typeof data.cardWidth === 'number' && data.cardWidth > 0 ? data.cardWidth : 168;
+  $: foldW = Math.round(fullWidth + (COLLAPSE_SIZE - fullWidth) * col);
+  $: foldRadius = 8 + (COLLAPSE_REST_RADIUS - 8) * col;
+  $: cellSize = ICON_TILE_SIZE + (COLLAPSE_SIZE - ICON_TILE_SIZE) * col;
+  $: glyphPx = glyphSize(cellSize);
+  $: idleOpacity = Math.min(1, col * 1.8);
+  $: reveal = Math.max(0, Math.min(1, 1 - col * 1.8));
+  $: folded = col > 0.5;
+  $: linkDragging = ['port_pressed', 'dragging', 'near_target'].includes($dragLinkStore.state);
+
+  let updateNodeInternals: ((id: string | string[]) => void) | null = null;
+  try {
+    updateNodeInternals = useUpdateNodeInternals();
+  } catch {
+    // Outside a Svelte Flow tree (component tests) the store call throws.
+    updateNodeInternals = null;
+  }
+
+  let cardEl: HTMLDivElement | null = null;
+  let iconWrapEl: HTMLDivElement | null = null;
+  let bodyEl: HTMLDivElement | null = null;
+  let buttonsEl: HTMLDivElement | null = null;
+  let infoEl: HTMLButtonElement | null = null;
+  let idleNameEl: HTMLDivElement | null = null;
+
+  function unfoldOnHover(): void {
+    if (transitioning) return;
+    if ($dragLinkStore.state !== 'idle' && $dragLinkStore.state !== 'confirming') return;
+    if (typeof nodeId === 'number' && nodeId > 0) setCollapseTarget(nodeId, 0, 320);
+  }
+
+  function foldOnLeave(): void {
+    if ($dragLinkStore.state === 'port_pressed' || $dragLinkStore.state === 'dragging' || $dragLinkStore.state === 'near_target') {
+      return;
+    }
+    if (typeof nodeId === 'number' && nodeId > 0) setCollapseTarget(nodeId, 1, 280);
+  }
+
+  // Per-frame morph application: interpolated geometry + reveal opacities,
+  // then re-mark the node so Flow re-measures handles and edges glide.
+  // The gate tracks every input that changes the output — a rename changes
+  // fullWidth at constant col, and that must still reapply (and re-measure).
+  let appliedCol = -1;
+  let appliedFullWidth = -1;
+  $: if (cardEl && (Math.abs(col - appliedCol) > 0.0001 || fullWidth !== appliedFullWidth)) {
+    appliedCol = col;
+    appliedFullWidth = fullWidth;
+    cardEl.style.width = `${foldW}px`;
+    cardEl.style.height = `${COLLAPSE_SIZE}px`;
+    cardEl.style.borderRadius = `${foldRadius.toFixed(2)}px`;
+    cardEl.classList.toggle('is-folded', folded);
+    if (iconWrapEl) {
+      const inset = (14 * (1 - col)).toFixed(2);
+      iconWrapEl.style.left = `${inset}px`;
+      iconWrapEl.style.top = `${inset}px`;
+      iconWrapEl.style.width = `${cellSize.toFixed(2)}px`;
+      iconWrapEl.style.height = `${cellSize.toFixed(2)}px`;
+      iconWrapEl.style.borderRadius = `${foldRadius.toFixed(2)}px`;
+      iconWrapEl.style.setProperty('--nv-glyph', `${glyphPx.toFixed(2)}px`);
+    }
+    if (bodyEl) {
+      bodyEl.style.opacity = reveal.toFixed(2);
+      bodyEl.style.pointerEvents = reveal > 0.5 ? '' : 'none';
+    }
+    if (buttonsEl) {
+      buttonsEl.style.opacity = reveal.toFixed(2);
+      buttonsEl.style.pointerEvents = reveal > 0.5 ? '' : 'none';
+    }
+    if (infoEl) {
+      infoEl.style.opacity = reveal.toFixed(2);
+      infoEl.style.pointerEvents = reveal > 0.5 ? '' : 'none';
+    }
+    if (idleNameEl) idleNameEl.style.opacity = idleOpacity.toFixed(2);
+    updateNodeInternals?.(`node${nodeId}`);
+  }
 </script>
 
-<!-- svelte-ignore a11y_no_static_element_interactions -->
+<!-- svelte-ignore a11y_no_static_element_interactions, a11y_mouse_events_have_key_events -->
 <div
-  class="nb-card group relative min-w-[10.5rem] rounded-lg border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] px-3.5 py-2 transition-colors hover:border-[var(--card-canvas-border-hover)] hover:bg-[var(--card-canvas-bg-hover)]"
+  bind:this={cardEl}
+  class="nb-card group relative rounded-lg border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] pt-2 pb-2 pr-3.5 transition-colors hover:border-[var(--card-canvas-border-hover)] hover:bg-[var(--card-canvas-bg-hover)]"
+  class:is-folded={folded}
+  style="height: {COLLAPSE_SIZE}px"
   data-testid="custom-node-card"
-  data-link-dragging={['port_pressed', 'dragging', 'near_target'].includes($dragLinkStore.state)}
+  data-link-dragging={linkDragging}
   on:dblclick={handleCardDblClick}
+  on:mouseenter={unfoldOnHover}
+  on:mouseleave={foldOnLeave}
 >
   <Handle
     type="source"
@@ -157,46 +259,43 @@
     id="default"
     class="!h-1 !w-1 !border-0 !bg-transparent !opacity-0 !pointer-events-none"
   />
-  <div class="flex items-center gap-2.5 py-1.5">
-    <div
-      data-testid="node-icon-container"
-      class={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-[var(--card-canvas-icon-bg)] text-[var(--card-canvas-sub-fg)] transition-colors group-hover:bg-[var(--card-canvas-icon-bg-hover)] group-hover:text-[var(--card-canvas-name-fg)] ${iconStateRing}`}
-    >
-      {#if iconSource}
-        {#key iconSource}
-          <img
-            src={iconSource}
-            alt=""
-            draggable="false"
-            class="h-6 w-6 select-none object-contain"
-            class:hidden={loadedIconSource !== iconSource}
-            on:load={() => (loadedIconSource = iconSource)}
-            on:error={onIconError}
-          />
-        {/key}
-      {/if}
-      {#if !iconSource || loadedIconSource !== iconSource}
-        <NodeGlyphIcon
-          glyph={fallbackGlyph}
-          class="h-6 w-6"
-          libraryClass="h-9 w-9"
-          iconStyle={data.iconStyle}
-          iconColors={data.iconColors}
+
+  <!-- Icon cell: absolute so the morph can grow it into the resting
+       squircle; the glyph scales in proportion with the cell. -->
+  <div
+    bind:this={iconWrapEl}
+    data-testid="node-icon-container"
+    class={`nb-icon-wrap absolute flex items-center justify-center overflow-hidden bg-[var(--card-canvas-icon-bg)] text-[var(--card-canvas-sub-fg)] transition-colors group-hover:bg-[var(--card-canvas-icon-bg-hover)] group-hover:text-[var(--card-canvas-name-fg)] ${iconStateRing}`}
+  >
+    {#if iconSource}
+      {#key iconSource}
+        <img
+          src={iconSource}
+          alt=""
+          draggable="false"
+          class="select-none object-contain"
+          class:hidden={loadedIconSource !== iconSource}
+          on:load={() => (loadedIconSource = iconSource)}
+          on:error={onIconError}
         />
-      {/if}
-    </div>
-    <div class="flex min-w-0 flex-col justify-center leading-tight">
-      <div class="flex items-center gap-1.5" title={data.label}>
-        <span
-          data-testid="node-status-dot"
-          class={`h-2 w-2 shrink-0 rounded-full transition-colors ${
-            transitioning
-              ? 'animate-pulse bg-amber-300'
-              : running
-                ? 'bg-emerald-400'
-                : 'bg-gray-500'
-          }`}
-        ></span>
+      {/key}
+    {/if}
+    {#if !iconSource || loadedIconSource !== iconSource}
+      <NodeGlyphIcon
+        glyph={fallbackGlyph}
+        class="shrink-0"
+        libraryClass="shrink-0"
+        iconStyle={data.iconStyle}
+        iconColors={data.iconColors}
+      />
+    {/if}
+  </div>
+
+  <!-- In-card title block: hidden while folded (the idle name under the
+       squircle takes over). No status dot — the icon ring is the signal. -->
+  <div bind:this={bodyEl} class="nb-body ml-[68px] min-h-[56px] overflow-hidden rounded-lg">
+    <div class="flex min-w-0 flex-col justify-end pt-1.5 pb-[6px] min-h-[56px] leading-tight">
+      <div class="flex items-center" title={data.label}>
         <span class="truncate text-[13px] font-normal text-[var(--card-canvas-name-fg)]">
           {data.label}
         </span>
@@ -225,6 +324,7 @@
     {nodeId}
     nodeName={data.label}
     {interfaces}
+    collapse={col}
     connectedInterfaceIndexes={data.connectedInterfaceIndexes ?? []}
     reservedMgmtInterfaceIndex={data.reservedMgmtInterfaceIndex ?? null}
     portPositionsByInterfaceIndex={data.portPositionsByInterfaceIndex ?? {}}
@@ -238,8 +338,13 @@
     on:port:mouseleave={(e) => dispatch('port:mouseleave', e.detail)}
   />
 
+  <!-- Idle-state name: sits just under the squircle with no border; its
+       background is the canvas color — invisible, but opaque so links
+       passing underneath are masked (z-order above the port markers). -->
+  <div bind:this={idleNameEl} class="nv-idle-name" aria-hidden="true">{data.label}</div>
+
   {#if canOpenConsole || data.onLifecycleAction}
-    <div class="absolute right-1 top-1 flex items-center gap-1">
+    <div bind:this={buttonsEl} class="absolute right-1 top-1 flex items-center gap-1">
       {#if canOpenConsole}
         <div class="node-console-shortcuts flex items-center gap-1 transition-opacity duration-75">
           <button
@@ -303,6 +408,7 @@
   {/if}
 
   <button
+    bind:this={infoEl}
     type="button"
     class="nodrag absolute bottom-1 right-1 inline-flex h-3 w-3 items-center justify-center rounded-full border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg-hover)] text-[var(--card-canvas-sub-fg)] transition-colors hover:border-[var(--card-canvas-border-hover)] hover:text-[var(--card-canvas-name-fg)]"
     aria-label="Open node info panel"
@@ -317,6 +423,50 @@
 </div>
 
 <style>
+  /* Icon cell (#799): absolute so the morph can grow it into the resting
+     squircle; the glyph scales in proportion with the cell (--nv-glyph is
+     written per frame by the morph). */
+  .nb-icon-wrap {
+    position: absolute;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+  .nb-icon-wrap :global(svg),
+  .nb-icon-wrap :global(img) {
+    width: var(--nv-glyph, 24px);
+    height: var(--nv-glyph, 24px);
+    object-fit: contain;
+  }
+
+  /* In-card title block: sits at the card's left margin (clearing the icon
+     cell); hidden while folded via the morph's inline reveal opacity. */
+  .nb-body {
+    margin-left: 68px; /* 14px card pad + 44px icon + 10px gap */
+    min-height: 56px;
+    overflow: hidden;
+    border-radius: 8px;
+  }
+
+  /* Idle-state name (#799): no border, canvas-colored band — invisible, but
+     opaque so links passing underneath are masked. Above the port markers
+     so a bottom pill's badge group never fights the text. */
+  .nv-idle-name {
+    position: absolute;
+    top: calc(100% + 5px);
+    left: 50%;
+    transform: translateX(-50%);
+    white-space: nowrap;
+    font-size: 13px;
+    color: var(--card-canvas-name-fg);
+    background: var(--bg-app);
+    padding: 2px 8px;
+    border-radius: 4px;
+    pointer-events: none;
+    z-index: 11;
+  }
+
   /* Keep the connection points mounted: Svelte Flow measures these anchors. */
   @media (hover: hover) and (pointer: fine) {
     .nb-card:not(:hover):not(:focus-within) .node-lifecycle:not(.node-lifecycle-pending) {
@@ -329,6 +479,12 @@
       opacity: 0;
     }
     :global(.svelte-flow__node:focus-within) .nb-card :global(.port-affordance) {
+      opacity: 1;
+    }
+    /* Folded nodes always show their connection points and markers — the
+       squircle's whole point is ports + status at a glance (#799). The
+       higher-specificity folded rule overrides the hover reveal above. */
+    .nb-card.is-folded :global(.port-affordance) {
       opacity: 1;
     }
   }

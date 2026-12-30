@@ -2533,8 +2533,10 @@ describe('TopologyCanvas console shortcut projection and double-click isolation'
 
     const flowNode1 = nodes.find((entry) => entry.id === 'node1');
     const flowNode2 = nodes.find((entry) => entry.id === 'node2');
-    expect(flowNode1?.style).toBe('width: 152px;');
-    expect(flowNode2?.style).toBe('width: 152px;');
+    // #799: nodes rest folded — the projected width is the collapsed
+    // squircle (72px) regardless of the expanded card width.
+    expect(flowNode1?.style).toBe('width: 72px;');
+    expect(flowNode2?.style).toBe('width: 72px;');
     expect(flowNode1?.data?.secondConsole).toBeNull();
     expect(flowNode2?.data?.secondConsole).toBe('vnc');
     expect(flowNode1?.data?.hasOnOpenConsole).toBe(true);
