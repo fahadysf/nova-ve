@@ -69,7 +69,13 @@ describe('CustomNode', () => {
   });
 
   it('swaps only the artwork for a theme fallback glyph, keeping card, outline and handles (#421)', async () => {
-    const node = { label: 'sw1', nodeId: 7, type: 'iol', interfaces: [{ index: 0, name: 'eth0', network_id: 9 }] };
+    // A port renders only when a LINK references the interface — network_id
+    // alone is not wiring, so connectivity comes from connectedInterfaceIndexes.
+    const node = {
+      label: 'sw1', nodeId: 7, type: 'iol',
+      interfaces: [{ index: 0, name: 'eth0', network_id: 9 }],
+      connectedInterfaceIndexes: [0],
+    };
     const before = render(CustomNode, { props: { data: { ...node } } });
     const reference = before.container.querySelector('[data-testid="custom-node-card"]')!;
     expect(reference.querySelector('[data-testid="node-icon-container"] svg')!.classList.contains('lucide-router')).toBe(true);

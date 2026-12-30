@@ -29,12 +29,11 @@ export function expandedNetworkFrameBox(network: NetworkData, rowCount: number):
 }
 
 export function connectedInterfaceIndexesForNode(node: NodeData, links: readonly Link[]): number[] {
+  // A port is connected only when a real LINK endpoint references it — a
+  // bare `network_id` on the interface is not wiring (legacy data and
+  // template presets can carry stale assignments); showing such a port with
+  // its label would present an unused port as connected.
   const indexes = new Set<number>();
-  for (const [index, iface] of node.interfaces.entries()) {
-    if ((iface.network_id ?? 0) > 0) {
-      indexes.add(iface.index ?? index);
-    }
-  }
   for (const link of links) {
     for (const endpoint of [link.from, link.to]) {
       if (endpoint?.node_id === node.id && typeof endpoint.interface_index === 'number') {

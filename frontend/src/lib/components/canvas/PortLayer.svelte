@@ -49,7 +49,11 @@
     iface,
     index,
     interfaceIndex: iface.index ?? index,
-    connected: connectedSet.has(iface.index ?? index) || (iface.network_id ?? 0) > 0,
+    // Connected = a real LINK endpoint references this interface (the
+    // connectedInterfaceIndexes prop derives from the lab's link records).
+    // A bare interface network_id is not wiring — such ports stay hidden
+    // until connected, so unused ports can never render with labels.
+    connected: connectedSet.has(iface.index ?? index),
   }));
   $: visibleInterfaceEntries = entries.filter((entry) => entry.connected);
   $: firstAvailableEntry =
