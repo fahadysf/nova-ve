@@ -91,7 +91,7 @@
     type LayoutDebouncer,
   } from '$lib/services/labApi';
   import {
-    bestRouteAwarePortPosition,
+    createPortPositionMemo,
     nudgeAwayFromPorts,
     placeInterfaces,
     separatePortPositions,
@@ -762,6 +762,7 @@
       projectionDeferred = true;
       return;
     }
+    retainStableBoxes($labState, lastProjectedLab);
     if (requestedFrameId !== null && frameRows(requestedFrameId).length === 0) requestedFrameId = null;
     // Compute the expanded obstacle once per projection, not once per edge.
     activeFrameBox = requestedFrameId !== null && frameZoomHigh && frameHasSpace(requestedFrameId)
@@ -954,6 +955,23 @@
     return frozen;
   }
 
+  function retainStableBoxes(current: LabEditorState, previous: LabEditorState | undefined): void {
+    if (!previous || previous.labId !== current.labId) {
+      stableBoxes.clear();
+      return;
+    }
+    if (previous.nodes !== current.nodes) {
+      for (const id of Object.keys(previous.nodes)) {
+        if (!current.nodes[id]) stableBoxes.delete(`node:${id}`);
+      }
+    }
+    if (previous.networks !== current.networks) {
+      for (const id of Object.keys(previous.networks)) {
+        if (!current.networks[id]) stableBoxes.delete(`network:${id}`);
+      }
+    }
+  }
+
   // #801: flow entry identity stabilization — see services/flowIdentity.ts.
   // Without it, each of the ~19 tween frames rebuilt every node/edge object,
   // forcing Svelte Flow to re-diff and LinkEdge to re-route the WHOLE canvas
@@ -1037,11 +1055,35 @@
     return otherEndpoint ?? null;
   }
 
+  const memoPortPositions = createPortPositionMemo();
+
+  function endpointFlowId(endpoint: Link['from'] | Link['to'] | null | undefined): string | null {
+    if (typeof endpoint?.node_id === 'number') return `node${endpoint.node_id}`;
+    if (typeof endpoint?.network_id === 'number') return `network${endpoint.network_id}`;
+    return null;
+  }
+
+  let countedLinks: Link[] | undefined;
+  let countsByNetwork = new Map<number, number>();
+
+  function networkLinkCounts(links: Link[]): ReadonlyMap<number, number> {
+    if (links === countedLinks) return countsByNetwork;
+    countedLinks = links;
+    countsByNetwork = new Map();
+    for (const link of links) {
+      const networkId = link?.to?.network_id;
+      if (link?.id && typeof networkId === 'number') {
+        countsByNetwork.set(networkId, (countsByNetwork.get(networkId) ?? 0) + 1);
+      }
+    }
+    return countsByNetwork;
+  }
+
   function endpointPortPosition(
     link: Link,
     key: LinkEndpointKey,
     implicitPairs: Map<number, Link[]>,
-    routeBoxes: ReadonlyMap<string, NodeBox>
+    portPosition: ReturnType<typeof memoPortPositions>
   ): PortPosition | null {
     // Fully automatic (#258): the side faces the peer and the offset projects
     // toward the peer center — relocated to an unconstricted side when an
@@ -1054,18 +1096,7 @@
     const peerBox = endpointBox(peerEndpoint);
     if (!ownBox || !peerBox) return null;
 
-    const flowId = (endpoint: Link['from'] | Link['to'] | null | undefined): string | null => {
-      if (typeof endpoint?.node_id === 'number') return `node${endpoint.node_id}`;
-      if (typeof endpoint?.network_id === 'number') return `network${endpoint.network_id}`;
-      return null;
-    };
-    const ownId = flowId(ownEndpoint);
-    const peerId = flowId(peerEndpoint);
-    const obstacles = [...routeBoxes.entries()]
-      .filter(([flowKey]) => flowKey !== ownId && flowKey !== peerId)
-      .map(([, box]) => box);
-
-    return bestRouteAwarePortPosition(ownBox, peerBox, obstacles);
+    return portPosition(link, key, endpointFlowId(ownEndpoint), ownBox, endpointFlowId(peerEndpoint), peerBox);
   }
 
   function buildConnectionPointPositions(divergentByLinkId: Record<string, LinkReconciliation> = {}): {
@@ -1087,6 +1118,7 @@
     // Card boxes (visible ones only) so port placement can tell when the
     // gap-facing side's exit is boxed in by an unrelated card (#258).
     const routeBoxes = new Map<string, NodeBox>();
+    const linkCounts = networkLinkCounts($labState.links);
     for (const nodeRecord of Object.values($labState.nodes)) {
       const box = nodeBox(nodeRecord.id);
       if (box) routeBoxes.set(`node${nodeRecord.id}`, box);
@@ -1094,14 +1126,13 @@
     for (const networkRecord of Object.values($labState.networks)) {
       const box = networkBox(networkRecord.id);
       if (!box) continue;
-      const networkLinkCount = $labState.links.filter(
-        (link) => link?.id && link.to?.network_id === networkRecord.id
-      ).length;
+      const networkLinkCount = linkCounts.get(networkRecord.id) ?? 0;
       const forceVisible = networkRecord.implicit === true && networkLinkCount !== 2;
       if (!networkRecord.visibility && !forceVisible) continue;
       routeBoxes.set(`network${networkRecord.id}`, box);
     }
 
+    const portPosition = memoPortPositions(routeBoxes);
     for (const link of $labState.links) {
       // #799: idle port dots fuse into their link line — carry the resolved
       // edge stroke (link color, or the divergent/orphan overlay color) on
@@ -1119,7 +1150,7 @@
             : 'var(--edge-default)';
       for (const key of ['from', 'to'] as const) {
         const endpoint = link[key];
-        const port = endpointPortPosition(link, key, implicitPairs, routeBoxes);
+        const port = endpointPortPosition(link, key, implicitPairs, portPosition);
         if (!endpoint || !port) continue;
 
         if (typeof endpoint.node_id === 'number' && typeof endpoint.interface_index === 'number') {
@@ -1178,9 +1209,7 @@
     for (const networkRecord of Object.values($labState.networks)) {
       const box = networkBox(networkRecord.id);
       if (!box) continue;
-      const linkCount = $labState.links.filter(
-        (link) => link?.id && link.to?.network_id === networkRecord.id
-      ).length;
+      const linkCount = linkCounts.get(networkRecord.id) ?? 0;
       const openSlot = slotPosition(linkCount, linkCount + 1);
       networkOpenSlot.set(
         networkRecord.id,
@@ -1379,17 +1408,24 @@
     return projectNodeIcons(flowNodes);
   }
 
+  const emptyReconciliation: Record<string, LinkReconciliation> = {};
+  let lastReconciliation = emptyReconciliation;
+  let cachedDivergence = emptyReconciliation;
+
   function divergentMapByLinkId(): Record<string, LinkReconciliation> {
     // Partition the unified reconciliation store into the two visual overlays.
     // When labWsStores is not yet mounted (SSR / pre-mount) both maps are empty
     // and links render with their default styling.
-    const recon = labWsStores ? get(labWsStores.linkReconciliation) : {};
+    const recon = labWsStores ? get(labWsStores.linkReconciliation) : emptyReconciliation;
+    if (recon === lastReconciliation) return cachedDivergence;
     const divergentByLinkId: Record<string, LinkReconciliation> = {};
     for (const entry of Object.values(recon)) {
       if (entry.kind === 'divergent' && entry.link_id) {
         divergentByLinkId[entry.link_id] = entry;
       }
     }
+    lastReconciliation = recon;
+    cachedDivergence = divergentByLinkId;
     return divergentByLinkId;
   }
 
@@ -1399,13 +1435,12 @@
     // instead of passing underneath. Hidden implicit bridges stay
     // non-obstacles — nothing is drawn there to avoid.
     const routeObstacles = new Map<string, Obstacle>();
+    const linkCounts = networkLinkCounts($labState.links);
     for (const node of Object.values($labState.nodes)) {
       routeObstacles.set(`node${node.id}`, nodeBox(node.id)!);
     }
     for (const network of Object.values($labState.networks)) {
-      const networkLinkCount = $labState.links.filter(
-        (link) => link?.id && link.to?.network_id === network.id
-      ).length;
+      const networkLinkCount = linkCounts.get(network.id) ?? 0;
       const forceVisible = network.implicit === true && networkLinkCount !== 2;
       if (!network.visibility && !forceVisible) continue;
       routeObstacles.set(`network${network.id}`, networkBox(network.id)!);
