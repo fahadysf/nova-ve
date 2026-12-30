@@ -6,14 +6,10 @@
   import { onMount } from 'svelte';
   import { writable, get } from 'svelte/store';
   import {
-    Map as MapIcon,
-    Minus,
     SlidersHorizontal,
   } from 'lucide-svelte';
   import {
     Background,
-    MiniMap,
-    Panel,
     SvelteFlow,
     useSvelteFlow,
     type Edge,
@@ -43,6 +39,7 @@
   } from '$lib/components/canvas/CanvasWorkspacePanels.svelte';
   import CustomNode from '$lib/components/canvas/CustomNode.svelte';
   import NodeConfigModal from '$lib/components/canvas/NodeConfigModal.svelte';
+  import CanvasMinimap from '$lib/components/canvas/CanvasMinimap.svelte';
   import CanvasNodeDialogs from '$lib/components/canvas/CanvasNodeDialogs.svelte';
   import NetworkNode from '$lib/components/canvas/NetworkNode.svelte';
   import LinkEdge from '$lib/components/canvas/LinkEdge.svelte';
@@ -83,6 +80,7 @@
   import {
     cancelCanvasLinkDrag, createCanvasHoverFocus, moveCanvasLinkDrag, releaseCanvasLinkDrag,
   } from '$lib/services/canvasInteraction';
+  import { createCanvasNodeMutations } from '$lib/services/canvasNodeMutations';
   import { createCanvasLinkMutations, type CanvasLinkConfirmationDetail } from '$lib/services/canvasLinkMutations';
   import {
     createCanvasLabActions, isEligibleForLabAction, type LabNodeAction,
@@ -104,7 +102,6 @@
     NetworkCreateConfig,
     NetworkData,
     NetworkType,
-    NodeBatchCreateResult,
     NodeCatalog,
     NodeData,
     TemplateCapabilities,
@@ -409,14 +406,6 @@
   })();
   /** Networks whose right-click DHCP change is in flight (#325). */
   let dhcpPending: Record<number, boolean> = {};
-
-  // #421: minimap node colors read the palette tokens (Dark values are the
-  // historical literals); MinimapNode applies them as an inline `fill`.
-  const nodeColor = (node: Node) => {
-    if (node.type === 'network') return 'var(--status-network-dot)';
-    if (node.data?.status === 2) return 'var(--status-running-dot)';
-    return 'rgb(var(--gray-600-rgb))';
-  };
 
   function deepClone<T>(value: T): T {
     return JSON.parse(JSON.stringify(value)) as T;
@@ -1261,113 +1250,42 @@
     return false;
   }
 
-  async function confirmNodeDelete() {
-    if (!nodeDeleteConfirm || nodeDeleteConfirm.length === 0 || nodeDeleteBusy) return;
-    const targets = [...nodeDeleteConfirm];
-    nodeDeleteBusy = true;
-    const deletedIds: number[] = [];
-    const failedTargets: Array<{ id: number; name: string }> = [];
-    let staleRevision = false;
-    const isActiveLab = () => !canvasDestroyed && (!$labState.labId || $labState.labId === labId);
-    try {
-      for (const target of targets) {
-        if (!isActiveLab()) {
-          staleRevision = true;
-          break;
-        }
-        try {
-          const response = await apiRequest(`/labs/${labId}/nodes/${target.id}`, {
-            method: 'DELETE'
-          });
-          if (!adoptRevision(response)) {
-            staleRevision = true;
-            break;
-          }
-          deletedIds.push(target.id);
-        } catch {
-          failedTargets.push(target);
-        }
-      }
-
-      if (deletedIds.length > 0 && isActiveLab()) {
-        const deletedSet = new Set(deletedIds);
-        const deletedNodeRefs = new Set(deletedIds.map((id) => `node${id}`));
-        const nextNodes = { ...$labState.nodes };
-        for (const nodeId of deletedIds) {
-          delete nextNodes[String(nodeId)];
-        }
-        labState.setNodes(nextNodes);
-        labState.setTopology(
-          $labState.topology.filter(
-            (link) => !deletedNodeRefs.has(link.source) && !deletedNodeRefs.has(link.destination)
-          )
-        );
-        labState.setLinks(
-          $labState.links.filter(
-            (link) =>
-              (link.from?.node_id == null || !deletedSet.has(link.from.node_id)) &&
-              (link.to?.node_id == null || !deletedSet.has(link.to.node_id))
-          )
-        );
-        recalculateNetworks();
-        publishFlowState();
-        for (const nodeId of deletedIds) {
-          dispatchCanvasChange('node-delete', { nodeId });
-        }
-      }
-
-      if (staleRevision || failedTargets.length === 0) {
-        nodeDeleteConfirm = null;
-      } else {
-        nodeDeleteConfirm = failedTargets;
-      }
-    } finally {
-      nodeDeleteBusy = false;
-    }
-  }
-
-  async function confirmNodeWipe() {
-    if (!nodeWipeConfirm || nodeWipeBusy) return;
-    const target = nodeWipeConfirm;
-    const node = $labState.nodes[String(target.id)];
-    if (!node) {
-      nodeWipeConfirm = null;
-      return;
-    }
-    nodeWipeBusy = true;
-    try {
-      const settled = await runNodeLifecycle('wipe', node);
-      // Only close on a settled wipe; otherwise keep the dialog so the user
-      // can retry or cancel (mirrors the delete dialog's failed targets).
-      if (settled) nodeWipeConfirm = null;
-    } catch {
-      // apiRequest already surfaced the error; keep the dialog so the user
-      // can retry the wipe or cancel.
-    } finally {
-      nodeWipeBusy = false;
-    }
-  }
-
-  async function confirmNodePurge() {
-    if (!nodePurgeConfirm || nodePurgeBusy) return;
-    const target = nodePurgeConfirm;
-    const actionLabId = labId;
-    nodePurgeBusy = true;
-    try {
-      const response = await apiRequest(
-        `/labs/${actionLabId}/nodes/${target.id}/config-backups/purge`,
-        { method: 'POST' }
-      );
-      if (!canvasDestroyed && labId === actionLabId) {
-        toastStore.push(response.message || 'Configuration backups purged.', 'success');
-      }
-      nodePurgeConfirm = null;
-    } catch {
-      // apiRequest already surfaced the error; keep the dialog so the user can retry or cancel.
-    } finally {
-      nodePurgeBusy = false;
-    }
-  }
+  const {
+    confirmNodeDelete, confirmNodeWipe, confirmNodePurge, handleConfigRestored,
+    handleNvramRestored, handleNvramCaptured, handleNodeModalSubmit,
+  } = createCanvasNodeMutations({
+    readState: () => $labState,
+    getLabId: () => labId,
+    isCanvasDestroyed: () => canvasDestroyed,
+    adoptRevision,
+    recalculateNetworks,
+    publishFlowState,
+    dispatchCanvasChange,
+    runNodeLifecycle,
+    deleteDialog: {
+      read: () => ({ target: nodeDeleteConfirm, busy: nodeDeleteBusy }),
+      setTarget: (target) => { nodeDeleteConfirm = target; },
+      setBusy: (busy) => { nodeDeleteBusy = busy; },
+    },
+    wipeDialog: {
+      read: () => ({ target: nodeWipeConfirm, busy: nodeWipeBusy }),
+      setTarget: (target) => { nodeWipeConfirm = target; },
+      setBusy: (busy) => { nodeWipeBusy = busy; },
+    },
+    purgeDialog: {
+      read: () => ({ target: nodePurgeConfirm, busy: nodePurgeBusy }),
+      setTarget: (target) => { nodePurgeConfirm = target; },
+      setBusy: (busy) => { nodePurgeBusy = busy; },
+    },
+    nodeModal: {
+      getAnchor: () => nodeCreateAnchor,
+      setSubmitting: (submitting) => { nodeModalSubmitting = submitting; },
+      close: () => {
+        nodeModalOpen = false;
+        nodeModalNode = null;
+      },
+    },
+  });
 
   function handleEditNode(targetId: string) {
     openEditNodeModal(targetId);
@@ -1376,58 +1294,6 @@
   // #767 — a reviewed config restore rewrote the node's stopped disk behind
   // the dialog. Re-read the node so the canvas adopts the server's current
   // runtime/disk-derived state instead of keeping pre-restore data.
-  async function handleConfigRestored(event: CustomEvent<{ nodeId: number; outcome: string }>) {
-    const { nodeId, outcome } = event.detail;
-    try {
-      const response = await apiRequest<NodeData>(`/labs/${labId}/nodes/${nodeId}`, {
-        suppressToast: true
-      });
-      if (canvasDestroyed || !response.data) return;
-      labState.upsertNode(response.data.id, response.data);
-      publishFlowState();
-      dispatchCanvasChange('config-restore', { nodeId, node: deepClone(response.data) });
-      toastStore.push(`Configuration restore ${outcome} on node ${nodeId}.`, 'success');
-    } catch {
-      // Best-effort refresh; the next lab load reconciles the node's state.
-    }
-  }
-
-  // #796 — selecting an NVRAM recovery point moved the node's active NVRAM
-  // pointer behind the dialog. Re-read the node exactly like a config restore
-  // so the canvas adopts the server's current runtime-derived state.
-  async function handleNvramRestored(event: CustomEvent<{ nodeId: number; outcome: string }>) {
-    const { nodeId, outcome } = event.detail;
-    try {
-      const response = await apiRequest<NodeData>(`/labs/${labId}/nodes/${nodeId}`, {
-        suppressToast: true
-      });
-      if (canvasDestroyed || !response.data) return;
-      labState.upsertNode(response.data.id, response.data);
-      publishFlowState();
-      dispatchCanvasChange('nvram-restore', { nodeId, node: deepClone(response.data) });
-      toastStore.push(`NVRAM recovery point ${outcome} on node ${nodeId}.`, 'success');
-    } catch {
-      // Best-effort refresh; the next lab load reconciles the node's state.
-    }
-  }
-
-  // #796 — a captured NVRAM recovery point can reconcile the node's runtime
-  // record; adopt the server's re-read node exactly like a restore.
-  async function handleNvramCaptured(event: CustomEvent<{ nodeId: number; name: string }>) {
-    const { nodeId } = event.detail;
-    try {
-      const response = await apiRequest<NodeData>(`/labs/${labId}/nodes/${nodeId}`, {
-        suppressToast: true
-      });
-      if (canvasDestroyed || !response.data) return;
-      labState.upsertNode(response.data.id, response.data);
-      publishFlowState();
-      dispatchCanvasChange('nvram-capture', { nodeId, node: deepClone(response.data) });
-    } catch {
-      // Best-effort refresh; the next lab load reconciles the node's state.
-    }
-  }
-
   function handleNetworkInfo(targetId: string) {
     closeMenu();
     const decoded = decodeId(targetId);
@@ -1801,125 +1667,6 @@
     layoutDebouncer.flushKeepalive();
   }
 
-  async function handleNodeModalSubmit(
-    event: CustomEvent<
-      | {
-          mode: 'create';
-          payload: {
-            type: NodeData['type'];
-            template: string;
-            image: string;
-            name_prefix: string;
-            count: number;
-            placement: 'grid' | 'row';
-            icon: string;
-            cpu: number;
-            ram: number;
-            ethernet: number;
-            console: NodeData['console'];
-            second_console: NonNullable<NodeData['secondConsole']> | null;
-            delay: number;
-            extras: Record<string, unknown>;
-            /** #436 — null = Automatic; undefined = omit (legacy local). */
-            placement_host_id?: string | null;
-          };
-        }
-      | {
-          mode: 'create-paired';
-          payload: {
-            template_key: string;
-            name_overrides: Record<string, string>;
-          };
-        }
-      | {
-          mode: 'edit';
-          nodeId: number;
-          payload: {
-            name: string;
-            icon: string;
-            interface_naming_scheme: string | null;
-            image?: string;
-            cpu?: number;
-            ram?: number;
-            ethernet?: number;
-            console?: NodeData['console'];
-            second_console?: NonNullable<NodeData['secondConsole']> | null;
-            delay?: number;
-            extras?: Record<string, unknown>;
-            /** #436 — null = Automatic; undefined = omit (legacy local). */
-            placement_host_id?: string | null;
-          };
-        }
-    >
-  ) {
-    nodeModalSubmitting = true;
-    try {
-      if (event.detail.mode === 'create') {
-        const response = await apiRequest<NodeBatchCreateResult>(`/labs/${labId}/nodes/batch`, {
-          method: 'POST',
-          body: {
-            ...event.detail.payload,
-            left: Math.round(nodeCreateAnchor.x),
-            top: Math.round(nodeCreateAnchor.y),
-          }
-        });
-        if (!adoptRevision(response)) {
-          nodeModalOpen = false;
-          nodeModalNode = null;
-          return;
-        }
-        const nextNodes = { ...$labState.nodes };
-        for (const node of response.data.nodes) {
-          nextNodes[String(node.id)] = node;
-        }
-        labState.setNodes(nextNodes);
-        publishFlowState();
-        dispatchCanvasChange('node-create', {
-        });
-      } else if (event.detail.mode === 'create-paired') {
-        await apiRequest<{ nodes: NodeData[]; links: unknown[] }>(
-          `/labs/${labId}/nodes/from-paired-template`,
-          {
-            method: 'POST',
-            body: {
-              template_key: event.detail.payload.template_key,
-              name_overrides: event.detail.payload.name_overrides,
-              base_left: Math.round(nodeCreateAnchor.x),
-              base_top: Math.round(nodeCreateAnchor.y),
-            }
-          }
-        );
-        // Paired creation adds 2+ nodes plus an implicit bridge network and
-        // the auto-link halves; route through the parent's full lab refresh
-        // path so $labState.networks/$labState.topology stay consistent.
-        dispatchCanvasChange('paired-create', {});
-      } else {
-        const response = await apiRequest<NodeData>(`/labs/${labId}/nodes/${event.detail.nodeId}`, {
-          method: 'PUT',
-          body: event.detail.payload,
-        });
-        if (!adoptRevision(response)) {
-          nodeModalOpen = false;
-          nodeModalNode = null;
-          return;
-        }
-        labState.setNodes({
-          ...$labState.nodes,
-          [String(response.data.id)]: response.data,
-        });
-        publishFlowState();
-        dispatchCanvasChange('node-edit', {
-          nodeId: response.data.id,
-          node: deepClone(response.data),
-        });
-      }
-
-      nodeModalOpen = false;
-      nodeModalNode = null;
-    } finally {
-      nodeModalSubmitting = false;
-    }
-  }
 </script>
 
 <div class="relative h-full w-full flex-1" class:zen-mode={zenMode} class:canvas-morphing={$isMorphing}>
@@ -2034,45 +1781,7 @@
   >
     <Background patternColor="var(--canvas-grid)" gap={20} />
     <AnnotationLayer notes={$labState.meta?.annotations ?? []} />
-    <!-- #273: the minimap starts collapsed to a small floating box (same
-         style as the top-right legend). Expanding swaps the minimap INTO
-         that corner spot — the box is replaced by the minimap itself,
-         which carries its own minimize control. The choice persists per
-         user. Both states sit close to the corner to cover less canvas. -->
-    {#if $canvasPrefs.minimapExpanded}
-      <div class="canvas-minimap-anchor" data-testid="minimap-frame">
-        <MiniMap
-          nodeColor={nodeColor}
-          maskColor="var(--overlay)"
-          class="canvas-minimap"
-        />
-        <button
-          type="button"
-          class="canvas-minimap-minimize"
-          data-testid="minimap-minimize"
-          aria-label="Hide minimap"
-          title="Hide minimap"
-          on:click={() => canvasPrefs.setMinimapExpanded(false)}
-        >
-          <Minus class="h-3 w-3" />
-        </button>
-      </div>
-    {:else}
-      <Panel position="bottom-right" class="minimap-chip-panel">
-        <button
-          type="button"
-          class="inline-flex items-center gap-1.5 rounded-xl border border-gray-700 bg-gray-900/95 px-2.5 py-2 text-xs font-normal text-gray-300 shadow-lg shadow-black/20 backdrop-blur transition-colors hover:border-blue-500 hover:text-white"
-          data-testid="minimap-toggle"
-          aria-label="Show minimap"
-          title="Show minimap"
-          on:click={() => canvasPrefs.setMinimapExpanded(true)}
-        >
-          <MapIcon class="h-3.5 w-3.5 text-gray-400" />
-          <span>Minimap</span>
-          <span class="text-[9px] text-gray-500">▴</span>
-        </button>
-      </Panel>
-    {/if}
+    <CanvasMinimap />
 
     <CanvasWorkspacePanels
       focused={Boolean(focusedId)}
@@ -2301,59 +2010,6 @@
     }
   }
 
-  :global(.canvas-minimap) {
-    overflow: hidden;
-    border-radius: 0.75rem;
-    border: 1px solid var(--border-default);
-    background: rgb(var(--gray-900-rgb) / 0.92);
-    box-shadow: 0 20px 40px -20px rgb(0 0 0 / 0.65);
-  }
-
-  /* #273: expanded, the minimap takes the corner spot itself (the toggle
-     box is swapped out) with its own minimize control; both states hug
-     the corner closer than the library default 15px so less canvas is
-     covered. The anchor is the positioned ancestor the minimap's own
-     absolute panel attaches to. */
-  :global(.minimap-chip-panel) {
-    margin: 8px;
-  }
-
-  :global(.canvas-minimap-anchor) {
-    position: absolute;
-    right: 8px;
-    bottom: 8px;
-    z-index: 5;
-  }
-
-  :global(.canvas-minimap-anchor .svelte-flow__panel) {
-    position: static;
-    margin: 0;
-  }
-
-  :global(.canvas-minimap-minimize) {
-    position: absolute;
-    top: 4px;
-    right: 4px;
-    z-index: 6;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    height: 1.15rem;
-    width: 1.15rem;
-    border-radius: 0.375rem;
-    border: 1px solid var(--border-default);
-    background: rgb(var(--gray-900-rgb) / 0.92);
-    color: rgb(var(--gray-300-rgb));
-    transition:
-      color 120ms,
-      border-color 120ms;
-  }
-
-  :global(.canvas-minimap-minimize:hover) {
-    color: var(--fg-on-accent);
-    border-color: var(--accent-hover);
-  }
-
   /* #275 (revision), #670: hover focus pulses only the related set's own card
      border (#c0c0c0 <-> #606060). The card's border is the pulsating element —
      nothing is drawn outside the node rectangle. Border colour only, never
@@ -2378,10 +2034,6 @@
   :global(.svelte-flow__edge.nv-focus-dimmed) {
     opacity: 0.2;
     transition: opacity 150ms;
-  }
-
-  :global(.canvas-minimap svg) {
-    background: transparent;
   }
 
 </style>
