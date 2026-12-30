@@ -35,8 +35,8 @@ const morphing = writable(false);
 export const isMorphing = readonly(morphing);
 
 /** Current morph progress for one node (1 = folded, unknown nodes start folded). */
-export function collapseCol(nodeId: number): number {
-  return clamp01(cols.get(nodeId) ?? 1);
+export function collapseCol(nodeId: number, snapshot: ReadonlyMap<number, number> = cols): number {
+  return clamp01(snapshot.get(nodeId) ?? 1);
 }
 
 export function isFolded(nodeId: number): boolean {

@@ -148,6 +148,9 @@ import { canvasPrefs } from '$lib/stores/canvasPrefs';
 import { toastStore } from '$lib/stores/toasts';
 import { appearance } from '$lib/stores/appearance';
 import { tick } from 'svelte';
+import type { Edge, Node } from '@xyflow/svelte';
+import { makeCanvasProjectionFixture, summarizeCanvasProjection } from './fixtures/canvasProjection';
+import canvasProjectionGolden from './fixtures/canvasProjection.golden.json';
 
 function makeNode(
   id: number,
@@ -3061,5 +3064,31 @@ describe('TopologyCanvas collapse store resync (#799)', () => {
     });
     await tick();
     expect(get(collapseCols).has(1)).toBe(false);
+  });
+});
+
+
+describe('TopologyCanvas projection fixture (#816)', () => {
+  it('publishes the same node, port and edge geometry through the collapse morph', async () => {
+    const fixture = makeCanvasProjectionFixture();
+    renderCanvas(fixture.nodes, fixture.networks, fixture.links);
+    await tick();
+    const flow = screen.getByTestId('svelte-flow-mock');
+
+    for (const collapse of [1, 0.5, 0] as const) {
+      setCollapseTarget(1, collapse, 0);
+      flushCollapse();
+      await tick();
+      let projected: ReturnType<typeof summarizeCanvasProjection> | undefined;
+      flow.dispatchEvent(new CustomEvent('mock-flow-read-projection', {
+        detail: {
+          onResult: (nodes: Node[], edges: Edge[]) => {
+            projected = summarizeCanvasProjection(nodes, edges);
+          },
+        },
+      }));
+      expect(projected?.nodes.find(node => node.id === 'node1')?.collapse).toBe(collapse);
+      expect(JSON.parse(JSON.stringify(projected))).toEqual(canvasProjectionGolden[`${collapse}`]);
+    }
   });
 });

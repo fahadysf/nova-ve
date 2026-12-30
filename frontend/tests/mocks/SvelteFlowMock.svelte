@@ -19,6 +19,8 @@
     };
   }> = [];
 
+  let latestEdges: unknown[] = [];
+
   function bridgeFlowEvents(node: HTMLElement) {
     const handler = (event: Event) => {
       const { type, detail } = (event as CustomEvent<{ type: string; detail: unknown }>).detail;
@@ -44,11 +46,17 @@
       const numericId = Number(nodeId.replace(/^node/, ''));
       target?.data?.onOpenConsole?.(numericId, mode);
     };
+    const readProjection = (event: Event) => {
+      const { onResult } = (event as CustomEvent<{ onResult: (nodes: unknown[], edges: unknown[]) => void }>).detail;
+      onResult(latestNodes, latestEdges);
+    };
+    node.addEventListener('mock-flow-read-projection', readProjection);
     node.addEventListener('mock-flow-event', handler);
     node.addEventListener('mock-before-delete', beforeDeleteHandler);
     node.addEventListener('mock-flow-invoke-console', consoleHandler);
     return {
       destroy: () => {
+        node.removeEventListener('mock-flow-read-projection', readProjection);
         node.removeEventListener('mock-flow-event', handler);
         node.removeEventListener('mock-before-delete', beforeDeleteHandler);
         node.removeEventListener('mock-flow-invoke-console', consoleHandler);
@@ -149,10 +157,12 @@
   }
   if (typeof (rest.edges as { subscribe?: unknown } | undefined)?.subscribe === 'function') {
     (rest.edges as { subscribe: (run: (value: unknown) => void) => void }).subscribe((items) => {
+      latestEdges = Array.isArray(items) ? items : [];
       edgeSummary = summarize(items);
       edgePublications += 1;
     });
   } else {
+    latestEdges = Array.isArray(rest.edges) ? rest.edges : [];
     edgeSummary = summarize(rest.edges);
   }
 </script>
