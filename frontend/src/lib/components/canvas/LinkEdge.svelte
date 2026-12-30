@@ -7,6 +7,7 @@
     defaultScheduler,
     type Obstacle,
     type PortRef,
+    type RouteRequest,
     type RouteResult,
     type Style,
   } from '$lib/services/router';
@@ -49,13 +50,8 @@
   const keyboard = getContext<LinkEdgeKeyboard | undefined>(LINK_EDGE_KEYBOARD_CONTEXT);
 
   let result: RouteResult | null = null;
-  let lastKey = '';
-
-  function resolveStyle(): Style {
-    const override = data?.style_override ?? null;
-    if (override) return override;
-    return (data?.default_style ?? 'orthogonal') as Style;
-  }
+  let lastRoute: RouteRequest | undefined;
+  const noObstacles: Obstacle[] = [];
 
   $: from = {
     x: sourceX,
@@ -67,32 +63,42 @@
     y: targetY,
     side: targetPosition,
   } satisfies PortRef;
-  $: obstacles = data?.obstacles ?? [];
-  $: style_resolved = resolveStyle();
+  $: obstacles = data?.obstacles ?? noObstacles;
+  $: routeStyle = data?.style_override ?? data?.default_style ?? 'orthogonal';
+  $: updateRoute(from, to, obstacles, routeStyle);
 
-  // Recompute when any input changes. We dedupe with a stable key so toggling
-  // unrelated props doesn't kick off a new abortable compute.
-  $: {
-    const key = JSON.stringify({
-      f: from,
-      t: to,
-      s: style_resolved,
-      o: obstacles,
-    });
-    if (key !== lastKey) {
-      lastKey = key;
-      void scheduleRoute();
-    }
+  function samePort(a: PortRef, b: PortRef): boolean {
+    return a.x === b.x && a.y === b.y && a.side === b.side;
   }
 
-  async function scheduleRoute() {
+  function sameObstacles(a: Obstacle[], b: Obstacle[]): boolean {
+    if (a === b) return true;
+    if (a.length !== b.length) return false;
+    for (let index = 0; index < a.length; index++) {
+      const left = a[index];
+      const right = b[index];
+      if (left !== right &&
+        (left.x !== right.x || left.y !== right.y || left.w !== right.w || left.h !== right.h)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function updateRoute(from: PortRef, to: PortRef, obstacles: Obstacle[], style: Style): void {
+    // Projection publishes immutable geometry. Reuse references when possible
+    // and compare coordinates when a lab update supplies equivalent boxes.
+    if (lastRoute && style === lastRoute.style &&
+      samePort(from, lastRoute.from) && samePort(to, lastRoute.to) &&
+      sameObstacles(obstacles, lastRoute.obstacles)) return;
+
+    lastRoute = { from, to, obstacles, style };
+    void scheduleRoute(lastRoute);
+  }
+
+  async function scheduleRoute(request: RouteRequest) {
     try {
-      const r = await defaultScheduler.route(id, {
-        from,
-        to,
-        obstacles,
-        style: style_resolved,
-      });
+      const r = await defaultScheduler.route(id, request);
       result = r;
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {

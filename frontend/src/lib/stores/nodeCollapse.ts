@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-import { writable } from 'svelte/store';
+import { readonly, writable } from 'svelte/store';
 
 /**
  * #799 — collapsing node presentation.
@@ -31,6 +31,8 @@ const tweens = new Map<number, { from: number; to: number; start: number; dur: n
 let rafId: number | null = null;
 
 export const collapseCols = writable<Map<number, number>>(new Map(cols));
+const morphing = writable(false);
+export const isMorphing = readonly(morphing);
 
 /** Current morph progress for one node (1 = folded, unknown nodes start folded). */
 export function collapseCol(nodeId: number): number {
@@ -76,6 +78,7 @@ export function setCollapseTarget(nodeId: number, to: number, dur = 300): void {
   // Already at rest at the target: no tween, no per-frame churn.
   if (Math.abs(target - collapseCol(nodeId)) < 0.0005) return;
   tweens.set(nodeId, { from: collapseCol(nodeId), to: target, start: performance.now(), dur });
+  morphing.set(true);
   if (rafId === null) rafId = requestAnimationFrame(step);
 }
 
@@ -91,6 +94,7 @@ function step(now: number): void {
   }
   collapseCols.set(new Map(cols));
   if (active) rafId = requestAnimationFrame(step);
+  else morphing.set(false);
 }
 
 /** Tests / SSR: complete every running tween synchronously and emit once. */
@@ -102,6 +106,7 @@ export function flushCollapse(): void {
   for (const [id, tw] of tweens) cols.set(id, tw.to);
   tweens.clear();
   collapseCols.set(new Map(cols));
+  morphing.set(false);
 }
 
 /** Snap nodes back to the folded rest state (lab open / node added). */
@@ -111,6 +116,7 @@ export function foldNodes(nodeIds: number[]): void {
     cols.set(id, 1);
   }
   collapseCols.set(new Map(cols));
+  morphing.set(tweens.size > 0);
 }
 
 /** Forget a node entirely (deleted from the lab). */
@@ -118,4 +124,5 @@ export function forgetCollapse(nodeId: number): void {
   tweens.delete(nodeId);
   cols.delete(nodeId);
   collapseCols.set(new Map(cols));
+  morphing.set(tweens.size > 0);
 }
