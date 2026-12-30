@@ -66,6 +66,7 @@ const { debouncerMocks } = vi.hoisted(() => ({
     pushNodePosition: ReturnType<typeof vi.fn>;
     pushNetworkPosition: ReturnType<typeof vi.fn>;
     pushViewport: ReturnType<typeof vi.fn>;
+    setTimerPaused: ReturnType<typeof vi.fn>;
     flush: ReturnType<typeof vi.fn>;
     flushKeepalive: ReturnType<typeof vi.fn>;
     cancel: ReturnType<typeof vi.fn>;
@@ -83,6 +84,7 @@ vi.mock('$lib/services/labApi', () => ({
       pushNodePosition: vi.fn(),
       pushNetworkPosition: vi.fn(),
       pushViewport: vi.fn(),
+      setTimerPaused: vi.fn(),
       flush: vi.fn(async () => {}),
       flushKeepalive: vi.fn(),
       cancel: vi.fn(),
@@ -2962,7 +2964,7 @@ describe('Backspace multi-node deletion (#527)', () => {
     expect(within(retryDialog).getByText('Delete node "r2"?')).toBeTruthy();
   });
 
-  it('ignores Backspace when only networks/edges are selected or when canvas is locked/zen', async () => {
+  it('ignores unsupported delete targets and disables deletion when canvas is locked or in Zen mode', async () => {
     seedMultiNodeLab();
     vi.mocked(apiRequest).mockImplementation(async (path: string) => {
       if (path.endsWith('/node-catalog')) {
@@ -2972,9 +2974,9 @@ describe('Backspace multi-node deletion (#527)', () => {
     });
     render(TopologyCanvas, { props: { labId: 'lab-527' } });
     const flowMock = screen.getByTestId('svelte-flow-mock');
-    expect(flowMock.getAttribute('deletekey')).toBe('Backspace');
+    expect(flowMock.getAttribute('deletekey')).toBe('Backspace,Delete');
 
-    // Only network + edge selected -> returns false, no dialog.
+    // Networks and an unselected edge do not open a confirmation.
     expect(await triggerBeforeDelete([{ id: 'network10' }], [{ id: 'edge-1' }])).toBe(false);
     expect(screen.queryByTestId('node-delete-confirm-dialog')).toBeNull();
 
@@ -2991,6 +2993,24 @@ describe('Backspace multi-node deletion (#527)', () => {
     expect(zenFlowMock.getAttribute('deletekey')).toBeNull();
     expect(await triggerBeforeDelete([{ id: 'node1' }])).toBe(false);
     expect(screen.queryByTestId('node-delete-confirm-dialog')).toBeNull();
+  });
+
+  it('dismisses the canvas info panel before a focused delete confirmation', async () => {
+    seedMultiNodeLab();
+    infoPanels.reset();
+    render(TopologyCanvas, { props: { labId: 'lab-527' } });
+    infoPanels.open('node', 1);
+    await triggerBeforeDelete([{ id: 'node1' }]);
+    const dialog = await screen.findByTestId('node-delete-confirm-dialog');
+    within(dialog).getByTestId('node-delete-confirm-confirm').focus();
+
+    try {
+      await fireEvent.keyDown(window, { key: 'Escape' });
+      expect(get(infoPanels)).toEqual([]);
+      expect(screen.getByTestId('node-delete-confirm-dialog')).toBe(dialog);
+    } finally {
+      infoPanels.reset();
+    }
   });
 
   it('ignores Backspace when another modal dialog is open', async () => {
@@ -3089,6 +3109,42 @@ describe('TopologyCanvas projection fixture (#816)', () => {
       }));
       expect(projected?.nodes.find(node => node.id === 'node1')?.collapse).toBe(collapse);
       expect(JSON.parse(JSON.stringify(projected))).toEqual(canvasProjectionGolden[`${collapse}`]);
+    }
+  });
+});
+
+describe('TopologyCanvas Escape layers (#814)', () => {
+  it('closes the port popover before dismissing info panels in front-to-back order', async () => {
+    infoPanels.reset();
+    const capabilities = { hotplug: true, max_nics: 8, machine: 'q35' } as TemplateCapabilities;
+    renderCanvas({
+      '1': makeNode(1, 'Router A', 0, capabilities),
+      '2': makeNode(2, 'Router B', 0, capabilities),
+    });
+    infoPanels.open('node', 1);
+    infoPanels.open('node', 2);
+    selectedPortInfoStore.set({
+      kind: 'interface',
+      nodeId: 1,
+      interfaceIndex: 0,
+      anchorRect: new DOMRect(100, 120, 10, 10),
+      interfaceName: 'eth0',
+      plannedMac: null,
+    });
+    await tick();
+
+    try {
+      await fireEvent.keyDown(window, { key: 'Escape' });
+      expect(get(selectedPortInfoStore)).toBeNull();
+      expect(get(infoPanels).map(panel => panel.id)).toEqual(['node:1', 'node:2']);
+
+      await fireEvent.keyDown(window, { key: 'Escape' });
+      expect(get(infoPanels).map(panel => panel.id)).toEqual(['node:1']);
+
+      await fireEvent.keyDown(window, { key: 'Escape' });
+      expect(get(infoPanels)).toEqual([]);
+    } finally {
+      infoPanels.reset();
     }
   });
 });

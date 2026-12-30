@@ -31,6 +31,8 @@
 
   export let labId: string;
   export let nodeDeleteConfirm: Target[] | null;
+  export let linkDeleteConfirm: string[];
+  export let linkDeleteBusy: boolean;
   export let nodeWipeConfirm: Target | null;
   export let nodePurgeConfirm: Target | null;
   export let nodeDeleteBusy: boolean;
@@ -45,17 +47,20 @@
 
 {#if nodeDeleteConfirm && nodeDeleteConfirm.length > 0}
   <DeleteConfirmDialog
-    title={nodeDeleteConfirm.length === 1
+    title={linkDeleteConfirm.length ? 'Delete selection?' : nodeDeleteConfirm.length === 1
       ? `Delete node "${nodeDeleteConfirm[0].name}"?`
       : `Delete ${nodeDeleteConfirm.length} nodes?`}
-    message={nodeDeleteConfirm.length === 1
-      ? 'Its disks and data will be deleted immediately and may not be recoverable.'
-      : 'Their disks and data will be deleted immediately and may not be recoverable.'}
-    items={nodeDeleteConfirm.length > 1 ? nodeDeleteConfirm.map((target) => target.name) : []}
-    confirmLabel={nodeDeleteConfirm.length === 1
+    message={linkDeleteConfirm.length
+      ? 'The selected nodes and their disks and data will be deleted immediately, along with the selected links.'
+      : nodeDeleteConfirm.length === 1
+        ? 'Its disks and data will be deleted immediately and may not be recoverable.'
+        : 'Their disks and data will be deleted immediately and may not be recoverable.'}
+    items={linkDeleteConfirm.length || nodeDeleteConfirm.length > 1
+      ? [...nodeDeleteConfirm.map((target) => target.name), ...linkDeleteConfirm] : []}
+    confirmLabel={linkDeleteConfirm.length ? 'Delete selection' : nodeDeleteConfirm.length === 1
       ? 'Delete node'
       : `Delete ${nodeDeleteConfirm.length} nodes`}
-    busy={nodeDeleteBusy}
+    busy={nodeDeleteBusy || linkDeleteBusy}
     progress={nodeDeleteProgress
       ? nodeDeleteStopping ? 'Finishing the current deletion…' : `Processed ${nodeDeleteProgress.completed} of ${nodeDeleteProgress.total} nodes`
       : null}
@@ -64,6 +69,17 @@
     on:confirm={actions.confirmNodeDelete}
     on:cancel={actions.cancelNodeDelete}
     on:stop={actions.stopNodeDelete}
+  />
+{:else if linkDeleteConfirm.length > 0}
+  <DeleteConfirmDialog
+    title={linkDeleteConfirm.length === 1 ? 'Delete selected link?' : `Delete ${linkDeleteConfirm.length} links?`}
+    message="The selected links will be removed from the lab."
+    items={linkDeleteConfirm}
+    confirmLabel={linkDeleteConfirm.length === 1 ? 'Delete link' : 'Delete links'}
+    busy={linkDeleteBusy}
+    testId="link-delete-confirm"
+    on:confirm={actions.confirmNodeDelete}
+    on:cancel={actions.cancelNodeDelete}
   />
 {/if}
 {#if nodeWipeConfirm}
