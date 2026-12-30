@@ -1,9 +1,9 @@
 """Revision-bound atomic edits to a lab that already exists (#438).
 
 ``POST /api/labs/{lab_path}/edits?mode=validate|apply`` takes one bounded
-batch: removals, renames, node settings, layout, plain-text canvas notes, and template nodes,
-plain L2 bridges and links that address new objects by a batch alias and
-existing ones by id.
+batch of removals, renames, node settings, layout, link appearance, plain-text
+canvas notes, template nodes, plain L2 bridges and links. A link addresses new
+objects by a batch alias and existing ones by id.
 Validate drafts the batch against one snapshot and writes nothing. Apply
 re-checks the batch under the lab's membership lock against the file as it is,
 saves it as one revision, and audits and publishes once. Nodes are added
@@ -45,7 +45,9 @@ from app.services.cluster.service import cluster_service
 from app.services.host_net import HostNetError, HostNetInstanceIdMissing
 from app.services.lab_annotations import Annotation, AnnotationDiff, read_annotations
 from app.services.lab_auto_layout import LayoutOptions, preview_layout
-from app.services.lab_edits import EditError, EditOutcome, LabEditBatch, apply_edit, read_lab, validate_edit
+from app.services.lab_edits import (
+    CanvasEditBatch, EditError, EditOutcome, LabEditBatch, LinkAppearanceField, apply_edit, read_lab, validate_edit,
+)
 from app.services.lab_service import LabIdExhaustedError, _validate_lab_membership_path
 from app.services.resource_quota import ResourceQuotaError, resource_quota_service
 from app.services.ws_hub import ws_hub
@@ -116,6 +118,14 @@ class EditInterfaceChange(EditNodeChange):
     index: int
 
 
+class EditLinkAppearanceChange(BaseModel):
+    link_id: str
+    field: LinkAppearanceField
+    # A stored value may predate validation of these fields.
+    before: Any = None
+    after: str | None
+
+
 class EditRestartRequired(BaseModel):
     """A running node that was given settings which apply when it next starts."""
 
@@ -178,10 +188,19 @@ class EditResult(BaseModel):
     replayed: bool
 
 
+class CanvasEditDiff(EditDiff):
+    # Omit this extension on ordinary edits and receipts saved without it.
+    link_appearance: list[EditLinkAppearanceChange] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class CanvasEditResult(EditResult):
+    diff: CanvasEditDiff
+
+
 class EditResponse(BaseModel):
     code: int
     status: Literal["success"] = "success"
-    data: EditResult
+    data: CanvasEditResult
 
 
 class EditFailure(BaseModel):
@@ -226,6 +245,11 @@ def _audit_detail(outcome: EditOutcome, batch: LabEditBatch) -> dict:
             "interfaces": len(diff.get("interfaces_changed") or []),
             "restart_required": len(diff.get("restart_required") or []),
         }
+    if "link_appearance" in diff:
+        changes = diff["link_appearance"]
+        detail["link_appearance"] = {
+            "links": len({change["link_id"] for change in changes}), "fields": len(changes),
+        }
     notes = diff.get("annotations") or {}
     if any(notes.values()):
         # Ids only: note text is lab content, not part of the trail.
@@ -266,7 +290,7 @@ async def _owner_limits(db: AsyncSession, filename: str, batch: LabEditBatch) ->
 )
 async def edit_lab(
     lab_path: str,
-    batch: LabEditBatch,
+    batch: CanvasEditBatch,
     request: Request,
     response: Response,
     mode: EditMode = "validate",
@@ -284,7 +308,9 @@ async def edit_lab(
     stopped for image, ethernet, the console modes and supported QEMU
     `launch_options`. Set an individual launch option to null to restore
     its template default. Existing raw QEMU flags that override the same
-    option cause a `launch_option_conflict` refusal. Removals are explicit,
+    option cause a `launch_option_conflict` refusal. `link_appearance` updates
+    style, label or color on existing links and requires `expected_lab_id`.
+    Omitted fields are kept, and explicit null clears them. Removals are explicit,
     refused for anything a host still holds, and for nodes and networks need a
     signed-in session. Send the reviewed body unchanged with an
     `Idempotency-Key` to recover a lost reply.
@@ -333,7 +359,7 @@ async def edit_lab(
 
     status = 200 if mode == "validate" or replayed else 201
     response.status_code = status
-    return EditResponse(code=status, data=EditResult(
+    return EditResponse(code=status, data=CanvasEditResult(
         mode=mode, replayed=replayed, **outcome.result,
     ))
 

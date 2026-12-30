@@ -274,6 +274,24 @@ describe('labApi.createLayoutDebouncer', () => {
     expect(debouncer.pending()).toBe(false);
   });
 
+  it('discards late failures and queued positions after cancelling old lab writes', async () => {
+    let reject!: (error: Error) => void;
+    const request = vi.fn(() => new Promise<unknown>((_resolve, fail) => { reject = fail; }));
+    const onError = vi.fn();
+    const debouncer = createLayoutDebouncer('demo.json', { request, onError });
+
+    debouncer.pushNodePosition(1, 10, 20);
+    const write = debouncer.flush();
+    debouncer.pushNodePosition(2, 11, 21);
+    debouncer.cancel();
+    expect(debouncer.pendingPositionIds().nodeIds.size).toBe(0);
+
+    reject(new Error('old lab no longer exists'));
+    await write;
+    expect(onError).not.toHaveBeenCalled();
+    expect(debouncer.pending()).toBe(false);
+  });
+
   it('flushKeepalive fires the pending payload as a keepalive fetch', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true });
     vi.stubGlobal('fetch', fetchMock);
@@ -328,13 +346,14 @@ describe('labApi.createLayoutDebouncer', () => {
     expect(calls[1].ifMatch).toBeUndefined();
   });
 
-  it('flushKeepalive sends If-Match when a revision is available', async () => {
+  it('flushKeepalive sends the revision and stable identity when available', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true });
     vi.stubGlobal('fetch', fetchMock);
     try {
       const debouncer = createLayoutDebouncer('demo.json', {
         delayMs: 500,
         versionProvider: () => 12,
+        identityProvider: () => 'same-lab-id',
       });
 
       debouncer.pushNodePosition(5, 1, 2);
@@ -342,6 +361,7 @@ describe('labApi.createLayoutDebouncer', () => {
 
       const [, init] = fetchMock.mock.calls[0];
       expect(init.headers['If-Match']).toBe('12');
+      expect(init.headers['X-Nova-Lab-Id']).toBe('same-lab-id');
     } finally {
       vi.unstubAllGlobals();
     }

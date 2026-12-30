@@ -16,8 +16,8 @@ before anything is saved.
 Supported: renaming a node or a non-implicit network, changing the settings
 of existing nodes (the rules of ``PUT /nodes/{id}``, see
 :mod:`app.services.node_settings`), moving existing nodes and
-networks, the canvas viewport and default link style, template nodes, plain
-``linux_bridge`` networks, links between new (batch alias) and existing (id)
+networks, the canvas viewport, default link style and existing link appearance,
+template nodes, plain ``linux_bridge`` networks, links between new (batch alias) and existing (id)
 node ports and networks, plain-text canvas notes
 (:mod:`app.services.lab_annotations`), and the removals
 :mod:`app.services.lab_edit_removals` can make with the file alone. Lab
@@ -37,6 +37,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
+from app.schemas.link import LinkStyleOverride
 from app.schemas.node import ConsoleMode, PrimaryConsoleMode
 from app.services.async_utils import wait_for_mutation
 from app.services.lab_annotations import EditAnnotations, edit_annotations
@@ -61,7 +62,7 @@ from app.services.template_service import TemplateError, TemplateService
 
 logger = logging.getLogger(__name__)
 
-#: One operation per removal, rename, move, canvas setting, note change or added definition.
+#: One operation per removal, rename, move, canvas setting, link appearance, note change or added definition.
 MAX_OPERATIONS = 200
 #: Keyed edits a lab remembers, so the reply to one of them can be replayed.
 RECEIPT_LIMIT = 16
@@ -122,6 +123,24 @@ class EditLayout(_Authored):
     networks: list[EditPosition] = Field(default_factory=list)
     viewport: EditViewport | None = None
     defaults: EditDefaults | None = None
+
+
+LinkAppearanceField = Literal["style_override", "label", "color"]
+
+
+class EditLinkAppearance(_Authored):
+    """Appearance fields of one existing link; omitted fields stay as they are."""
+
+    link_id: str = Field(min_length=1)
+    style_override: LinkStyleOverride = None
+    label: str | None = None
+    color: str | None = None
+
+    @model_validator(mode="after")
+    def changes(self):
+        if not self.model_fields_set - {"link_id"}:
+            raise ValueError("give at least one of style_override, label, color")
+        return self
 
 
 class EditRename(_Authored):
@@ -223,16 +242,19 @@ class LabEditBatch(_Authored):
     add: EditAdditions = Field(default_factory=EditAdditions)
     annotations: EditAnnotations = Field(default_factory=EditAnnotations)
 
-    @model_validator(mode="after")
-    def bounded(self):
+    def _operation_count(self) -> int:
         layout = self.layout or EditLayout()
-        operations = (
+        return (
             self.remove.count() + len(self.rename)
             + len(self.settings) + sum(len(entry.interfaces) for entry in self.settings)
             + len(self.add.nodes) + len(self.add.networks) + len(self.add.links)
             + len(layout.nodes) + len(layout.networks) + self.annotations.count()
             + (layout.viewport is not None) + (layout.defaults is not None)
         )
+
+    @model_validator(mode="after")
+    def bounded(self):
+        operations = self._operation_count()
         if not operations:
             raise ValueError("The batch contains no changes.")
         if operations > MAX_OPERATIONS:
@@ -241,6 +263,21 @@ class LabEditBatch(_Authored):
             raise ValueError("A batch that removes anything must give expected_lab_id.")
         if (self.annotations.update or self.annotations.remove) and self.expected_lab_id is None:
             raise ValueError("A batch that changes or removes a note must give expected_lab_id.")
+        return self
+
+
+class CanvasEditBatch(LabEditBatch):
+    """The HTTP editor's batch also supports existing link appearance."""
+
+    link_appearance: list[EditLinkAppearance] = Field(default_factory=list)
+
+    def _operation_count(self) -> int:
+        return super()._operation_count() + len(self.link_appearance)
+
+    @model_validator(mode="after")
+    def guards_link_appearance(self):
+        if self.link_appearance and self.expected_lab_id is None:
+            raise ValueError("A batch that changes link appearance must give expected_lab_id.")
         return self
 
 
@@ -363,6 +400,32 @@ def _layout(batch: LabEditBatch, candidate: dict) -> tuple[dict, dict]:
             canvas["defaults"] = defaults
         candidate["defaults"] = defaults
     return moved, canvas
+
+
+def _link_appearance(specs: list[EditLinkAppearance], candidate: dict) -> list[dict]:
+    """Change existing link records in place, preserving their wiring and runtime fields."""
+    links = candidate.get("links") or []
+    changes, seen = [], set()
+    for index, spec in enumerate(specs):
+        path = f"link_appearance[{index}]"
+        if spec.link_id in seen:
+            raise EditError(422, "invalid_edit", f"{path}: link {spec.link_id!r} is changed twice", path=path)
+        seen.add(spec.link_id)
+        matches = [
+            link for link in links
+            if isinstance(link, dict) and "id" in link and str(link["id"]) == spec.link_id
+        ]
+        if len(matches) != 1:
+            message = (f"link id {spec.link_id!r} is not unique in this lab" if matches
+                       else f"the lab has no link {spec.link_id!r}")
+            raise EditError(422, "invalid_edit", f"{path}: {message}", path=path)
+        link = matches[0]
+        for field, value in spec.model_dump(exclude_unset=True, exclude={"link_id"}).items():
+            before = link.get(field)
+            link[field] = value
+            if before != value:
+                changes.append({"link_id": spec.link_id, "field": field, "before": before, "after": value})
+    return changes
 
 
 def _refuse_live_links(batch: LabEditBatch, candidate: dict, link_refs: dict, live: dict) -> None:
@@ -512,7 +575,8 @@ def _launch_option_settings(spec: EditNodeSettings, node: dict, path: str) -> tu
     ]
 
 
-def _settings(batch: LabEditBatch, candidate: dict, live: dict, *, filename: str, limits) -> dict:
+def _settings(batch: LabEditBatch, candidate: dict, live: dict, *, filename: str, limits,
+              has_link_appearance: bool) -> dict:
     """Change the settings of existing nodes by the rules of ``PUT /nodes/{id}``.
 
     Reports only what really changed. A running node takes ``RESTART_FIELDS``
@@ -607,7 +671,7 @@ def _settings(batch: LabEditBatch, candidate: dict, live: dict, *, filename: str
         unchanged.append(len(report["changed"]) + len(report["interfaces_changed"]) == reported)
     others = (
         batch.remove.count() + len(batch.rename) + len(batch.add.nodes) + len(batch.add.networks)
-        + len(batch.add.links) + batch.annotations.count() + (batch.layout is not None)
+        + len(batch.add.links) + batch.annotations.count() + (batch.layout is not None) + has_link_appearance
     )
     if batch.settings and all(unchanged) and not others:
         # Every value given equals the stored one and nothing else is asked: refused, so no write is
@@ -704,11 +768,15 @@ def draft(
     candidate = copy.deepcopy(live)
     candidate.pop("topology", None)
     _meta(candidate)
+    appearance_specs = batch.link_appearance if isinstance(batch, CanvasEditBatch) else []
     # First, so the rest of the batch can reuse a freed port or name.
     removed = remove(batch.remove, candidate, live)
     renames = _rename(batch, candidate)
-    node_settings = _settings(batch, candidate, live, filename=filename, limits=limits)
+    node_settings = _settings(
+        batch, candidate, live, filename=filename, limits=limits, has_link_appearance=bool(appearance_specs),
+    )
     moved, canvas = _layout(batch, candidate)
+    appearance = _link_appearance(appearance_specs, candidate)
     annotations = edit_annotations(batch.annotations, candidate)
     try:
         node_refs = build_nodes(candidate, batch.add.nodes)
@@ -757,6 +825,8 @@ def draft(
         "lab_resources": _resources(candidate["nodes"].values()),
         "provisioning": "deferred",
     }
+    if appearance_specs:
+        result["diff"]["link_appearance"] = appearance
     return candidate, result
 
 

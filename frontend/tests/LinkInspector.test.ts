@@ -14,10 +14,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
 import LinkInspector from '$lib/components/canvas/LinkInspector.svelte';
 import { labState } from '$lib/stores/labState';
+import { applySavedLinkAppearance } from '$lib/services/canvasHistoryWire';
 import { resetCaptureSession } from '$lib/services/captureSession';
 import { PCAP_MEDIA_TYPE } from '$lib/services/interfaceCapture';
 import type { LinkRuntimeResult, LinkRuntimeSettings } from '$lib/services/linkRuntime';
-import type { Link, LinkAdvancedImpairment, LinkControl, NetworkData, NodeData } from '$lib/types';
+import type { LabMeta, Link, LinkAdvancedImpairment, LinkControl, NetworkData, NodeData } from '$lib/types';
 
 function node(id: number, name: string, status: 0 | 2 = 2): NodeData {
   return {
@@ -50,6 +51,7 @@ function seed(controls: { a?: LinkControl; b?: LinkControl } = {}, nodeStatus: 0
   labState.reset();
   labState.setLabId('demo.json');
   labState.applySnapshot({
+    meta: { id: 'demo-lab-id', revision: 7 } as LabMeta,
     nodes: { '1': node(1, 'R1', nodeStatus), '2': node(2, 'R2', nodeStatus) },
     networks: NETWORKS,
     topology: [],
@@ -95,11 +97,10 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 }
 
-/** Route fetches: GET runtime per link, POST link-runtime, PATCH link, capture. */
+/** Route fetches: GET runtime per link, POST link-runtime, capture. */
 function stubApi(options: {
   read?: (linkId: string) => LinkRuntimeResult;
   apply?: Handler;
-  patch?: Handler;
   capture?: Handler;
 } = {}) {
   const calls: Array<{ url: string; method: string; body: unknown }> = [];
@@ -112,7 +113,6 @@ function stubApi(options: {
       return json({ code: 200, status: 'success', message: 'ok', data: (options.read ?? ((id) => report(id)))(linkId) });
     }
     if (url.endsWith('/link-runtime') && options.apply) return options.apply(url, init);
-    if (method === 'PATCH' && options.patch) return options.patch(url, init);
     if (url.includes('/capture') && options.capture) return options.capture(url, init);
     return json({ code: 500, status: 'fail', message: `unexpected ${method} ${url}` }, 500);
   });
@@ -131,7 +131,14 @@ function applySuccess(results: (body: { targets: Array<Record<string, unknown>> 
 }
 
 function renderInspector(props: Record<string, unknown> = {}) {
-  return render(LinkInspector, { props: { labPath: 'demo.json', edge: PAIR_EDGE, ...props } });
+  return render(LinkInspector, { props: {
+    labPath: 'demo.json', edge: PAIR_EDGE, onSaveAppearance: savedAppearance, ...props,
+  } });
+}
+
+async function savedAppearance(): Promise<number> {
+  labState.setRevision(8);
+  return 8;
 }
 
 const byTestId = (id: string) => screen.getByTestId(id);
@@ -568,14 +575,14 @@ describe('LinkInspector — conflicts and failures', () => {
 
 describe('LinkInspector — unsupported endpoint', () => {
   it('shows Unavailable with the backend reason and keeps Appearance working on both records', async () => {
-    const { calls } = stubApi({
+    stubApi({
       read: (id) => report(id, {}, {
         supported: false, outcome: 'unsupported',
         reasons: [{ code: 'remote_placement', message: 'The device runs on another host.' }],
       }),
-      patch: (url) => json({ code: 200, status: 'success', message: 'ok', link: { id: url }, revision: 8 }),
     });
-    renderInspector();
+    const onSaveAppearance = vi.fn(savedAppearance);
+    renderInspector({ onSaveAppearance });
     await waitFor(() => expect(screen.getAllByTestId('link-status-chip').map((chip) => chip.textContent)).toEqual(['Unavailable', 'Unavailable']));
     expect(screen.getAllByTestId('link-status-detail')[0].textContent).toBe('The device runs on another host.');
     expect(byTestId('link-behavior-unavailable').textContent).toContain('The device runs on another host.');
@@ -589,13 +596,14 @@ describe('LinkInspector — unsupported endpoint', () => {
       .toEqual([['uplink', 'straight'], ['uplink', 'straight']]);
 
     await fireEvent.click(byTestId('link-appearance-save'));
-    await waitFor(() => expect(calls.filter((call) => call.method === 'PATCH')).toHaveLength(2));
-    const patches = calls.filter((call) => call.method === 'PATCH');
-    expect(patches.map((call) => call.url).sort()).toEqual([
-      '/api/labs/demo.json/links/lnk_a',
-      '/api/labs/demo.json/links/lnk_b',
-    ]);
-    for (const patch of patches) expect(patch.body).toEqual({ label: 'uplink', color: '', style_override: 'straight' });
+    expect(onSaveAppearance).toHaveBeenCalledTimes(1);
+    expect(onSaveAppearance).toHaveBeenCalledWith(
+      [
+        { link_id: 'lnk_a', label: 'uplink', style_override: 'straight' },
+        { link_id: 'lnk_b', label: 'uplink', style_override: 'straight' },
+      ],
+      { labId: 'demo-lab-id', revision: 7 },
+    );
     await waitFor(() => expect(byTestId('link-inspector-live').textContent).toBe('Appearance saved.'));
     expect(get(labState).revision).toBe(8);
   });
@@ -608,6 +616,121 @@ describe('LinkInspector — unsupported endpoint', () => {
     expect(get(labState).links.find((link) => link.id === 'lnk_a')?.color).toBe('#ff0000');
     view.unmount();
     expect(get(labState).links.filter((link) => link.id !== 'lnk_s').map((link) => link.color)).toEqual(['', '']);
+  });
+
+  it('previews and reverts each half without flattening its other appearance fields', async () => {
+    stubApi();
+    labState.setLinks(get(labState).links.map((link) =>
+      link.id === 'lnk_b' ? { ...link, label: 'other', style_override: 'bezier' } : link
+    ));
+    const onSaveAppearance = vi.fn().mockRejectedValue(new Error('Lab changed elsewhere.'));
+    const view = renderInspector({ onSaveAppearance });
+    await fireEvent.input(byTestId('link-appearance-label'), { target: { value: 'draft' } });
+    expect(get(labState).links.slice(0, 2).map((link) => [link.label, link.style_override]))
+      .toEqual([['draft', null], ['draft', 'bezier']]);
+
+    await fireEvent.click(byTestId('link-appearance-save'));
+    expect(onSaveAppearance).toHaveBeenCalledTimes(1);
+    expect(onSaveAppearance).toHaveBeenCalledWith(
+      [{ link_id: 'lnk_a', label: 'draft' }, { link_id: 'lnk_b', label: 'draft' }],
+      { labId: 'demo-lab-id', revision: 7 },
+    );
+    await waitFor(() => expect(byTestId('link-appearance-error').textContent).toContain('Lab changed elsewhere.'));
+    expect((byTestId('link-appearance-label') as HTMLInputElement).value).toBe('draft');
+
+    labState.setLinks(get(labState).links.map((link) =>
+      link.id === 'lnk_b' ? { ...link, label: 'concurrent' } : link
+    ));
+    await fireEvent.input(byTestId('link-appearance-label'), { target: { value: 'updated draft' } });
+    view.unmount();
+    expect(get(labState).links.slice(0, 2).map((link) => [link.label, link.style_override]))
+      .toEqual([['core', null], ['concurrent', 'bezier']]);
+  });
+
+  it('can follow an unrelated revision while a draft is open', async () => {
+    stubApi();
+    const onSaveAppearance = vi.fn(async () => {
+      labState.setRevision(9);
+      return 9;
+    });
+    renderInspector({ onSaveAppearance });
+    await fireEvent.input(byTestId('link-appearance-label'), { target: { value: 'draft' } });
+    labState.setRevision(8);
+    await fireEvent.click(byTestId('link-appearance-save'));
+    await waitFor(() => expect(byTestId('link-inspector-live').textContent).toBe('Appearance saved.'));
+    expect(onSaveAppearance).toHaveBeenCalledWith(
+      [{ link_id: 'lnk_a', label: 'draft' }, { link_id: 'lnk_b', label: 'draft' }],
+      { labId: 'demo-lab-id', revision: 8 },
+    );
+  });
+
+  it('keeps a revised saved field available for review instead of overwriting it', async () => {
+    stubApi();
+    const onSaveAppearance = vi.fn(savedAppearance);
+    renderInspector({ onSaveAppearance });
+    await fireEvent.input(byTestId('link-appearance-label'), { target: { value: 'draft' } });
+    labState.setLinks(get(labState).links.map((link) =>
+      link.id === 'lnk_a' ? { ...link, label: 'updated by another editor' } : link
+    ));
+    labState.setRevision(8);
+    await fireEvent.click(byTestId('link-appearance-save'));
+    expect(onSaveAppearance).not.toHaveBeenCalled();
+    expect(byTestId('link-appearance-error').textContent).toContain('Revert to review');
+    await fireEvent.click(byTestId('link-appearance-revert'));
+    expect((byTestId('link-appearance-label') as HTMLInputElement).value).toBe('updated by another editor');
+  });
+
+  it('keeps a matching authoritative snapshot when reverting a preview', async () => {
+    stubApi();
+    const onSaveAppearance = vi.fn(savedAppearance);
+    const opening = get(labState);
+    renderInspector({ onSaveAppearance });
+    await fireEvent.input(byTestId('link-appearance-label'), { target: { value: 'draft' } });
+    expect(get(labState).links.slice(0, 2).map((link) => link.label)).toEqual(['draft', 'draft']);
+
+    labState.applySnapshot({
+      ...opening,
+      meta: { ...opening.meta!, revision: 8 },
+      links: opening.links.map((link) => ({
+        ...link,
+        label: link.id === 'lnk_a' ? 'draft' : link.label,
+      })),
+    });
+    await fireEvent.click(byTestId('link-appearance-save'));
+    expect(onSaveAppearance).not.toHaveBeenCalled();
+    expect(byTestId('link-appearance-error').textContent).toContain('Revert to review');
+    await fireEvent.click(byTestId('link-appearance-revert'));
+    expect((byTestId('link-appearance-label') as HTMLInputElement).value).toBe('draft');
+    expect(get(labState).links.slice(0, 2).map((link) => link.label)).toEqual(['draft', 'core']);
+  });
+
+  it('reverts a locally copied preview on close while preserving the runtime update', async () => {
+    stubApi();
+    const view = renderInspector();
+    await fireEvent.input(byTestId('link-appearance-label'), { target: { value: 'draft' } });
+    labState.setLinks(get(labState).links.map((link) =>
+      link.id === 'lnk_a' ? { ...link, control: { ...ZERO, delay_ms: 20 } } : link
+    ));
+    view.unmount();
+    expect(get(labState).links.slice(0, 2).map((link) => link.label)).toEqual(['core', 'core']);
+    expect(get(labState).links[0].control?.delay_ms).toBe(20);
+  });
+
+  it('keeps a matching routing receipt while reverting an unrelated label draft', async () => {
+    stubApi();
+    renderInspector();
+    await fireEvent.input(byTestId('link-appearance-label'), { target: { value: 'draft' } });
+    await fireEvent.change(byTestId('link-appearance-routing'), { target: { value: 'straight' } });
+    expect(get(labState).links.slice(0, 2).map((link) => [link.label, link.style_override]))
+      .toEqual([['draft', 'straight'], ['draft', 'straight']]);
+
+    labState.setLinks(get(labState).links.map((link) =>
+      link.id === 'lnk_s' ? link : applySavedLinkAppearance(link, { style_override: 'straight' })
+    ));
+    labState.setRevision(8);
+    await fireEvent.click(byTestId('link-appearance-revert'));
+    expect(get(labState).links.slice(0, 2).map((link) => [link.label, link.style_override]))
+      .toEqual([['core', 'straight'], ['core', 'straight']]);
   });
 });
 
@@ -713,7 +836,7 @@ describe('LinkInspector — capture', () => {
   it('a spoke preselects its port, discloses the network side and reports zero packets clearly', async () => {
     const { handler } = stubPcap('0');
     stubApi({ capture: handler });
-    render(LinkInspector, { props: { labPath: 'demo.json', edge: SPOKE_EDGE } });
+    renderInspector({ edge: SPOKE_EDGE });
     expect(byTestId('link-inspector-heading').textContent?.trim()).toBe('R1 eth1 on LAN');
     expect(byTestId('link-direction-arriving').closest('label')?.textContent)
       .toContain('Traffic arriving at this port from the network');
@@ -729,7 +852,7 @@ describe('LinkInspector — capture', () => {
   it('explains why a stopped device cannot be captured before Start', () => {
     seed({}, 0);
     stubApi();
-    render(LinkInspector, { props: { labPath: 'demo.json', edge: SPOKE_EDGE } });
+    renderInspector({ edge: SPOKE_EDGE });
     expect(byTestId('link-capture-unavailable').textContent).toBe('Start the device to capture packets.');
     expect((byTestId('link-capture-start') as HTMLButtonElement).disabled).toBe(true);
   });
@@ -742,14 +865,14 @@ describe('LinkInspector — capture', () => {
         signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
       }),
     });
-    const first = render(LinkInspector, { props: { labPath: 'demo.json', edge: SPOKE_EDGE } });
+    const first = renderInspector({ edge: SPOKE_EDGE });
     await fireEvent.click(byTestId('link-capture-start'));
     expect(byTestId('link-capture-progress').textContent).toContain('Capturing on R1 eth1');
     first.unmount();
     await new Promise((resolve) => setTimeout(resolve, 5));
     expect(signal?.aborted).toBe(false);
 
-    render(LinkInspector, { props: { labPath: 'demo.json', edge: SPOKE_EDGE } });
+    renderInspector({ edge: SPOKE_EDGE });
     expect(byTestId('link-capture-progress')).toBeTruthy();
     await fireEvent.click(byTestId('link-capture-cancel'));
     await waitFor(() => expect(byTestId('link-capture-result').dataset.status).toBe('cancelled'));
@@ -776,9 +899,7 @@ describe('LinkInspector — focus and Escape', () => {
   });
 
   it('keeps focus in the panel after Save disables itself, so Escape still closes', async () => {
-    stubApi({
-      patch: (url) => json({ code: 200, status: 'success', message: 'ok', link: { id: url }, revision: 8 }),
-    });
+    stubApi();
     const onClose = vi.fn();
     renderInspector({ onClose });
     await fireEvent.input(byTestId('link-appearance-label'), { target: { value: 'uplink' } });
