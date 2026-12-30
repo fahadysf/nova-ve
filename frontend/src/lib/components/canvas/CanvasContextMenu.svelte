@@ -50,6 +50,7 @@
     Monitor, Pencil, Play, Plus, Power, PowerOff, Save, Settings2, Share2, SlidersHorizontal,
     Square, SquareTerminal, Trash2,
   } from 'lucide-svelte';
+  import type { CanvasHistoryDirection, CanvasHistoryState } from '$lib/services/canvasHistory';
   import { nodeOffersSnippetRun } from '$lib/services/consoleSnippetUi';
   import { anchoredMenu } from '$lib/services/menuPlacement';
   import {
@@ -70,6 +71,8 @@
   export let hasSnapshots: boolean;
   export let hasConfigBackups: boolean;
   export let actions: CanvasMenuActions;
+  export let historyState: CanvasHistoryState | null = null;
+  export let onHistoryTravel: (direction: CanvasHistoryDirection) => void = () => {};
 
   $: menuSharing = menuNetwork ? networkSharing(menuNetwork) : null;
   $: menuSnippetRoles = menuNode
@@ -78,6 +81,13 @@
   $: menuConfigurable = menuNetwork ? networkConfigurable(menuNetwork) : false;
   $: menuDhcp = menuNetwork ? dhcpToggle(menuNetwork) : null;
   $: menuDhcpPending = menuNetwork ? dhcpPending[menuNetwork.id] === true : false;
+  $: undoLabel = historyState?.undoLabel ? `Undo ${historyState.undoLabel}` : 'Undo';
+  $: redoLabel = historyState?.redoLabel ? `Redo ${historyState.redoLabel}` : 'Redo';
+
+  function travelHistory(direction: CanvasHistoryDirection) {
+    actions.close();
+    onHistoryTravel(direction);
+  }
 
   function consolePillLabel(mode: NodeData['console'] | null | undefined): string {
     if (!mode) return '';
@@ -121,6 +131,38 @@
         <span>{item.title}</span>
       </button>
     {/each}
+    {#if historyState}
+      <div class="mx-2 my-1 border-t border-gray-700"></div>
+      <button
+        type="button"
+        role="menuitem"
+        class="menu-item disabled:cursor-not-allowed disabled:opacity-50"
+        data-testid="pane-menu-undo"
+        title={undoLabel}
+        aria-keyshortcuts="Control+Z Meta+Z"
+        disabled={historyState.pending || !historyState.canUndo}
+        on:click|preventDefault|stopPropagation={() => travelHistory('undo')}
+      >
+        <span class="max-w-40 truncate">{undoLabel}</span>
+        <kbd class="shrink-0 text-[9px] text-gray-400" aria-hidden="true">Ctrl/Cmd+Z</kbd>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="menu-item disabled:cursor-not-allowed disabled:opacity-50"
+        data-testid="pane-menu-redo"
+        title={redoLabel}
+        aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z"
+        disabled={historyState.pending || !historyState.canRedo}
+        on:click|preventDefault|stopPropagation={() => travelHistory('redo')}
+      >
+        <span class="max-w-40 truncate">{redoLabel}</span>
+        <kbd class="shrink-0 text-[9px] text-gray-400" aria-hidden="true">Ctrl/Cmd+Shift+Z</kbd>
+      </button>
+      <div class="max-w-56 px-2 pb-1 pt-0.5 text-[10px] text-gray-400">
+        Undo covers moves, node names, and link styles.
+      </div>
+    {/if}
   {/if}
   {#if menu?.targetType === 'node'}
     <button type="button" class="menu-item" data-testid="node-menu-focus" on:click|preventDefault|stopPropagation={() => actions.focus(menu?.targetId ?? null)}>

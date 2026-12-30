@@ -20,7 +20,7 @@ from httpx import ASGITransport, AsyncClient
 from app.config import get_settings
 from app.dependencies import get_current_user
 from app.main import app
-from app.routers import labs
+from app.routers import lab_edits as lab_edits_router, labs
 from app.services import audit_service, lab_edits
 from app.services.cluster.protocol import ClusterError
 from app.services.cluster.registry import cluster_registry
@@ -948,6 +948,135 @@ async def refused(client, lab_root, trail, body, status, reason, text=""):
     return response.json()
 
 
+async def test_peer_link_appearance_is_atomic_and_reports_each_changed_field(client, lab_root, trail):
+    path = write_peer_lab(lab_root)
+    doc = saved(lab_root)
+    first, second = doc["links"]
+    first["runtime"] = {"attach_generation": 4}
+    second.update(style_override="orthogonal", color="#abc", width="3")
+    write_raw(lab_root, json.dumps(doc))
+    before = path.read_bytes()
+    body = batch(expected_lab_id=LAB_ID, link_appearance=[
+        {"link_id": "lnk_001", "style_override": "bezier", "label": "Peer", "color": ""},
+        {"link_id": "lnk_002", "style_override": None, "color": None},
+    ])
+    changes = [
+        {"link_id": "lnk_001", "field": "style_override", "before": None, "after": "bezier"},
+        {"link_id": "lnk_001", "field": "label", "before": "", "after": "Peer"},
+        {"link_id": "lnk_002", "field": "style_override", "before": "orthogonal", "after": None},
+        {"link_id": "lnk_002", "field": "color", "before": "#abc", "after": None},
+    ]
+    validated = await client.post(EDIT, json=body)
+    assert validated.status_code == 200, validated.text
+    assert validated.json()["data"]["diff"]["link_appearance"] == changes
+    assert path.read_bytes() == before and trail.audit == [] and trail.published == []
+
+    headers = {"Idempotency-Key": "peer-appearance"}
+    applied = await client.post(EDIT, params={"mode": "apply"}, json=body, headers=headers)
+    assert applied.status_code == 201, applied.text
+    data = applied.json()["data"]
+    assert data["revision"] == 8 and data["diff"]["link_appearance"] == changes
+    assert saved(lab_root)["links"] == [
+        first | {"style_override": "bezier", "label": "Peer"},
+        second | {"style_override": None, "color": None},
+    ]
+    assert saved(lab_root)["networks"]["2"]["implicit"] is True
+    assert trail.published == [(LAB, "topology_updated", {"revision": 8})]
+    assert len(trail.audit) == 1
+    assert trail.audit[0].detail["link_appearance"] == {"links": 2, "fields": 4}
+    assert "Peer" not in json.dumps(trail.audit[0].detail)
+
+    replayed = await client.post(EDIT, params={"mode": "apply"}, json=body, headers=headers)
+    assert replayed.status_code == 200, replayed.text
+    assert replayed.json()["data"] == data | {"replayed": True}
+    assert len(trail.audit) == len(trail.published) == 1
+
+    reverted = await client.post(EDIT, params={"mode": "apply"}, json=batch(
+        expected_revision=8, expected_lab_id=LAB_ID, link_appearance=[
+            {"link_id": "lnk_001", "style_override": None},
+            {"link_id": "lnk_002", "style_override": "orthogonal"},
+        ],
+    ))
+    assert reverted.status_code == 201, reverted.text
+    assert reverted.json()["data"]["revision"] == 9
+    assert saved(lab_root)["links"] == [first | {"label": "Peer"}, second | {"color": None}]
+
+
+@pytest.mark.parametrize("revision,identity,second,status,reason", [
+    (7, LAB_ID, "missing", 422, "invalid_edit"),
+    (7, LAB_ID, "lnk_001", 422, "invalid_edit"),
+    (6, LAB_ID, "lnk_002", 412, "stale_revision"),
+    (7, "replaced-lab", "lnk_002", 409, "lab_identity_changed"),
+])
+async def test_peer_link_appearance_refusal_preserves_both_halves(
+    client, lab_root, trail, revision, identity, second, status, reason,
+):
+    write_peer_lab(lab_root)
+    failure = await refused(client, lab_root, trail, batch(
+        expected_revision=revision, expected_lab_id=identity, link_appearance=[
+            {"link_id": "lnk_001", "style_override": "bezier"},
+            {"link_id": second, "style_override": "straight"},
+        ],
+    ), status, reason)
+    if reason == "invalid_edit":
+        assert failure["path"] == "link_appearance[1]"
+    if reason == "stale_revision":
+        assert failure["revision"] == 7
+
+
+async def test_link_appearance_accepts_long_imported_link_ids(client, lab_root):
+    link_id = "imported-link-" + "long-identifier-" * 6
+    link = _link(link_id, 1, 0, 1)
+    write_lab(lab_root, links=[link])
+    response = await client.post(EDIT, params={"mode": "apply"}, json=batch(
+        expected_lab_id=LAB_ID, link_appearance=[{"link_id": link_id, "style_override": "straight"}],
+    ))
+    assert response.status_code == 201, response.text
+    assert response.json()["data"]["diff"]["link_appearance"] == [
+        {"link_id": link_id, "field": "style_override", "before": None, "after": "straight"},
+    ]
+    assert saved(lab_root)["links"] == [link | {"style_override": "straight"}]
+
+
+async def test_link_appearance_reports_an_empty_diff_when_no_value_changes(client, lab_root):
+    write_peer_lab(lab_root)
+    response = await client.post(EDIT, json=batch(
+        expected_lab_id=LAB_ID, link_appearance=[{"link_id": "lnk_001", "style_override": None}],
+    ))
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["diff"]["link_appearance"] == []
+
+
+async def test_automation_edit_output_schema_keeps_its_existing_diff():
+    schema = lab_edits_router.EditResult.model_json_schema()
+    assert "link_appearance" not in schema["$defs"]["EditDiff"]["properties"]
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_link_appearance_requires_an_unambiguous_stored_link(client, lab_root, trail, duplicate):
+    doc = _document()
+    if duplicate:
+        doc["links"][1]["id"] = "lnk_001"
+    else:
+        del doc["links"]
+    write_raw(lab_root, json.dumps(doc))
+    await refused(client, lab_root, trail, batch(expected_lab_id=LAB_ID, link_appearance=[
+        {"link_id": "lnk_001", "style_override": "bezier"},
+    ]), 422, "invalid_edit", "is not unique" if duplicate else "has no link")
+
+
+@pytest.mark.parametrize("identity,appearance", [
+    (None, [{"link_id": "lnk_001", "style_override": None}]),
+    (LAB_ID, [{"link_id": "lnk_001"}]),
+    (LAB_ID, [{"link_id": "lnk_001", "style_override": "default"}]),
+    (LAB_ID, [{"link_id": "lnk_001", "style_override": "bezier"}] * 201),
+])
+async def test_link_appearance_rejects_invalid_batches(client, lab_root, trail, identity, appearance):
+    write_peer_lab(lab_root)
+    await refused(client, lab_root, trail, batch(expected_lab_id=identity, link_appearance=appearance),
+                  422, "invalid_batch")
+
+
 async def test_removals_are_reviewed_then_saved_as_one_revision(client, lab_root, trail, bridges, monkeypatch):
     write_lab(lab_root)
     before = (lab_root / LAB).read_bytes()
@@ -1208,6 +1337,7 @@ async def test_a_receipt_saved_before_removals_existed_still_replays(client, lab
     again = await client.post(EDIT, params={"mode": "apply"}, json=body, headers=headers)
     assert again.status_code == 200, again.text
     assert again.json()["data"]["diff"]["removed"] == {"nodes": [], "networks": [], "links": []}
+    assert "link_appearance" not in again.json()["data"]["diff"]
 
 
 async def test_a_replaced_lab_loses_nothing(client, lab_root, trail, bridges):

@@ -6,6 +6,7 @@ import { dragLinkStore, getDragLinkSnapshot, type DragLinkSnapshot } from '$lib/
 import { labState, type LabEditorState } from '$lib/stores/labState';
 import { toastStore } from '$lib/stores/toasts';
 import type { Link, LinkStyle } from '$lib/types';
+import type { CanvasLinkAppearanceChange } from './canvasHistoryWire';
 import { createdFromLinkResponse, type LinkCreateResponse } from './linkCreate';
 
 export interface CanvasLinkConfirmationDetail {
@@ -20,6 +21,7 @@ interface CanvasLinkMutationOptions {
   isCurrentLab: () => boolean;
   getLinkIndexesForEdge: (edgeId: string) => number[];
   adoptRevision: (response: unknown) => boolean;
+  saveLinkAppearance: (changes: CanvasLinkAppearanceChange[]) => Promise<number | null>;
   recalculateNetworks: () => void;
   publishFlowState: () => void;
   requestSnapshot: () => void;
@@ -34,6 +36,7 @@ export function createCanvasLinkMutations({
   isCurrentLab,
   getLinkIndexesForEdge,
   adoptRevision,
+  saveLinkAppearance,
   recalculateNetworks,
   publishFlowState,
   requestSnapshot,
@@ -113,36 +116,38 @@ export function createCanvasLinkMutations({
     const indexes = getLinkIndexesForEdge(edgeId);
     if (indexes.length === 0) return;
 
-    const updateIndexes = new Set(indexes);
     const targets = indexes
       .map((index) => readState().links[index])
       .filter((link): link is Link => !!link?.id);
-    if (targets.length === 0) return;
-
-    labState.setLinks(readState().links.map((link, i) =>
-      updateIndexes.has(i) ? { ...link, style_override: style } : link
-    ));
-    publishFlowState();
-
-    // tmp_ ids are placeholders for in-flight POST /links; the eventual
-    // server response will carry the override, so skip the PATCH.
+    // Temp IDs belong to the pending create. Keep their local preview
+    // without including them in a guarded write or a history entry.
     const persistedTargets = targets.filter((link) => !String(link.id).startsWith('tmp_'));
+    if (persistedTargets.length !== targets.length) {
+      const temporaryIds = new Set(targets
+        .filter((link) => String(link.id).startsWith('tmp_'))
+        .map((link) => link.id));
+      labState.setLinks(readState().links.map((link) =>
+        temporaryIds.has(link.id) ? { ...link, style_override: style } : link
+      ));
+      publishFlowState();
+    }
     if (persistedTargets.length === 0) return;
 
     try {
-      const responses = await Promise.all(
-        persistedTargets.map((link) =>
-          apiRequest(`/labs/${getLabId()}/links/${encodeURIComponent(link.id)}`, {
-            method: 'PATCH',
-            body: { style_override: style },
-            suppressToast: true,
-          })
-        )
-      );
-      responses.forEach(adoptRevision);
+      await saveLinkAppearance(persistedTargets.map((link) => ({
+        link_id: String(link.id),
+        style_override: style,
+      })));
     } catch (error) {
       if (!isCurrentLab()) return;
-      requestSnapshot();
+      // A guard conflict already surfaces the canvas reload message.
+      if (error instanceof ApiError && [error.statusCode, error.responseCode].some(
+        (code) => code === 409 || code === 412
+      )) return;
+      // The server may have committed before a transport failure.
+      if (!(error instanceof ApiError) || error.statusCode === 0 || error.statusCode >= 500) {
+        requestSnapshot();
+      }
       const message = error instanceof Error ? error.message : 'Failed to update link style';
       toastStore.push(message, 'error');
     }

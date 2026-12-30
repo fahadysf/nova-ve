@@ -4,7 +4,7 @@
 import { apiRequest } from '$lib/api';
 import { labState, type LabEditorState } from '$lib/stores/labState';
 import { toastStore } from '$lib/stores/toasts';
-import type { NodeBatchCreateResult, NodeData } from '$lib/types';
+import type { ApiResponse, NodeBatchCreateResult, NodeData } from '$lib/types';
 
 type NodeTarget = { id: number; name: string };
 
@@ -21,6 +21,7 @@ interface CanvasNodeMutationOptions {
   readState: () => LabEditorState;
   getLabId: () => string;
   isCanvasDestroyed: () => boolean;
+  saveCanvasNode: (nodeId: number, body: Record<string, unknown>) => Promise<ApiResponse<NodeData> | null>;
   adoptRevision: (response: unknown) => boolean;
   recalculateNetworks: () => void;
   publishFlowState: () => void;
@@ -44,6 +45,7 @@ export function createCanvasNodeMutations({
   readState,
   getLabId,
   isCanvasDestroyed,
+  saveCanvasNode,
   adoptRevision,
   recalculateNetworks,
   publishFlowState,
@@ -295,10 +297,8 @@ export function createCanvasNodeMutations({
         // path so the network and topology snapshots stay consistent.
         dispatchCanvasChange('paired-create', {});
       } else {
-        const response = await apiRequest<NodeData>(`/labs/${getLabId()}/nodes/${event.detail.nodeId}`, {
-          method: 'PUT',
-          body: event.detail.payload,
-        });
+        const response = await saveCanvasNode(event.detail.nodeId, event.detail.payload);
+        if (!response) return;
         if (!adoptRevision(response)) {
           nodeModal.close();
           return;

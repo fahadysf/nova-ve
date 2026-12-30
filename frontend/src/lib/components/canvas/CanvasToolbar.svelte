@@ -22,13 +22,23 @@
 
 <script lang="ts">
   import { Panel } from '@xyflow/svelte';
-  import { ChevronLeft, LocateFixed, Lock, LockOpen, Plus, Search, ZoomIn, ZoomOut } from 'lucide-svelte';
+  import {
+    ChevronLeft, LocateFixed, Lock, LockOpen, Plus, Redo2, Search, Undo2, ZoomIn, ZoomOut,
+  } from 'lucide-svelte';
   import ThemeToggle from '$lib/components/ThemeToggle.svelte';
+  import type { CanvasHistoryDirection, CanvasHistoryState } from '$lib/services/canvasHistory';
 
   export let canvasLocked: boolean;
   export let addMenuStep: CanvasAddMenuStep;
   export let networkPaletteItems: CanvasNetworkPaletteItem[];
   export let actions: CanvasToolbarActions;
+  export let historyState: CanvasHistoryState | null = null;
+  export let onHistoryTravel: (direction: CanvasHistoryDirection) => void = () => {};
+
+  const historyButtonClass = 'inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition enabled:hover:border-blue-500/40 enabled:hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500 disabled:cursor-not-allowed disabled:opacity-40';
+
+  $: undoLabel = historyState?.undoLabel ? `Undo ${historyState.undoLabel}` : 'Undo';
+  $: redoLabel = historyState?.redoLabel ? `Redo ${historyState.redoLabel}` : 'Redo';
 </script>
 
 <Panel position="bottom-left">
@@ -190,6 +200,34 @@
       >
         <Plus class="h-5 w-5" />
       </button>
+      {#if historyState}
+        <div class="flex gap-1 rounded-2xl border border-gray-700 bg-gray-900/95 p-1 shadow-2xl shadow-black/30 backdrop-blur">
+          <button
+            type="button"
+            class={historyButtonClass}
+            data-testid="canvas-undo"
+            title={`${undoLabel} (Ctrl/Cmd+Z)`}
+            aria-label={undoLabel}
+            aria-keyshortcuts="Control+Z Meta+Z"
+            disabled={canvasLocked || historyState.pending || !historyState.canUndo}
+            on:click={() => onHistoryTravel('undo')}
+          >
+            <Undo2 class="h-4 w-4" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            class={historyButtonClass}
+            data-testid="canvas-redo"
+            title={`${redoLabel} (Ctrl/Cmd+Shift+Z)`}
+            aria-label={redoLabel}
+            aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z"
+            disabled={canvasLocked || historyState.pending || !historyState.canRedo}
+            on:click={() => onHistoryTravel('redo')}
+          >
+            <Redo2 class="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+      {/if}
     {/if}
   </div>
 </Panel>

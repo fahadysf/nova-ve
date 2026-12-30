@@ -76,7 +76,16 @@
     createLayoutDebouncer,
     LayoutConflictError,
     type LayoutDebouncer,
+    type LayoutPayload,
+    type LayoutNodePosition,
+    type LayoutNetworkPosition,
   } from '$lib/services/labApi';
+  import { createCanvasHistory, type CanvasHistoryDirection, type CanvasHistoryEntry } from '$lib/services/canvasHistory';
+  import { createCanvasHistoryRevision } from '$lib/services/canvasHistoryRevision';
+  import {
+    applySavedLinkAppearance, canvasHistoryHeaders, canvasLinkStyle, type CanvasAppearanceReceipt, type CanvasHistoryPatch,
+    type CanvasLinkAppearance, type CanvasLinkAppearanceChange, type CanvasMoveChange, type CanvasRevision,
+  } from '$lib/services/canvasHistoryWire';
   import type { NodeBox } from '$lib/services/portLayout';
   import { mountCanvasConnections } from '$lib/services/canvasConnections';
   import { labState, type LabEditorState } from '$lib/stores/labState';
@@ -101,6 +110,7 @@
     type DragLinkSnapshot,
   } from '$lib/stores/dragLink';
   import type {
+    ApiResponse,
     ConfigCapabilities,
     LabDefaults,
     LabViewport,
@@ -204,25 +214,118 @@
     return true;
   }
 
+  const history = createCanvasHistory<CanvasHistoryPatch>(replayHistory);
+  const historyRevision = createCanvasHistoryRevision(history.clear);
+  type LayoutResponse = ApiResponse<{ positions?: CanvasMoveChange[] }>;
+  type NodeEditResponse = ApiResponse<NodeData> & { rename?: { before: string; after: string } };
+  let historyTravelBusy = false;
+  $: visibleHistory = {
+    ...$history,
+    pending: $history.pending || historyTravelBusy || !!activeNodeDrag || nodeSearchOpen || !!linkInspector,
+  };
   let layoutRevision: number | null = null;
-  $: if (!canvasDestroyed && $labState.labId === labId) layoutRevision = $labState.revision;
+  let layoutGuard: CanvasRevision | null = null;
+  type MoveGesture = { order: number; stoppedAt: number };
+  let moveSequence = 0;
+  const pendingMoves = new Map<string, MoveGesture>();
+  const canvasLabPath = labId;
+
+  function currentHistoryRevision(state: LabEditorState): CanvasRevision | null {
+    const id = state.meta?.id;
+    return state.labId === canvasLabPath && id && typeof state.revision === 'number'
+      ? { labId: id, revision: state.revision }
+      : null;
+  }
+
+  function historyConflict(error: unknown) {
+    return error instanceof ApiError && (
+      error.statusCode === 412 || error.responseCode === 412 ||
+      error.statusCode === 409 || error.responseCode === 409
+    );
+  }
+
+  onMount(() => labState.subscribe((state) => {
+    const next = currentHistoryRevision(state);
+    if (state.labId === canvasLabPath) {
+      if (layoutGuard && next && next.labId !== layoutGuard.labId) {
+        layoutDebouncer.cancel();
+        pendingMoves.clear();
+        closeMenu();
+        linkInspector = null;
+        selectedEdgeId = null;
+        if (nodeModalMode === 'edit') {
+          nodeModalOpen = false;
+          nodeModalNode = null;
+        }
+      }
+      layoutRevision = state.revision;
+      layoutGuard = next;
+    }
+    historyRevision.observe(next);
+  }));
+
+  function historyWrite<T>(
+    request: (guard: CanvasRevision) => Promise<T>,
+    revisionOf: (result: T) => number | undefined,
+    adopt: (result: T) => void,
+    replay = false,
+  ) {
+    return historyRevision.run((guard) => {
+      if (replay && canvasDestroyed) throw new Error('The canvas is closed.');
+      return request(guard);
+    }, revisionOf, (result) => {
+      if (canvasDestroyed) return;
+      adoptRevision({ revision: revisionOf(result) });
+      adopt(result);
+    }, historyConflict, replay);
+  }
+
+  function requestLayout(
+    payload: LayoutPayload, guard?: CanvasRevision, strict = false, revision = layoutRevision,
+  ) {
+    return apiRequest<LayoutResponse['data']>(`/labs/${canvasLabPath}/layout${strict ? '?strict_positions=true' : ''}`, {
+      method: 'PUT',
+      body: { ...payload },
+      headers: guard ? canvasHistoryHeaders(guard)
+        : revision === null ? undefined : { 'If-Match': String(revision) },
+      suppressToast: true,
+    });
+  }
 
   const layoutDebouncer: LayoutDebouncer = createLayoutDebouncer(labId, {
     delayMs: 500,
-    // #245: guard writes with the store's revision; the response carries the
-    // post-write revision so the next write is checked against fresh state.
     versionProvider: () => layoutRevision,
+    identityProvider: () => layoutGuard?.labId,
+    request: async (_path, request) => {
+      const gestures = takeMoveGestures(request.body);
+      if (canvasDestroyed || !currentHistoryRevision(get(labState))) {
+        // Preserve the outgoing lab's guarded flush when navigating away.
+        const result = await requestLayout(request.body, layoutGuard ?? undefined);
+        forgetSentMoveGestures(gestures);
+        return result;
+      }
+      const result = await historyWrite(
+        (guard) => requestLayout(request.body, guard),
+        (response) => response.revision,
+        (response) => recordMoves(response.data?.positions ?? [], gestures),
+      );
+      forgetSentMoveGestures(gestures);
+      return result;
+    },
     onApplied: (result) => {
-      const revision = (result as { revision?: unknown } | null)?.revision;
-      if (typeof revision === 'number') layoutRevision = Math.max(layoutRevision ?? revision, revision);
       if (!canvasDestroyed && $labState.labId === labId) adoptRevision(result);
     },
     onError: (err) => {
       if (canvasDestroyed || $labState.labId !== labId) return;
-      if (err instanceof LayoutConflictError) {
-        // The payload requeued; the page re-adopts the server snapshot
-        // (keeping our pending positions) and retries the flush with the
-        // fresh revision via the 'layout-conflict' handler.
+      if (err instanceof ApiError && err.reason === 'lab_identity_changed') {
+        layoutDebouncer.cancel();
+        pendingMoves.clear();
+        showHistoryConflict();
+        return;
+      }
+      if (err instanceof LayoutConflictError || historyConflict(err)) {
+        // Ordinary layout writes retain the existing reconcile-and-retry
+        // path. Their rejected revision cannot contribute to history.
         toastStore.push('Lab changed in another session — reloading latest state.', 'error');
         dispatchCanvasChange('layout-conflict');
         return;
@@ -231,6 +334,221 @@
       toastStore.push(message, 'error');
     },
   });
+
+  function takeMoveGestures(payload: LayoutPayload) {
+    const sent = new Map<string, MoveGesture>();
+    const keys = [
+      ...(payload.nodes ?? []).map(({ id }) => `node:${id}`),
+      ...(payload.networks ?? []).map(({ id }) => `network:${id}`),
+    ];
+    for (const key of keys) {
+      const gesture = pendingMoves.get(key);
+      if (gesture) sent.set(key, gesture);
+    }
+    return sent;
+  }
+
+  function forgetSentMoveGestures(sent: Map<string, MoveGesture>) {
+    for (const [key, gesture] of sent) {
+      if (pendingMoves.get(key) === gesture) pendingMoves.delete(key);
+    }
+  }
+
+  function recordMoves(positions: CanvasMoveChange[], gestures: Map<string, MoveGesture>) {
+    const grouped = new Map<number, { positions: CanvasMoveChange[]; stoppedAt: number }>();
+    for (const [index, position] of positions.entries()) {
+      const key = `${position.kind}:${position.id}`;
+      const { order, stoppedAt } = gestures.get(key) ?? { order: moveSequence + index + 1, stoppedAt: Date.now() };
+      const group = grouped.get(order) ?? { positions: [], stoppedAt };
+      group.positions.push(position);
+      grouped.set(order, group);
+    }
+    // Transport batches can include several gestures. Keep separate drags
+    // independent and replay each selection gesture as one atomic move.
+    for (const [, { positions: group, stoppedAt }] of [...grouped].sort(([left], [right]) => left - right)) {
+      const targets = group.map(({ kind, id }) => `${kind}:${id}`).sort();
+      history.record({
+        label: group.length > 1 ? 'move selection' : `move ${group[0].kind}`,
+        before: { kind: 'move', positions: group.map(({ kind, id, before }) => ({ kind, id, ...before })) },
+        after: { kind: 'move', positions: group.map(({ kind, id, after }) => ({ kind, id, ...after })) },
+        coalesceKey: targets.join(','),
+      }, stoppedAt);
+    }
+  }
+
+  function requireHistoryLab(guard: CanvasRevision, expectedLabId: string | undefined) {
+    if (expectedLabId && expectedLabId !== guard.labId) {
+      throw new ApiError('A different lab now occupies this path.', { statusCode: 412, reason: 'lab_identity_changed' });
+    }
+  }
+
+  function showHistoryConflict() {
+    toastStore.push('Lab changed in another session — reloading latest state.', 'error');
+    dispatch('snapshot-needed');
+  }
+
+  function requestNodeEdit(nodeId: number, body: Record<string, unknown>, guard?: CanvasRevision) {
+    return apiRequest<NodeData>(`/labs/${labId}/nodes/${nodeId}`, {
+      method: 'PUT',
+      body,
+      headers: guard ? canvasHistoryHeaders(guard) : undefined,
+      suppressToast: !!guard,
+    }) as Promise<NodeEditResponse>;
+  }
+
+  async function saveCanvasNode(nodeId: number, body: Record<string, unknown>) {
+    const previous = currentHistoryRevision(get(labState));
+    const intendedLabId = nodeModalLabId ?? previous?.labId;
+    if (!previous && !intendedLabId) return requestNodeEdit(nodeId, body);
+    await layoutDebouncer.flush();
+    try {
+      return await historyWrite(
+        (guard) => {
+          requireHistoryLab(guard, intendedLabId);
+          return requestNodeEdit(nodeId, body, guard);
+        },
+        (result) => result.revision,
+        ({ rename }) => {
+          if (!rename) return;
+          history.record({
+            label: 'rename node',
+            before: { kind: 'rename', id: nodeId, name: rename.before },
+            after: { kind: 'rename', id: nodeId, name: rename.after },
+          });
+        },
+      );
+    } catch (error) {
+      if (!canvasDestroyed && $labState.labId === labId) {
+        if (historyConflict(error)) showHistoryConflict();
+        else toastStore.push(error instanceof Error ? error.message : 'Could not save node settings.', 'error');
+      }
+      return null;
+    }
+  }
+
+  function requestAppearance(changes: CanvasLinkAppearanceChange[], guard: CanvasRevision) {
+    return apiRequest<CanvasAppearanceReceipt>(`/labs/${labId}/edits?mode=apply`, {
+      method: 'POST',
+      body: {
+        expected_revision: guard.revision,
+        expected_lab_id: guard.labId,
+        link_appearance: changes,
+      },
+      suppressToast: true,
+    });
+  }
+
+  function adoptAppearance(result: ApiResponse<CanvasAppearanceReceipt>, record: boolean) {
+    const changes = result.data.diff.link_appearance;
+    const byLink = new Map<string, CanvasLinkAppearance>();
+    const before: CanvasLinkAppearanceChange[] = [];
+    const after: CanvasLinkAppearanceChange[] = [];
+    for (const change of changes) {
+      let patch = byLink.get(change.link_id);
+      if (!patch) {
+        patch = {};
+        byLink.set(change.link_id, patch);
+      }
+      if (change.field === 'style_override') {
+        patch.style_override = canvasLinkStyle(change.after);
+        const original = canvasLinkStyle(change.before);
+        if (original !== patch.style_override) {
+          before.push({ link_id: change.link_id, style_override: original });
+          after.push({ link_id: change.link_id, style_override: patch.style_override });
+        }
+      } else {
+        patch[change.field] = typeof change.after === 'string' ? change.after : '';
+      }
+    }
+    if (!byLink.size) return;
+    labState.setLinks(get(labState).links.map((link) => {
+      const patch = byLink.get(String(link.id));
+      return patch ? applySavedLinkAppearance(link, patch) : link;
+    }));
+    if (record && before.length) {
+      history.record({
+        label: 'change link style',
+        before: { kind: 'style', changes: before },
+        after: { kind: 'style', changes: after },
+      });
+    }
+  }
+
+  async function saveLinkAppearance(changes: CanvasLinkAppearanceChange[], expected?: CanvasRevision) {
+    const previous = currentHistoryRevision(get(labState));
+    const intendedLabId = expected?.labId ?? previous?.labId;
+    const continuous = historyRevision.continuity();
+    await layoutDebouncer.flush();
+    const reviewed = expected && expected.labId === previous?.labId &&
+      expected.revision === previous.revision && continuous()
+      ? currentHistoryRevision(get(labState)) ?? expected
+      : expected;
+    try {
+      const result = await historyWrite(
+        (guard) => {
+          requireHistoryLab(guard, intendedLabId);
+          if (reviewed && guard.revision !== reviewed.revision) {
+            throw new ApiError('Link settings changed. Reload and review before saving.', { statusCode: 412 });
+          }
+          return requestAppearance(changes, guard);
+        },
+        (response) => response.data.revision,
+        (response) => adoptAppearance(response, true),
+      );
+      if (!result && !canvasDestroyed) dispatch('snapshot-needed');
+      return result?.data.revision ?? null;
+    } catch (error) {
+      if (!canvasDestroyed && historyConflict(error)) showHistoryConflict();
+      throw error;
+    }
+  }
+
+  async function replayHistory(entry: CanvasHistoryEntry<CanvasHistoryPatch>, direction: CanvasHistoryDirection) {
+    const patch = direction === 'undo' ? entry.before : entry.after;
+    try {
+      if (patch.kind === 'move') {
+        const nodes: LayoutNodePosition[] = [];
+        const networks: LayoutNetworkPosition[] = [];
+        for (const { kind, id, left, top } of patch.positions) {
+          (kind === 'node' ? nodes : networks).push({ id, left, top });
+        }
+        return !!await historyWrite(
+          (guard) => requestLayout({ nodes, networks }, guard, true),
+          (result) => result.revision,
+          () => {
+            const { nodeIds, networkIds } = layoutDebouncer.pendingPositionIds();
+            for (const { kind, id, left, top } of patch.positions) {
+              if (!(kind === 'node' ? nodeIds : networkIds).has(id)) {
+                labState.applyDragStop(kind, id, left, top);
+              }
+            }
+          },
+          true,
+        );
+      }
+      if (patch.kind === 'rename') {
+        return !!await historyWrite(
+          (guard) => requestNodeEdit(patch.id, { name: patch.name }, guard),
+          (result) => result.revision,
+          (result) => labState.upsertNode(patch.id, result.data),
+          true,
+        );
+      }
+      return !!await historyWrite(
+        (guard) => requestAppearance(patch.changes, guard),
+        (result) => result.data.revision,
+        (result) => adoptAppearance(result, false),
+        true,
+      );
+    } catch (error) {
+      if (!canvasDestroyed) {
+        if (historyConflict(error)) showHistoryConflict();
+        else toastStore.push(error instanceof Error ? error.message : 'Could not apply canvas history.', 'error');
+      }
+      return false;
+    }
+  }
+
   let dragLinkSourceAnchor: { x: number; y: number } | null = null;
   const defaultTemplateCapabilities: TemplateCapabilities = {
     hotplug: true,
@@ -350,6 +668,7 @@
   let nodeModalOpen = false;
   let nodeModalMode: 'create' | 'edit' = 'create';
   let nodeModalNode: NodeData | null = null;
+  let nodeModalLabId: string | undefined;
   let nodeModalSubmitting = false;
   let nodeCreateAnchor = { x: 200, y: 200 };
 
@@ -829,8 +1148,45 @@
     clearLocateFlash();
   }
 
+  function canTravelHistory() {
+    return !canvasDestroyed && !!canvasElement && canSearchCanvas() && !nodeSearchOpen && !linkInspector;
+  }
+
+  async function travelHistory(direction: CanvasHistoryDirection) {
+    if (!canTravelHistory() || historyTravelBusy) return;
+    historyTravelBusy = true;
+    try {
+      await layoutDebouncer.flush();
+      if (!canTravelHistory() || layoutDebouncer.pending()) return;
+      await history[direction]();
+    } finally {
+      historyTravelBusy = false;
+    }
+  }
+
+  function travelHistoryFromControl(direction: CanvasHistoryDirection) {
+    if (!canTravelHistory() || historyTravelBusy) return;
+    canvasElement.focus({ preventScroll: true });
+    void travelHistory(direction);
+  }
+
+  function handleCanvasHistoryKey(event: KeyboardEvent) {
+    if (
+      event.key.toLowerCase() !== 'z' || (!event.ctrlKey && !event.metaKey) ||
+      event.altKey || event.isComposing || event.defaultPrevented || !canTravelHistory()
+    ) return false;
+    const target = event.composedPath()[0];
+    if (target !== canvasElement && (!(target instanceof Element) || !target.closest(
+      '.svelte-flow__pane, .svelte-flow__node, .svelte-flow__edge'
+    ) || target.closest('input, textarea, select, button, [contenteditable], [role="textbox"]'))) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) void travelHistory(event.shiftKey ? 'redo' : 'undo');
+    return true;
+  }
+
   function handleCanvasKeyDown(event: KeyboardEvent) {
-    if (handleCanvasNudge(event)) return;
+    if (handleCanvasNudge(event) || handleCanvasHistoryKey(event)) return;
     if (nodeSearchOpen && event.key === 'Escape' && !event.isComposing && canSearchCanvas()) {
       event.preventDefault();
       event.stopPropagation();
@@ -1159,6 +1515,7 @@
 
     closeMenu();
     nodeModalMode = 'edit';
+    nodeModalLabId = get(labState).meta?.id;
     nodeModalNode = deepClone(node);
     nodeModalOpen = true;
     if (zenMode) zenDialog = 'node';
@@ -1433,18 +1790,19 @@
     const delta = guides ? resolveSnapDelta(guides) : { x: 0, y: 0 };
     finishNodeDrag();
 
+    const gesture = { order: ++moveSequence, stoppedAt: Date.now() };
     let needsPreviewCorrection = false;
     for (const node of moved) {
       if (!decodeId(node.id)) continue;
       const x = Math.round(node.position.x + delta.x);
       const y = Math.round(node.position.y + delta.y);
       if (x !== node.position.x || y !== node.position.y) needsPreviewCorrection = true;
-      adoptCanvasPosition(node.id, { x, y });
+      adoptCanvasPosition(node.id, { x, y }, gesture);
     }
     if (needsPreviewCorrection) publishFlowState();
   }
 
-  function adoptCanvasPosition(id: string, position: { x: number; y: number }): void {
+  function adoptCanvasPosition(id: string, position: { x: number; y: number }, gesture: MoveGesture) {
     const decoded = decodeId(id);
     if (!decoded) return;
 
@@ -1453,11 +1811,13 @@
     // The layout debouncer retains the pending positions across snapshots
     // and sends one revision-guarded batch after the gesture settles.
     if (!labState.applyDragStop(decoded.type, decoded.id, left, top)) return;
+    pendingMoves.set(`${decoded.type}:${decoded.id}`, gesture);
     if (decoded.type === 'node') layoutDebouncer.pushNodePosition(decoded.id, left, top);
     else layoutDebouncer.pushNetworkPosition(decoded.id, left, top);
   }
 
   const heldNudgeKeys = new Set<string>();
+  let nudgeGestureOrder = 0;
 
   function releaseHeldNudges() {
     if (heldNudgeKeys.size === 0) return;
@@ -1486,13 +1846,17 @@
     event.stopPropagation();
     // The first OS repeat can take longer than the 500 ms write debounce.
     // Buffer positions during the hold and start the write timer on release.
-    if (heldNudgeKeys.size === 0) layoutDebouncer.setTimerPaused(true);
+    if (heldNudgeKeys.size === 0) {
+      nudgeGestureOrder = ++moveSequence;
+      layoutDebouncer.setTimerPaused(true);
+    }
     heldNudgeKeys.add(event.key);
+    const gesture = { order: nudgeGestureOrder, stoppedAt: Date.now() };
     for (const node of selected) {
       adoptCanvasPosition(node.id, {
         x: node.position.x + delta.x,
         y: node.position.y + delta.y,
-      });
+      }, gesture);
     }
     return true;
   }
@@ -1536,6 +1900,7 @@
     getLabId: () => labId,
     isCurrentLab: () => !canvasDestroyed && $labState.labId === labId,
     getLinkIndexesForEdge,
+    saveLinkAppearance,
     adoptRevision,
     recalculateNetworks,
     publishFlowState,
@@ -1815,6 +2180,7 @@
     readState: () => $labState,
     getLabId: () => labId,
     isCanvasDestroyed: () => canvasDestroyed,
+    saveCanvasNode,
     adoptRevision,
     recalculateNetworks,
     publishFlowState,
@@ -2255,6 +2621,7 @@
 
   onDestroy(() => {
     canvasDestroyed = true;
+    history.clear();
     resetNodeSearch();
     cancelIolExports();
     finishNodeDrag();
@@ -2441,7 +2808,8 @@
       {retryFailedLabNode}
     />
 
-    <CanvasToolbar {canvasLocked} {addMenuStep} {networkPaletteItems} actions={toolbarActions} />
+    <CanvasToolbar {canvasLocked} {addMenuStep} {networkPaletteItems} actions={toolbarActions}
+      historyState={zenMode ? null : visibleHistory} onHistoryTravel={travelHistoryFromControl} />
     {#if selectedFlowNodes.length && !zenMode && !nodeSearchOpen && addMenuStep === 'closed'}
       <CanvasSelectionActions
         count={selectedFlowNodes.length}
@@ -2480,7 +2848,7 @@
   {/if}
 
   {#if !zenMode && selectedEdgeId}
-    <div class="absolute bottom-4 left-4 z-20 rounded-xl border border-gray-700 bg-gray-900/95 p-3 text-xs text-gray-200 shadow-lg shadow-black/20 backdrop-blur">
+    <div class="absolute bottom-[4.5rem] left-[4.25rem] z-20 rounded-xl border border-gray-700 bg-gray-900/95 p-3 text-xs text-gray-200 shadow-lg shadow-black/20 backdrop-blur">
       <div class="text-[10px] uppercase tracking-[0.05em] text-gray-500">Selected Link</div>
       <button
         type="button"
@@ -2524,6 +2892,8 @@
       hasSnapshots={menuNode ? supportsIolSnapshots(menuNode) : false}
       hasConfigBackups={menuNode ? supportsConfigBackups(menuNode) : false}
       actions={menuActions}
+      historyState={zenMode || canvasLocked ? null : visibleHistory}
+      onHistoryTravel={travelHistoryFromControl}
     />
   {/if}
 
@@ -2538,6 +2908,7 @@
         initialSection={linkInspector.section}
         returnFocusTo={linkInspector.returnFocus}
         onClose={closeLinkInspector}
+        onSaveAppearance={saveLinkAppearance}
         onSnapshotNeeded={() => dispatch('snapshot-needed')}
         onRevision={(revision) => adoptRevision({ revision })}
       />

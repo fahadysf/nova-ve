@@ -14,9 +14,8 @@
   import { get } from 'svelte/store';
   import type { Edge } from '@xyflow/svelte';
   import { X } from 'lucide-svelte';
-  import { apiRequest } from '$lib/api';
   import LinkAdvancedImpairment from './LinkAdvancedImpairment.svelte';
-  import { labState } from '$lib/stores/labState';
+  import { labState, type LabEditorState } from '$lib/stores/labState';
   import { hostCaptureStore } from '$lib/services/cluster';
   import {
     CAPTURE_DURATION_CHOICES_S,
@@ -41,6 +40,7 @@
     describeRuntimeFailure,
     directionOptions,
     edgeEndpoints,
+    edgeLinkIds,
     impairmentTargets,
     postLinkRuntime,
     profileOf,
@@ -64,6 +64,10 @@
     type AdvancedErrors,
     type AdvancedInput,
   } from '$lib/services/linkAdvancedImpairment';
+  import {
+    CANVAS_APPEARANCE_FIELDS, canvasAppearancePreview,
+    type CanvasLinkAppearance, type CanvasLinkAppearanceChange, type CanvasPreviewLink, type CanvasRevision,
+  } from '$lib/services/canvasHistoryWire';
   import type { Link, LinkControl, LinkStyle } from '$lib/types';
 
   export let labPath: string;
@@ -77,6 +81,10 @@
   export let onClose: () => void = () => {};
   /** Ask the page to re-read the lab (Reload and review after a conflict). */
   export let onSnapshotNeeded: () => void = () => {};
+  export let onSaveAppearance: (
+    changes: CanvasLinkAppearanceChange[],
+    expected?: CanvasRevision,
+  ) => Promise<number | null>;
   /** Adopt a post-write lab revision; the canvas passes its own guard. */
   export let onRevision: (revision: number) => void = (revision) => {
     const current = get(labState).revision;
@@ -507,11 +515,10 @@
   // ── appearance ───────────────────────────────────────────────────────────
   type Appearance = { label: string; color: string; style_override: LinkStyle | null };
   const edgeData = (edge.data ?? {}) as { label?: string; color?: string; style_override?: LinkStyle | null };
-  let appearanceOriginal: Appearance = {
-    label: edgeData.label ?? '',
-    color: edgeData.color ?? '',
-    style_override: edgeData.style_override ?? null,
-  };
+  const openingLabId = get(labState).meta?.id;
+  let appearanceGuard: CanvasRevision | undefined;
+  let savedLinkAppearances = new Map<string, Appearance>();
+  let appearanceOriginal: Appearance = readAppearance(edgeData);
   let linkLabel = appearanceOriginal.label;
   let linkColor = appearanceOriginal.color;
   let routing: '' | LinkStyle = appearanceOriginal.style_override ?? '';
@@ -521,9 +528,8 @@
   let lastCustomColor = /^#[0-9a-f]{6}$/i.test(linkColor) ? linkColor : FALLBACK_PICKER_COLOR;
 
   $: currentAppearance = { label: linkLabel, color: linkColor, style_override: routing || null } satisfies Appearance;
-  $: appearanceDirty = currentAppearance.label !== appearanceOriginal.label
-    || currentAppearance.color !== appearanceOriginal.color
-    || currentAppearance.style_override !== appearanceOriginal.style_override;
+  $: appearanceChanges = changedAppearance(appearanceOriginal, currentAppearance);
+  $: appearanceDirty = Object.keys(appearanceChanges).length > 0;
   $: pickerColor = /^#[0-9a-f]{6}$/i.test(linkColor) ? linkColor : lastCustomColor;
   $: defaultStyle = ((edge.data ?? {}) as { default_style?: LinkStyle }).default_style ?? 'orthogonal';
 
@@ -533,27 +539,87 @@
     straight: 'Straight',
   };
 
-  function appearanceLinkIds(): Set<string> {
-    return new Set((info?.endpoints ?? []).map((endpoint) => endpoint.linkId));
+  function readAppearance(values: CanvasLinkAppearance): Appearance {
+    return {
+      label: values.label ?? '',
+      color: values.color ?? '',
+      style_override: values.style_override ?? null,
+    };
   }
 
-  /** Live preview on the selected edge: write the values into the lab state. */
-  function writeAppearance(values: Appearance) {
-    const ids = appearanceLinkIds();
-    const links = get(labState).links;
-    let changed = false;
-    const next = links.map((link: Link) => {
-      if (!ids.has(String(link.id))) return link;
-      if ((link.label ?? '') === values.label && (link.color ?? '') === values.color
-        && (link.style_override ?? null) === values.style_override) return link;
-      changed = true;
-      return { ...link, label: values.label, color: values.color, style_override: values.style_override };
+  function changedAppearance(before: Appearance, after: Appearance): Partial<Appearance> {
+    return {
+      ...(before.label === after.label ? {} : { label: after.label }),
+      ...(before.color === after.color ? {} : { color: after.color }),
+      ...(before.style_override === after.style_override ? {} : { style_override: after.style_override }),
+    };
+  }
+
+  function activeAppearanceLab(state: LabEditorState): boolean {
+    return state.labId === labPath && state.meta?.id === openingLabId;
+  }
+
+  function readSavedAppearance(state: LabEditorState, currentEdge: Pick<Edge, 'id' | 'data'>) {
+    if (!activeAppearanceLab(state)) return;
+    const ids = new Set(edgeLinkIds(currentEdge));
+    const selected = state.links.filter((link) => ids.has(String(link.id)));
+    const representative = selected[0];
+    if (!representative) return;
+    appearanceGuard = openingLabId && state.revision !== null
+      ? { labId: openingLabId, revision: state.revision }
+      : undefined;
+    savedLinkAppearances = new Map(selected.map((link) => [String(link.id), readAppearance(link)]));
+    const saved = readAppearance(representative);
+    if (CANVAS_APPEARANCE_FIELDS.every((field) => saved[field] === appearanceOriginal[field] && saved[field] === currentAppearance[field])) return;
+    appearanceOriginal = saved;
+    linkLabel = saved.label;
+    linkColor = saved.color;
+    if (/^#[0-9a-f]{6}$/i.test(saved.color)) lastCustomColor = saved.color;
+    routing = saved.style_override ?? '';
+  }
+
+  function withoutAppearancePreview(link: CanvasPreviewLink): Link {
+    if (!link[canvasAppearancePreview]) return link;
+    const next = { ...link };
+    delete next[canvasAppearancePreview];
+    return next;
+  }
+
+  function previewAppearance(draft: Partial<Appearance>) {
+    const state = get(labState);
+    if (!activeAppearanceLab(state)) return;
+    const ids = new Set(edgeLinkIds(edge));
+    const hasDraft = Object.keys(draft).length > 0;
+    let updated = false;
+    const links = state.links.map((link: CanvasPreviewLink) => {
+      const key = String(link.id);
+      const previous = link[canvasAppearancePreview];
+      if (!previous && (!hasDraft || !ids.has(key))) return link;
+      const applied: Partial<Appearance> = ids.has(key) ? draft : {};
+      let before: CanvasLinkAppearance = {};
+      let next = link;
+      for (const field of CANVAS_APPEARANCE_FIELDS) {
+        const saved = previous && field in previous.before && link[field] === previous.draft[field]
+          ? previous.before[field]
+          : link[field];
+        const replacement = applied[field] === undefined ? saved : applied[field];
+        if (applied[field] !== undefined && replacement !== saved) before = { ...before, [field]: saved };
+        if (replacement !== link[field]) next = { ...next, [field]: replacement };
+      }
+      if (Object.keys(before).length) {
+        next = { ...next, [canvasAppearancePreview]: { before, draft: applied } };
+      } else {
+        next = withoutAppearancePreview(next);
+      }
+      updated ||= next !== link;
+      return next;
     });
-    if (changed) labState.setLinks(next);
+    if (updated) labState.setLinks(links);
   }
 
   let mounted = false;
-  $: if (mounted) writeAppearance(currentAppearance);
+  $: if (mounted) previewAppearance(appearanceChanges);
+  $: if (mounted && !appearanceDirty && !appearanceSaving) readSavedAppearance($labState, edge);
 
   function setDefaultColor(useDefault: boolean) {
     if (useDefault) {
@@ -565,43 +631,61 @@
   }
 
   function revertAppearance() {
-    linkLabel = appearanceOriginal.label;
-    linkColor = appearanceOriginal.color;
-    routing = appearanceOriginal.style_override ?? '';
+    previewAppearance({});
+    readSavedAppearance(get(labState), edge);
     appearanceError = '';
+  }
+
+  function guardAppearanceSave(state: LabEditorState, persistedIds: Set<string>, changes: Partial<Appearance>) {
+    if (!activeAppearanceLab(state)) throw new Error('A different lab now occupies this path.');
+    if (!appearanceGuard || state.revision === null || state.revision === appearanceGuard.revision) return appearanceGuard;
+    // A viewport or runtime write can advance the lab while this form is open.
+    // Use the newer revision only if each field we are editing still matches.
+    const links = state.links.filter((link) => persistedIds.has(String(link.id)));
+    const savedFieldsMatch = links.length === persistedIds.size && links.every((link: CanvasPreviewLink) => {
+      const key = String(link.id);
+      const original = savedLinkAppearances.get(key);
+      const preview = link[canvasAppearancePreview];
+      if (!original) return false;
+      const saved = readAppearance(link);
+      const beforePreview = readAppearance(preview?.before ?? {});
+      return CANVAS_APPEARANCE_FIELDS.every((field) => {
+        if (changes[field] === undefined) return true;
+        const actual = preview && field in preview.before && link[field] === preview.draft[field]
+          ? beforePreview[field] : saved[field];
+        return actual === original[field];
+      });
+    });
+    if (!savedFieldsMatch) throw new Error('The lab changed while you were editing this link. Revert to review the saved appearance.');
+    return { labId: appearanceGuard.labId, revision: state.revision };
   }
 
   async function saveAppearance() {
     if (readOnly || appearanceSaving) return;
     const values = { ...currentAppearance };
-    const persisted = (info?.endpoints ?? []).filter(isPersisted);
+    const changes = { ...appearanceChanges };
+    const persistedIds = new Set(edgeLinkIds(edge).filter((id) => !id.startsWith('tmp_')));
+    const state = get(labState);
     appearanceSaving = true;
     appearanceError = '';
     try {
-      const responses = await Promise.all(
-        persisted.map((endpoint) =>
-          apiRequest(`/labs/${labPath}/links/${encodeURIComponent(endpoint.linkId)}`, {
-            method: 'PATCH',
-            body: { label: values.label, color: values.color, style_override: values.style_override },
-            suppressToast: true,
-          })
-        )
-      );
+      const guard = guardAppearanceSave(state, persistedIds, changes);
+      const revision = persistedIds.size ? await onSaveAppearance(
+        Array.from(persistedIds, (link_id) => ({ link_id, ...changes })),
+        guard,
+      ) : null;
       if (destroyed) return;
-      const revisions = responses
-        .map((response) => response?.revision)
-        .filter((value): value is number => typeof value === 'number')
-        .sort((a, b) => a - b);
-      for (const revision of revisions) onRevision(revision);
-      // Our own writes moved the revision on. Follow them only when they
-      // are the only writes since the read; otherwise the next apply
-      // conflicts and the operator reviews.
-      if (
-        baseRevision !== null && revisions.length > 0 &&
-        revisions.every((revision, index) => revision === baseRevision! + index + 1)
-      ) {
-        baseRevision = revisions[revisions.length - 1];
+      if (persistedIds.size && revision === null) {
+        throw new Error('Could not confirm the saved appearance. Revert to review the latest settings.');
       }
+      // This receipt cannot make older runtime settings safe to apply
+      // over intervening writes.
+      if (revision !== null && baseRevision !== null && guard?.revision === baseRevision && revision === baseRevision + 1) {
+        baseRevision = revision;
+      }
+      const links = get(labState).links;
+      const savedLinks = links.map(withoutAppearancePreview);
+      if (savedLinks.some((link, index) => link !== links[index])) labState.setLinks(savedLinks);
       appearanceOriginal = values;
       announce('Appearance saved.');
     } catch (error) {
@@ -757,7 +841,7 @@
   onDestroy(() => {
     destroyed = true;
     // An unsaved appearance preview is discarded with the panel.
-    if (mounted && appearanceDirty) writeAppearance(appearanceOriginal);
+    if (mounted && appearanceDirty) previewAppearance({});
     const target = returnFocusTo?.isConnected
       ? returnFocusTo
       : fallbackReturnFocus?.isConnected
@@ -850,7 +934,7 @@
             class={fieldClass(undefined)}
             bind:value={linkLabel}
             placeholder="No label"
-            disabled={readOnly}
+            disabled={readOnly || appearanceSaving}
             data-testid="link-appearance-label"
           />
         </label>
@@ -861,7 +945,7 @@
               <input
                 type="checkbox"
                 checked={linkColor === ''}
-                disabled={readOnly}
+                disabled={readOnly || appearanceSaving}
                 data-testid="link-appearance-color-default"
                 on:change={(event) => setDefaultColor(event.currentTarget.checked)}
               />
@@ -871,7 +955,7 @@
               type="color"
               class="h-7 w-10 cursor-pointer rounded border border-gray-700 bg-gray-950 disabled:cursor-not-allowed disabled:opacity-50"
               value={pickerColor}
-              disabled={readOnly || linkColor === ''}
+              disabled={readOnly || appearanceSaving || linkColor === ''}
               aria-label="Link color"
               data-testid="link-appearance-color"
               on:input={(event) => {
@@ -886,7 +970,7 @@
           <select
             class={fieldClass(undefined)}
             bind:value={routing}
-            disabled={readOnly}
+            disabled={readOnly || appearanceSaving}
             data-testid="link-appearance-routing"
           >
             <option value="">Lab default ({ROUTING_LABELS[defaultStyle] ?? defaultStyle})</option>

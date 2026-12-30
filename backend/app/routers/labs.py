@@ -2386,6 +2386,8 @@ async def update_node(
     node_id: int,
     request: NodeUpdate,
     current_user: UserRead = Depends(get_current_user),
+    if_match: Annotated[str | None, Header()] = None,
+    expected_lab_id: ExpectedLabId = None,
 ):
     try:
         scoped_path = _existing_lab_path(lab_path)
@@ -2401,6 +2403,10 @@ async def update_node(
         if error is not None:
             return error
         data = lab.data
+        if (identity_refusal := _lab_identity_refusal(data, expected_lab_id)) is not None:
+            return identity_refusal
+        if (stale := _stale_if_match(if_match, data)) is not None:
+            return stale
         node = data.get("nodes", {}).get(str(node_id))
         if not node:
             return {
@@ -2505,9 +2511,10 @@ async def update_node(
         if node.get("type") != "dynamips" or "ethernet" in updates or naming_changed:
             node["interfaces"] = _resize_node_interfaces(node, rename_existing=naming_changed)
         _apply_first_mac_edit(before, node)
-        lab.save()
+        committed_revision = lab.save()
+        previous_name, committed_name = before.get("name"), node.get("name")
 
-    await ws_hub.publish(lab.path, "node_updated", {"node_id": node_id, "revision": lab.revision})
+    await ws_hub.publish(lab.path, "node_updated", {"node_id": node_id, "revision": committed_revision})
 
     # A save that changed nothing (the edit dialog re-submits every field)
     # is not an event worth a row.
@@ -2521,14 +2528,17 @@ async def update_node(
 
     enriched = NodeRuntimeService().enrich_node(lab_id, node_id, node) if lab_id else node
 
-    return {
+    response = {
         "code": 200,
         "status": "success",
         "message": "Node updated successfully.",
         "data": _visible_node(enriched),
         # #248: post-write revision for the editor's next If-Match write.
-        "revision": lab.revision,
+        "revision": committed_revision,
     }
+    if isinstance(previous_name, str) and isinstance(committed_name, str) and previous_name != committed_name:
+        response["rename"] = {"before": previous_name, "after": committed_name}
+    return response
 
 
 async def _remove_runtime(data: dict, node_id: int, db: AsyncSession) -> dict | None:
@@ -5049,6 +5059,14 @@ def _layout_validate_and_collect_forbidden(body: dict) -> list[str]:
     return unique
 
 
+def _layout_position(record: dict) -> dict[str, int] | None:
+    """Read a position the integer-only layout writer can restore exactly."""
+    left, top = record.get("left", 0), record.get("top", 0)
+    if type(left) is int and type(top) is int:
+        return {"left": left, "top": top}
+    return None
+
+
 @router.put(
     "/{lab_path:path}/layout",
     dependencies=[LAB_ACCESS],
@@ -5064,6 +5082,7 @@ async def put_layout(
     request: Request,
     body: dict = Body(...),
     current_user: UserRead = Depends(get_current_user),
+    strict_positions: Annotated[bool, Query(description="Refuse the layout if a position target is missing.")] = False,
 ):
     try:
         scoped_path = _existing_lab_path(lab_path)
@@ -5086,12 +5105,13 @@ async def put_layout(
 
     affected_nodes: list[int] = []
     affected_networks: list[int] = []
+    expected_lab_id = request.headers.get("x-nova-lab-id")
+    positions = []
 
     async with _locked_lab(normalized) as (lab, error):
         if error is not None:
             return error
         data = lab.data
-        expected_lab_id = request.headers.get("x-nova-lab-id")
         if expected_lab_id is not None and expected_lab_id != str(data.get("id") or ""):
             return JSONResponse(status_code=412, content={
                 "code": 412, "status": "fail", "reason": "lab_identity_changed",
@@ -5112,31 +5132,42 @@ async def put_layout(
                 },
             )
 
-        for node_entry in body.get("nodes", []) or []:
-            node_id = node_entry.get("id")
-            if node_id is None:
-                continue
-            node = (data.get("nodes") or {}).get(str(node_id))
-            if not isinstance(node, dict):
-                continue
-            if "left" in node_entry:
-                node["left"] = int(node_entry["left"])
-            if "top" in node_entry:
-                node["top"] = int(node_entry["top"])
-            affected_nodes.append(int(node_id))
+        position_groups = (
+            ("node", body.get("nodes") or [], data.get("nodes") or {}, affected_nodes),
+            ("network", body.get("networks") or [], data.get("networks") or {}, affected_networks),
+        )
+        if strict_positions and any(
+            entry.get("id") is None or not isinstance(records.get(str(entry["id"])), dict)
+            for _, entries, records, _ in position_groups
+            for entry in entries
+        ):
+            return _json_error(409, {
+                "code": 409, "status": "fail", "reason": "layout_target_missing",
+                "message": "A node or network in this layout no longer exists.",
+            })
 
-        for net_entry in body.get("networks", []) or []:
-            net_id = net_entry.get("id")
-            if net_id is None:
-                continue
-            network = (data.get("networks") or {}).get(str(net_id))
-            if not isinstance(network, dict):
-                continue
-            if "left" in net_entry:
-                network["left"] = int(net_entry["left"])
-            if "top" in net_entry:
-                network["top"] = int(net_entry["top"])
-            affected_networks.append(int(net_id))
+        originals = {}
+        for kind, entries, records, affected in position_groups:
+            for entry in entries:
+                entry_id = entry.get("id")
+                if entry_id is None:
+                    continue
+                record = records.get(str(entry_id))
+                if not isinstance(record, dict):
+                    continue
+                target_id = int(entry_id)
+                if expected_lab_id is not None and (kind, target_id) not in originals:
+                    originals[kind, target_id] = (record, _layout_position(record))
+                if "left" in entry:
+                    record["left"] = int(entry["left"])
+                if "top" in entry:
+                    record["top"] = int(entry["top"])
+                affected.append(target_id)
+
+        for (kind, target_id), (record, before) in originals.items():
+            after = _layout_position(record)
+            if before is not None and after is not None and before != after:
+                positions.append({"kind": kind, "id": target_id, "before": before, "after": after})
 
         if isinstance(body.get("viewport"), dict):
             data["viewport"] = {**(data.get("viewport") or {}), **body["viewport"]}
@@ -5145,7 +5176,7 @@ async def put_layout(
             data["defaults"] = {**(data.get("defaults") or {}), **body["defaults"]}
 
         data.pop("topology", None)
-        lab.save()
+        committed_revision = lab.save()
 
     await ws_hub.publish(
         normalized,
@@ -5156,17 +5187,17 @@ async def put_layout(
         },
     )
 
+    result = {"node_ids": affected_nodes, "network_ids": affected_networks}
+    if expected_lab_id is not None:
+        result["positions"] = positions
     return {
         "code": 200,
         "status": "success",
         "message": "Layout updated successfully.",
         # #245: post-write revision so the client can update its cached
         # token without a re-GET.
-        "revision": lab.revision,
-        "data": {
-            "node_ids": affected_nodes,
-            "network_ids": affected_networks,
-        },
+        "revision": committed_revision,
+        "data": result,
     }
 
 

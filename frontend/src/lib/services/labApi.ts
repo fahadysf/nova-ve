@@ -77,6 +77,8 @@ export interface LayoutDebouncerOptions {
    * mismatch instead of silently accepting a stale write.
    */
   versionProvider?: () => string | number | null | undefined;
+  /** Stable lab identity for the keepalive flush during browser teardown. */
+  identityProvider?: () => string | null | undefined;
   /** Called after a successful PUT with the parsed response body. */
   onApplied?: (result: unknown) => void;
 }
@@ -213,6 +215,7 @@ export function createLayoutDebouncer(
   let timerPaused = false;
   let timerGeneration = 0;
   let inflight: Promise<void> | null = null;
+  let cancelGeneration = 0;
   let inflightIds: { nodeIds: Set<number>; networkIds: Set<number> } = {
     nodeIds: new Set(),
     networkIds: new Set(),
@@ -260,11 +263,13 @@ export function createLayoutDebouncer(
     }
   }
 
-  async function send(generation?: number): Promise<void> {
+  async function send(scheduledGeneration?: number): Promise<void> {
+    const started = cancelGeneration;
     // Use the revision from the previous write and keep its IDs visible
     // until that write finishes.
     while (inflight) await inflight;
-    if ((generation !== undefined && (timerPaused || generation !== timerGeneration)) || !hasContent(state)) {
+    if (started !== cancelGeneration || !hasContent(state) ||
+        (scheduledGeneration !== undefined && (timerPaused || scheduledGeneration !== timerGeneration))) {
       return;
     }
     const payload = buildPayload(state);
@@ -284,8 +289,9 @@ export function createLayoutDebouncer(
           suppressToast: true,
           ifMatch,
         });
-        opts.onApplied?.(result);
+        if (started === cancelGeneration) opts.onApplied?.(result);
       } catch (error) {
+        if (started !== cancelGeneration) return;
         // Keep the payload queued: pending() stays true and the next push
         // or flush retries it. Dropping it here is what made a transient
         // failure silently revert the canvas on the next reload.
@@ -346,6 +352,8 @@ export function createLayoutDebouncer(
       if (expected !== null && expected !== undefined) {
         headers['If-Match'] = String(expected);
       }
+      const labId = opts.identityProvider?.();
+      if (labId) headers['X-Nova-Lab-Id'] = labId;
       try {
         void fetch(keepaliveUrl(), {
           method: 'PUT',
@@ -360,7 +368,9 @@ export function createLayoutDebouncer(
     },
     cancel() {
       clearTimer();
+      cancelGeneration++;
       state = emptyState();
+      inflightIds = { nodeIds: new Set(), networkIds: new Set() };
     },
     pending() {
       return timer !== null || hasContent(state) || inflight !== null;
