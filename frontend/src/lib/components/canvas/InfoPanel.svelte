@@ -91,6 +91,7 @@
   aria-label={title}
   tabindex="-1"
   data-testid="info-panel"
+  data-canvas-info-panel
   data-info-panel-id={id}
   on:pointerdown={() => onFocus(id)}
 >

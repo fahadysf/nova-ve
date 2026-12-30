@@ -98,7 +98,9 @@
   }
 
   function handleWindowKeyDown(event: KeyboardEvent) {
-    if (event.key === 'Escape') {
+    if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
       onClose();
     }
   }

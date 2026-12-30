@@ -42,6 +42,7 @@
   import { decodeCanvasNodes, encodeCanvasNodes, prepareCanvasNodePaste } from '$lib/services/canvasNodeClipboard';
   import CanvasNodeSearch from '$lib/components/canvas/CanvasNodeSearch.svelte';
   import { canvasHasOpenModal, canvasNodeCenter, isCanvasFindShortcut } from '$lib/services/canvasNodeSearch';
+  import { CANVAS_GRID_STEP, canvasNudgeDelta, isCanvasEditingTarget } from '$lib/services/canvasKeyboard';
   import CustomNode from '$lib/components/canvas/CustomNode.svelte';
   import NodeConfigModal from '$lib/components/canvas/NodeConfigModal.svelte';
   import CanvasMinimap from '$lib/components/canvas/CanvasMinimap.svelte';
@@ -54,7 +55,7 @@
   import NetworkConfigModal from '$lib/components/canvas/NetworkConfigModal.svelte';
   import PortInfoPopover from '$lib/components/canvas/PortInfoPopover.svelte';
   import LinkInspector from '$lib/components/canvas/LinkInspector.svelte';
-  import { LINK_EDGE_KEYBOARD_CONTEXT, type LinkEdgeKeyboard } from '$lib/services/linkRuntime';
+  import { edgeAccessibleName, edgeEndpoints, LINK_EDGE_KEYBOARD_CONTEXT, type LinkEdgeKeyboard } from '$lib/services/linkRuntime';
   import { selectedPortInfoStore, type SelectedPortInfo } from '$lib/stores/portInfo';
   import { canvasPrefs } from '$lib/stores/canvasPrefs';
   import { infoPanels } from '$lib/stores/infoPanels';
@@ -386,6 +387,8 @@
   let nodeDeleteBusy = false;
   let nodeDeleteProgress: { completed: number; total: number } | null = null;
   let nodeDeleteStopping = false;
+  let keyboardLinkDeletes: Array<{ id: string; name: string }> = [];
+  let linkDeleteBusy = false;
   /** Node awaiting wipe confirmation (#522); no wipe request is sent until confirmed. */
   let nodeWipeConfirm: { id: number; name: string } | null = null;
   let nodeWipeBusy = false;
@@ -536,9 +539,11 @@
     focusLabId = labId;
     focusedId = null;
     hoverFocus.reset();
+    releaseHeldNudges();
     resetNodeSearch();
     bulkSelectionConfirm = null;
     lastCanvasPointer = null;
+    keyboardLinkDeletes = [];
     publishFlowState();
   }
   onDestroy(hoverFocus.dispose);
@@ -821,6 +826,7 @@
   }
 
   function handleCanvasKeyDown(event: KeyboardEvent) {
+    if (handleCanvasNudge(event)) return;
     if (nodeSearchOpen && event.key === 'Escape' && !event.isComposing && canSearchCanvas()) {
       event.preventDefault();
       event.stopPropagation();
@@ -887,7 +893,7 @@
   function requestSelectedDelete() {
     if (canvasLocked || nodeDeleteBusy || !selectedDevices.length) return;
     const ids = new Set(selectedDevices.map(node => `node${node.id}`));
-    void handleBeforeDelete({ nodes: selectedFlowNodes.filter(node => ids.has(node.id)), edges: [] });
+    void handleBeforeDelete({ nodes: selectedFlowNodes.filter(node => ids.has(node.id)), edges: [] }, false);
   }
 
   function zoomToSelection() {
@@ -1266,6 +1272,7 @@
   let resolveNodeDrag: (() => void) | undefined;
 
   function beginNodeDrag() {
+    releaseHeldNudges();
     closeNodeSearch(false);
     activeNodeDrag ??= new Promise<void>((resolve) => { resolveNodeDrag = resolve; });
   }
@@ -1282,37 +1289,61 @@
 
   function handleNodeDragStop(event: CustomEvent<{ targetNode: Node | null }>) {
     finishNodeDrag();
-    const movedNode = event.detail.targetNode;
-    if (!movedNode) {
-      return;
-    }
+    const moved = event.detail.targetNode;
+    if (moved) adoptCanvasPosition(moved.id, moved.position);
+  }
 
-    const decoded = decodeId(movedNode.id);
-    if (!decoded) {
-      return;
-    }
+  function adoptCanvasPosition(id: string, position: { x: number; y: number }): void {
+    const decoded = decodeId(id);
+    if (!decoded) return;
 
-    const left = Math.round(movedNode.position.x);
-    const top = Math.round(movedNode.position.y);
+    const left = Math.round(position.x);
+    const top = Math.round(position.y);
+    // The layout debouncer retains the pending positions across snapshots
+    // and sends one revision-guarded batch after the gesture settles.
+    if (!labState.applyDragStop(decoded.type, decoded.id, left, top)) return;
+    if (decoded.type === 'node') layoutDebouncer.pushNodePosition(decoded.id, left, top);
+    else layoutDebouncer.pushNetworkPosition(decoded.id, left, top);
+  }
 
-    // #245 regression guard: never assign THROUGH $labState member paths —
-    // Svelte 5 legacy compilation turns `$store.x.y = v` into
-    // `store.set($store, …)`, and the labState facade has no `.set()`,
-    // which threw `TypeError: e.set is not a function` on every drag stop
-    // and silently killed all layout saves. Positions go through
-    // labState.applyDragStop; the debouncer only fires when adopted.
-    const applied =
-      decoded.type === 'node'
-        ? labState.applyDragStop('node', decoded.id, left, top)
-        : labState.applyDragStop('network', decoded.id, left, top);
-    if (!applied) {
-      return;
+  const heldNudgeKeys = new Set<string>();
+
+  function releaseHeldNudges() {
+    if (heldNudgeKeys.size === 0) return;
+    heldNudgeKeys.clear();
+    layoutDebouncer.setTimerPaused(false);
+  }
+
+  function handleWindowKeyUp(event: KeyboardEvent) {
+    if (heldNudgeKeys.delete(event.key) && heldNudgeKeys.size === 0) {
+      layoutDebouncer.setTimerPaused(false);
     }
-    if (decoded.type === 'node') {
-      layoutDebouncer.pushNodePosition(decoded.id, left, top);
-    } else {
-      layoutDebouncer.pushNetworkPosition(decoded.id, left, top);
+  }
+
+  function handleCanvasNudge(event: KeyboardEvent): boolean {
+    const delta = canvasNudgeDelta(event);
+    if (
+      !delta || canvasLocked || zenMode || nodeSearchOpen || activeNodeDrag ||
+      getDragLinkSnapshot().state !== 'idle' || canvasHasOpenModal(document) ||
+      event.defaultPrevented || isCanvasEditingTarget(event.composedPath()[0] ?? event.target) ||
+      isCanvasEditingTarget(document.activeElement)
+    ) return false;
+
+    const selected = get(nodesStore).filter(node => node.selected && node.draggable !== false);
+    if (selected.length === 0) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    // The first OS repeat can take longer than the 500 ms write debounce.
+    // Buffer positions during the hold and start the write timer on release.
+    if (heldNudgeKeys.size === 0) layoutDebouncer.setTimerPaused(true);
+    heldNudgeKeys.add(event.key);
+    for (const node of selected) {
+      adoptCanvasPosition(node.id, {
+        x: node.position.x + delta.x,
+        y: node.position.y + delta.y,
+      });
     }
+    return true;
   }
 
   function syncFrameZoom(viewport: LabViewport | undefined) {
@@ -1537,24 +1568,26 @@
   }
 
   /**
-   * Intercept SvelteFlow's Backspace deletion (#527) so selected nodes are
-   * never silently removed from the canvas store without confirmation and
-   * real backend deletion. Always returns false so SvelteFlow leaves
-   * nodesStore/edgesStore untouched; actual removal happens in
-   * confirmNodeDelete() after the user confirms.
+   * Both Flow delete keys feed the same confirmation. Return false so
+   * Flow leaves its stores alone until Nova VE performs the confirmed write.
    */
-  async function handleBeforeDelete({ nodes }: { nodes: Node[]; edges: Edge[] }): Promise<boolean> {
+  async function handleBeforeDelete(
+    { nodes, edges = [] }: { nodes: Node[]; edges: Edge[] },
+    includeFocusedEdge = true
+  ): Promise<boolean> {
     if (
       canvasLocked ||
       zenMode ||
       nodeDeleteBusy ||
+      linkDeleteBusy ||
+      keyboardLinkDeletes.length > 0 ||
       nodeDeleteConfirm ||
       nodeWipeConfirm ||
       nodePurgeConfirm ||
       nodeModalOpen ||
       networkModalOpen ||
       (typeof document !== 'undefined' &&
-        document.querySelector('[role="dialog"][aria-modal="true"]') !== null)
+        (canvasHasOpenModal(document) || isCanvasEditingTarget(document.activeElement)))
     ) {
       return false;
     }
@@ -1570,16 +1603,58 @@
       targets.push({ id: decoded.id, name: labNode.name || `node ${decoded.id}` });
     }
 
-    if (targets.length > 0) {
-      targets.sort(
-        (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }) || a.id - b.id
-      );
+    // Flow includes incident edges in this callback. Deleting the node
+    // already removes those links, so only confirm independent selections.
+    const nodeIds = new Set(targets.map(target => `node${target.id}`));
+    const focusedEdgeId = !includeFocusedEdge || typeof document === 'undefined' ? null
+      : document.activeElement?.closest('[data-link-edge-focus]')?.getAttribute('data-link-edge-focus');
+    const focusedEdge = focusedEdgeId === null || focusedEdgeId === undefined
+      ? undefined
+      : get(edgesStore).find(edge => edge.id === focusedEdgeId);
+    const candidates = edges.filter(edge => edge.selected || edge.id === selectedEdgeId);
+    if (focusedEdge && !candidates.some(edge => edge.id === focusedEdge.id)) candidates.push(focusedEdge);
+    const selectedLinks = candidates.filter(edge => edge.deletable !== false &&
+      !nodeIds.has(edge.source) && !nodeIds.has(edge.target));
+    if (targets.length || selectedLinks.length) {
+      targets.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }) || a.id - b.id);
       closeMenu();
       closeAddMenu();
-      nodeDeleteConfirm = targets;
+      nodeDeleteConfirm = targets.length ? targets : null;
+      keyboardLinkDeletes = selectedLinks.map(edge => ({
+        id: edge.id,
+        name: edgeAccessibleName(edgeEndpoints(edge, $labState)),
+      }));
     }
 
     return false;
+  }
+
+  function cancelCanvasDeletion() {
+    nodeDeleteConfirm = null;
+    keyboardLinkDeletes = [];
+  }
+
+  async function confirmCanvasDeletion() {
+    if (nodeDeleteBusy || linkDeleteBusy) return;
+    const actionLab = labId;
+    if (nodeDeleteConfirm && !(await confirmNodeDelete())) {
+      if (!nodeDeleteConfirm) keyboardLinkDeletes = [];
+      return;
+    }
+
+    const links = keyboardLinkDeletes;
+    if (!links.length || canvasDestroyed || actionLab !== labId) return;
+    linkDeleteBusy = true;
+    try {
+      for (const link of links) {
+        if (canvasDestroyed || actionLab !== labId) return;
+        await deleteLink(link.id);
+        if (selectedEdgeId === link.id) selectedEdgeId = null;
+      }
+      keyboardLinkDeletes = [];
+    } finally {
+      linkDeleteBusy = false;
+    }
   }
 
   const {
@@ -1935,13 +2010,62 @@
     if (!zenMode) releaseCanvasLinkDrag(event);
   }
 
+  let inspectorComponent: { handleKeyDown(event: KeyboardEvent): void } | undefined;
+
+  function consumeEscape(event: KeyboardEvent) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+
   function handleWindowKeyDown(event: KeyboardEvent) {
     if (zenMode || event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
-    if (cancelCanvasLinkDrag()) {
+    const target = event.composedPath()[0] ?? event.target;
+    if (isCanvasEditingTarget(target)) return;
+
+    const active = document.activeElement;
+    const inCanvas = active === document.body || (active && (
+      canvasElement.contains(active) || active.closest('[data-canvas-info-panel]')
+    ));
+    if (!inCanvas) return;
+
+    // An active wire gesture takes priority before its confirmation opens.
+    const drag = getDragLinkSnapshot().state;
+    if (drag !== 'idle' && drag !== 'confirming' && cancelCanvasLinkDrag()) {
       dragLinkSourceAnchor = null;
-    } else if (focusedId) {
-      setExplicitFocus(null);
+      consumeEscape(event);
+      return;
     }
+    // Search owns Escape while its field or close control has focus.
+    if (nodeSearchOpen) return;
+
+    // Dismiss one layer in order: port tooltip, info panel, link inspector,
+    // confirmation, menus, then the canvas selection.
+    if (selectedPortInfo) {
+      closePortInfo();
+    } else if ($infoPanels.length) {
+      const top = $infoPanels.reduce((front, panel) => panel.zIndex > front.zIndex ? panel : front);
+      infoPanels.close(top.id);
+      if (active?.closest('[data-canvas-info-panel]')) canvasElement.focus({ preventScroll: true });
+    } else if (linkInspector && inspectorComponent) {
+      inspectorComponent.handleKeyDown(event);
+    } else if (canvasHasOpenModal(document)) {
+      return;
+    } else if (menu) {
+      handleMenuKeyDown(event);
+    } else if (addMenuStep !== 'closed') {
+      closeAddMenu();
+    } else if (focusedId || selectedEdgeId ||
+      get(nodesStore).some(node => node.selected) || get(edgesStore).some(edge => edge.selected)) {
+      focusedId = null;
+      selectedEdgeId = null;
+      nodesStore.update(nodes => nodes.map(node => node.selected ? { ...node, selected: false } : node));
+      edgesStore.update(edges => edges.map(edge => edge.selected ? { ...edge, selected: false } : edge));
+      publishFlowState();
+    } else {
+      return;
+    }
+
+    consumeEscape(event);
   }
 
   function handleLinkConfirm(event: CustomEvent<CanvasLinkConfirmationDetail>) {
@@ -1963,6 +2087,8 @@
       handleWindowMouseMove,
       handleWindowMouseUp,
       handleWindowKeyDown,
+      handleWindowKeyUp,
+      handleWindowBlur: releaseHeldNudges,
       handleBeforeUnload: handleBeforeUnloadFlush,
       flush,
       connectStores: (stores) => { labWsStores = stores; },
@@ -2014,7 +2140,7 @@
   aria-label="Topology canvas"
   tabindex="0"
   data-testid="topology-canvas"
-  class="relative h-full w-full flex-1 focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[color:var(--accent-ring)]"
+  class="canvas-keyboard-surface relative h-full w-full flex-1 focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[color:var(--accent-ring)]"
   class:zen-mode={zenMode}
   class:canvas-morphing={$isMorphing}
   on:keydown={handleCanvasKeyDown}
@@ -2043,7 +2169,7 @@
     zoomOnDoubleClick={!canvasLocked}
     zoomActivationKey={canvasLocked ? null : undefined}
     selectionOnDrag={!canvasLocked}
-    deleteKey={canvasLocked || zenMode ? null : 'Backspace'}
+    deleteKey={canvasLocked || zenMode ? null : ['Backspace', 'Delete']}
     onbeforedelete={handleBeforeDelete}
     autoPanOnConnect={!canvasLocked}
     autoPanOnNodeDrag={!canvasLocked}
@@ -2133,7 +2259,7 @@
       };
     }}
   >
-    <Background patternColor="var(--canvas-grid)" gap={20} />
+    <Background patternColor="var(--canvas-grid)" gap={CANVAS_GRID_STEP} />
     <AnnotationLayer notes={$labState.meta?.annotations ?? []} />
     <CanvasMinimap />
 
@@ -2245,6 +2371,7 @@
   {#if !zenMode && linkInspector && inspectorEdge}
     {#key linkInspector.key}
       <LinkInspector
+        bind:this={inspectorComponent}
         labPath={labId}
         edge={inspectorEdge}
         readOnly={canvasLocked}
@@ -2291,6 +2418,8 @@
   <CanvasNodeDialogs
     {labId}
     {nodeDeleteConfirm}
+    linkDeleteConfirm={keyboardLinkDeletes.map(link => link.name)}
+    {linkDeleteBusy}
     {nodeWipeConfirm}
     {nodePurgeConfirm}
     {nodeDeleteBusy}
@@ -2301,8 +2430,8 @@
     {configBackupsNode}
     {nvramRecoveryNode}
     actions={{
-      confirmNodeDelete,
-      cancelNodeDelete: () => { nodeDeleteConfirm = null; },
+      confirmNodeDelete: confirmCanvasDeletion,
+      cancelNodeDelete: cancelCanvasDeletion,
       stopNodeDelete: () => { nodeDeleteStopping = true; },
       confirmNodeWipe,
       cancelNodeWipe: () => { nodeWipeConfirm = null; },
@@ -2388,6 +2517,12 @@
 </div>
 
 <style>
+  .canvas-keyboard-surface :global(button:focus-visible) {
+    outline: 2px solid var(--accent-ring);
+    outline-offset: 2px;
+  }
+
+
   .canvas-morphing :global(.port-pinned-label) {
     backdrop-filter: none;
   }

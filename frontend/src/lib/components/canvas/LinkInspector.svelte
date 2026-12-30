@@ -719,8 +719,8 @@
     handleKeyDown(event);
   }
 
-  function handleKeyDown(event: KeyboardEvent) {
-    if (event.key !== 'Escape') return;
+  export function handleKeyDown(event: KeyboardEvent) {
+    if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
     event.preventDefault();
     event.stopPropagation();
     if (confirmDown) {

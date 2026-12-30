@@ -19,6 +19,8 @@ interface CanvasConnections {
   handleWindowMouseMove: (event: MouseEvent) => void;
   handleWindowMouseUp: (event: MouseEvent) => void;
   handleWindowKeyDown: (event: KeyboardEvent) => void;
+  handleWindowKeyUp: (event: KeyboardEvent) => void;
+  handleWindowBlur: () => void;
   handleBeforeUnload: () => void;
   flush: () => void;
   connectStores: (stores: LabWsStores | null) => void;
@@ -35,7 +37,9 @@ interface CanvasConnections {
 export function mountCanvasConnections(browser: Window, options: CanvasConnections): () => void {
   browser.addEventListener('mousemove', options.handleWindowMouseMove);
   browser.addEventListener('mouseup', options.handleWindowMouseUp);
-  browser.addEventListener('keydown', options.handleWindowKeyDown);
+  browser.addEventListener('keydown', options.handleWindowKeyDown, true);
+  browser.addEventListener('keyup', options.handleWindowKeyUp);
+  browser.addEventListener('blur', options.handleWindowBlur);
   // Flush the last layout drag with keepalive when the page closes.
   browser.addEventListener('beforeunload', options.handleBeforeUnload);
 
@@ -71,7 +75,9 @@ export function mountCanvasConnections(browser: Window, options: CanvasConnectio
   return () => {
     browser.removeEventListener('mousemove', options.handleWindowMouseMove);
     browser.removeEventListener('mouseup', options.handleWindowMouseUp);
-    browser.removeEventListener('keydown', options.handleWindowKeyDown);
+    browser.removeEventListener('keydown', options.handleWindowKeyDown, true);
+    browser.removeEventListener('keyup', options.handleWindowKeyUp);
+    browser.removeEventListener('blur', options.handleWindowBlur);
     browser.removeEventListener('beforeunload', options.handleBeforeUnload);
     options.flush();
     removeReconciliation?.();

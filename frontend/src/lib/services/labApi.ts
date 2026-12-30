@@ -86,6 +86,8 @@ export interface LayoutDebouncer {
   pushNetworkPosition(id: number, left: number, top: number): void;
   pushViewport(viewport: LabViewport): void;
   pushDefaultLinkStyle(style: LinkStyle): void;
+  /** Keep pending positions visible while a continuous keyboard gesture is held. */
+  setTimerPaused(paused: boolean): void;
   flush(): Promise<void>;
   /**
    * Fire the pending payload (if any) with `fetch(..., {keepalive: true})`
@@ -208,6 +210,8 @@ export function createLayoutDebouncer(
 
   let state = emptyState();
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let timerPaused = false;
+  let timerGeneration = 0;
   let inflight: Promise<void> | null = null;
   let inflightIds: { nodeIds: Set<number>; networkIds: Set<number> } = {
     nodeIds: new Set(),
@@ -215,6 +219,7 @@ export function createLayoutDebouncer(
   };
 
   function clearTimer() {
+    timerGeneration++;
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
@@ -223,9 +228,11 @@ export function createLayoutDebouncer(
 
   function schedule() {
     clearTimer();
+    if (timerPaused || !hasContent(state)) return;
+    const generation = timerGeneration;
     timer = setTimeout(() => {
       timer = null;
-      void send();
+      void send(generation);
     }, delayMs);
   }
 
@@ -253,11 +260,11 @@ export function createLayoutDebouncer(
     }
   }
 
-  async function send(): Promise<void> {
+  async function send(generation?: number): Promise<void> {
     // Use the revision from the previous write and keep its IDs visible
     // until that write finishes.
     while (inflight) await inflight;
-    if (!hasContent(state)) {
+    if ((generation !== undefined && (timerPaused || generation !== timerGeneration)) || !hasContent(state)) {
       return;
     }
     const payload = buildPayload(state);
@@ -317,6 +324,11 @@ export function createLayoutDebouncer(
     },
     pushDefaultLinkStyle(style) {
       state.linkStyle = style;
+      schedule();
+    },
+    setTimerPaused(paused) {
+      if (timerPaused === paused) return;
+      timerPaused = paused;
       schedule();
     },
     async flush() {

@@ -44,7 +44,7 @@ export function canvasNodeCenter(box: NodeBox): { x: number; y: number } {
 }
 
 export function canvasHasOpenModal(document: Document): boolean {
-  return document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]') !== null;
+  return document.querySelector('dialog[open], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]') !== null;
 }
 
 /** Claim Ctrl/Cmd+F only from the focused pane. Toolbar and form keys stay local. */

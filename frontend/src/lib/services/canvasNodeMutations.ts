@@ -62,7 +62,7 @@ export function createCanvasNodeMutations({
 
   async function confirmNodeDelete() {
     const { target, busy } = deleteDialog.read();
-    if (!target || target.length === 0 || busy) return;
+    if (!target || target.length === 0 || busy) return false;
     const targets = [...target];
     deleteDialog.setBusy(true);
     if (targets.length > 1) deleteDialog.setProgress?.({ completed: 0, total: targets.length });
@@ -124,6 +124,7 @@ export function createCanvasNodeMutations({
 
       const retry = [...failedTargets, ...remainingTargets];
       deleteDialog.setTarget(staleRevision || retry.length === 0 ? null : retry);
+      return !staleRevision && retry.length === 0 && isActiveLab();
     } finally {
       deleteDialog.setProgress?.(null);
       deleteDialog.setBusy(false);

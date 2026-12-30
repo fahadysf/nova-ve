@@ -52,6 +52,48 @@ describe('labApi.createLayoutDebouncer', () => {
     expect(calls[0].body.nodes).toEqual([{ id: 1, left: 110, top: 220 }]);
   });
 
+  it('keeps pending node positions while the timer is paused and sends the last position after release', async () => {
+    const request = vi.fn(async () => {});
+    const debouncer = createLayoutDebouncer('demo.json', { delayMs: 100, request });
+
+    debouncer.setTimerPaused(true);
+    debouncer.pushNodePosition(1, 120, 200);
+    await vi.advanceTimersByTimeAsync(650);
+    expect(request).not.toHaveBeenCalled();
+    expect(debouncer.pendingPositionIds().nodeIds).toEqual(new Set([1]));
+
+    debouncer.pushNodePosition(1, 140, 200);
+    debouncer.setTimerPaused(false);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledWith('/labs/demo.json/layout', expect.objectContaining({
+      body: { nodes: [{ id: 1, left: 140, top: 200 }] },
+    }));
+  });
+
+  it('does not let an expired timer consume positions from a newer gesture after a write resolves', async () => {
+    let finishFirst!: () => void;
+    const firstWrite = new Promise<void>(resolve => { finishFirst = resolve; });
+    const request = vi.fn().mockImplementationOnce(() => firstWrite).mockResolvedValue(undefined);
+    const debouncer = createLayoutDebouncer('demo.json', { delayMs: 100, request });
+
+    debouncer.pushNodePosition(1, 100, 200);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(request).toHaveBeenCalledTimes(1);
+    debouncer.pushNodePosition(1, 120, 200);
+    await vi.advanceTimersByTimeAsync(100);
+
+    debouncer.setTimerPaused(true);
+    debouncer.pushNodePosition(1, 140, 200);
+    debouncer.setTimerPaused(false);
+    finishFirst();
+    await vi.advanceTimersByTimeAsync(99);
+    expect(request).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.lastCall?.[1].body.nodes).toEqual([{ id: 1, left: 140, top: 200 }]);
+  });
+
   it('flush() forces an immediate PUT and clears pending state', async () => {
     const calls: CallRecord[] = [];
     const debouncer = createLayoutDebouncer('demo.json', {
