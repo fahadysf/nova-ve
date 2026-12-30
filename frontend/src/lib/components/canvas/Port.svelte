@@ -462,13 +462,24 @@
   <span
     bind:this={portHandle}
     class={`port-affordance port-handle block h-[5px] w-[5px] rounded-full ${
-      newConnectionSlot ? 'border border-dashed border-blue-300/80 !h-[7px] !w-[7px]' : ''
+      newConnectionSlot
+        ? // #802: the slot is a grab target, not a fused dot — keep the
+          // pre-#800 10px dashed ring with its dark fill (the transparent
+          // hairline vanished on expanded cards, light theme worst).
+          '!h-2.5 !w-2.5 border border-dashed border-blue-300/80 bg-gray-950/60 hover:bg-blue-700/70'
+        : ''
     } ${
       isHovered ? 'port-handle-hover' : ''
     } ${
       highlighted ? 'port-handle-highlight' : ''
     }`}
-    style={`background: ${highlighted ? 'rgb(var(--emerald-300-rgb))' : dotColor};`}
+    style={
+      highlighted
+        ? `background: rgb(var(--emerald-300-rgb));`
+        : newConnectionSlot
+          ? '' // classes above carry the fill; an inline background would override them
+          : `background: ${dotColor};`
+    }
     data-testid={newConnectionSlot ? 'port-new-connection-handle' : 'port-handle'}
   ></span>
   {#if hasMismatch}
