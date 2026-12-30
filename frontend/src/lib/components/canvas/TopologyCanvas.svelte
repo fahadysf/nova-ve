@@ -6,14 +6,7 @@
   import { onMount } from 'svelte';
   import { writable, get } from 'svelte/store';
   import {
-    Archive,
-    Check,
     ChevronLeft,
-    Download,
-    Eraser,
-    History,
-    Info,
-    ListVideo,
     LocateFixed,
     LoaderCircle,
     Lock,
@@ -21,20 +14,12 @@
     Map as MapIcon,
     Minus,
     Monitor,
-    Pencil,
-    Power,
-    PowerOff,
     RotateCcw,
-    Save,
     Server,
-    Settings2,
     Play,
     Plus,
-    Share2,
     SlidersHorizontal,
     Square,
-    SquareTerminal,
-    Trash2,
     ZoomIn,
     ZoomOut,
   } from 'lucide-svelte';
@@ -49,7 +34,6 @@
   } from '@xyflow/svelte';
   import '@xyflow/svelte/dist/style.css';
   import { apiGetBlob, apiRequest, ApiError } from '$lib/api';
-  import { anchoredMenu } from '$lib/services/menuPlacement';
   import {
     createCanvasProjection,
     projectNodeIcons,
@@ -60,6 +44,12 @@
   import { nodeHostBadgeLabel, primeHostNames, snapshotHostNames } from '$lib/services/cluster';
   import { appearance, type SavedTheme } from '$lib/stores/appearance';
   import ThemeToggle from '$lib/components/ThemeToggle.svelte';
+  import CanvasContextMenu, {
+    type CanvasMenu,
+    type CanvasMenuActions,
+    type CanvasNetworkPaletteItem,
+    type CanvasNodeMenuAction,
+  } from '$lib/components/canvas/CanvasContextMenu.svelte';
   import CustomNode from '$lib/components/canvas/CustomNode.svelte';
   import NodeConfigModal from '$lib/components/canvas/NodeConfigModal.svelte';
   import ConfigBackupsDialog from '$lib/components/canvas/ConfigBackupsDialog.svelte';
@@ -86,14 +76,11 @@
   import { frameFits, networkFrameRows } from '$lib/services/networkFrame';
   import {
     dhcpEnabled,
-    dhcpToggle,
     LEASES_KEPT_NOTE,
-    networkConfigurable,
     networkKind,
     ONE_DHCP_SERVER_NOTE
   } from '$lib/services/networkDhcp';
   import { fieldError } from '$lib/services/apiErrors';
-  import { nodeOffersSnippetRun } from '$lib/services/consoleSnippetUi';
   import { toastStore } from '$lib/stores/toasts';
   import {
     createLayoutDebouncer,
@@ -110,6 +97,9 @@
     type NodeRuntimeEvent,
   } from '$lib/stores/labWs';
   import { createNodeCatalogLoader, findNodeTemplate, type NodeCatalogLoader } from '$lib/services/nodeCatalogLoader';
+  import {
+    cancelCanvasLinkDrag, createCanvasHoverFocus, moveCanvasLinkDrag, releaseCanvasLinkDrag,
+  } from '$lib/services/canvasInteraction';
   import { createdFromLinkResponse, type LinkCreateResponse } from '$lib/services/linkCreate';
   import {
     dragLinkStore,
@@ -145,19 +135,13 @@
   export let consoleSelectorWindows: ConsoleSelectorWindow[] = [];
   export let consoleMinimizedWindows: ConsoleMinimizedBar[] = [];
 
-  type PaletteNetworkItem = {
-    kind: 'network';
-    title: string;
-    subtitle: string;
-    networkType: NetworkModalType;
-  };
-  type PaletteItem = PaletteNetworkItem;
+  type PaletteItem = CanvasNetworkPaletteItem;
 
   // Single source of truth for the network palette. Add new entries here as
   // more network types ship; ``networkType`` is the wire value posted to
   // ``POST /api/labs/{path}/networks`` and must match ``NetworkType``, except
   // ``shared_network`` (#319), which posts the type of the network it joins.
-  const NETWORK_PALETTE: PaletteNetworkItem[] = [
+  const NETWORK_PALETTE: CanvasNetworkPaletteItem[] = [
     { kind: 'network', title: 'Bridge Network', subtitle: 'linux_bridge', networkType: 'linux_bridge' },
     { kind: 'network', title: 'NAT-Cloud', subtitle: 'DHCP + outbound NAT', networkType: 'nat_cloud' },
     { kind: 'network', title: 'Bridge-Cloud', subtitle: 'Transparent host bridge', networkType: 'bridge_cloud' },
@@ -375,7 +359,7 @@
   let selectedEdgeId: string | null = null;
   let paletteLoading = true;
   let paletteItems: PaletteItem[] = [];
-  let networkPaletteItems: PaletteNetworkItem[] = [];
+  let networkPaletteItems: CanvasNetworkPaletteItem[] = [];
   let addMenuStep: 'closed' | 'kind' | 'item' = 'closed';
   let addMenuKind: 'network' | null = null;
   let canvasLocked = false;
@@ -454,14 +438,7 @@
 
   $: canStartLabNodes = Object.values($labState.nodes).some((node) => isEligibleForLabAction(node, 'start'));
   $: canStopLabNodes = Object.values($labState.nodes).some((node) => isEligibleForLabAction(node, 'stop'));
-  let menu:
-    | {
-        x: number;
-        y: number;
-        targetId: string;
-        targetType: 'node' | 'network' | 'edge' | 'port' | 'pane';
-      }
-    | null = null;
+  let menu: CanvasMenu | null = null;
   /** Flow position of the empty-pane context menu (#733), for placing new elements. */
   let paneMenuPosition: { x: number; y: number } | null = null;
   let portMenuTarget: ConnectionPointTarget | null = null;
@@ -493,13 +470,6 @@
     if (!decoded) return null;
     return $labState.networks[String(decoded.id)] ?? null;
   })();
-  $: menuSharing = menuNetwork ? networkSharing(menuNetwork) : null;
-  $: menuSnippetRoles = menuNode
-    ? (['primary', 'second'] as const).filter((role) => nodeOffersSnippetRun(menuNode, role))
-    : [];
-  $: menuConfigurable = menuNetwork ? networkConfigurable(menuNetwork) : false;
-  $: menuDhcp = menuNetwork ? dhcpToggle(menuNetwork) : null;
-  $: menuDhcpPending = menuNetwork ? dhcpPending[menuNetwork.id] === true : false;
   /** Networks whose right-click DHCP change is in flight (#325). */
   let dhcpPending: Record<number, boolean> = {};
 
@@ -678,55 +648,16 @@
     dispatchCanvasChange(reason, { nodeId: node.id, node: deepClone(node) });
   }
 
-  // #275 (revision): hover focus — while a node is hovered (and no wire
-  // drag is in flight) the related set — the hovered node and its
-  // connected nodes — pulses its card borders (#670) instead of dimming
-  // everything else. Class changes touch only the few related nodes, never
-  // the N-1 remainder, and edges are left untouched.
-  const HOVER_CLEAR_GRACE_MS = 120;
-  let hoverFocusId: string | null = null;
   let focusedId: string | null = null;
   let focusLabId = labId;
+  const hoverFocus = createCanvasHoverFocus(publishFlowState);
   $: if (focusLabId !== labId) {
     focusLabId = labId;
     focusedId = null;
-    hoverFocusId = null;
+    hoverFocus.reset();
     publishFlowState();
   }
-  // Rapid pointer crossings fire mouseleave on the old node BEFORE
-  // mouseenter on the new one; clearing focus synchronously on leave
-  // would flash everything to full opacity between the two events
-  // (visible flicker when sweeping across nodes). The clear is therefore
-  // debounced by a short grace period that any new mouseenter cancels;
-  // entering a node still applies its focus immediately.
-  let hoverClearTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function cancelPendingHoverClear() {
-    if (hoverClearTimer !== null) {
-      clearTimeout(hoverClearTimer);
-      hoverClearTimer = null;
-    }
-  }
-
-  function setHoverFocus(nodeId: string | null) {
-    cancelPendingHoverClear();
-    if (hoverFocusId === nodeId) return;
-    hoverFocusId = nodeId;
-    publishFlowState();
-  }
-
-  function scheduleHoverClear() {
-    if (hoverFocusId === null || hoverClearTimer !== null) return;
-    hoverClearTimer = setTimeout(() => {
-      hoverClearTimer = null;
-      if (hoverFocusId !== null) {
-        hoverFocusId = null;
-        publishFlowState();
-      }
-    }, HOVER_CLEAR_GRACE_MS);
-  }
-
-  onDestroy(() => cancelPendingHoverClear());
+  onDestroy(hoverFocus.dispose);
 
   let lastProjectedLab: LabEditorState | undefined;
   let projectionDeferred = false;
@@ -767,7 +698,7 @@
       theme: get(appearance).effectiveTheme,
       dragTarget: getDragLinkSnapshot().target,
       focusedId,
-      hoverFocusId,
+      hoverFocusId: hoverFocus.id,
       reconciliation: reconciliationSnapshot(),
     });
     focusedId = projected.focusedId;
@@ -840,7 +771,7 @@
   }
 
   $: networkPaletteItems = paletteItems.filter(
-    (item): item is PaletteNetworkItem => item.kind === 'network'
+    (item): item is CanvasNetworkPaletteItem => item.kind === 'network'
   );
 
   function frameCandidate(networkId: number): NodeBox | null {
@@ -1314,11 +1245,6 @@
   // #268 — pill label for a console mode. A paired-template serial primary
   // is served by the runtime as a telnet server, so the HTML5 session (and
   // the pill) reports telnet.
-  function consolePillLabel(mode: NodeData['console'] | null | undefined): string {
-    if (!mode) return '';
-    return mode === 'serial' ? 'telnet' : mode;
-  }
-
   function isEligibleForLabAction(node: NodeData, action: LabNodeAction) {
     return node.status === (action === 'start' ? 0 : 2) && !node.transientStatus;
   }
@@ -1591,7 +1517,7 @@
   }
 
   async function handleNodeAction(
-    action: NodeLifecycleAction | 'iol-snapshot' | 'iol-export' | 'nvram-recovery' | 'purge-backups' | 'delete' | 'console' | 'recordings' | 'snippets' | 'run-snippet',
+    action: CanvasNodeMenuAction,
     targetId: string,
     consoleMode: 'primary' | 'second' = 'primary'
   ) {
@@ -2260,6 +2186,37 @@
     },
   });
 
+  const menuActions: CanvasMenuActions = {
+    close: closeMenu,
+    keyDown: handleMenuKeyDown,
+    addNodeHere: () => {
+      if (paneMenuPosition) openCreateNodeModalAt(paneMenuPosition);
+    },
+    addNetworkHere: (item) => {
+      if (paneMenuPosition) addPaletteItemAt(item, paneMenuPosition);
+    },
+    focus: setExplicitFocus,
+    nodeInfo: handleNodeInfo,
+    editNode: handleEditNode,
+    nodeAction: handleNodeAction,
+    configBackups: (node) => {
+      configBackupsNode = node;
+      closeMenu();
+    },
+    networkInfo: handleNetworkInfo,
+    configureNetwork: handleNetworkConfigure,
+    dhcp: handleDhcpToggle,
+    shareNetwork: handleNetworkSharing,
+    deleteNetwork: handleNetworkDelete,
+    inspectLink: (id, section) => openLinkInspector(id, section, menuReturnFocus ?? edgeFocusElement(id)),
+    linkStyle: setLinkStyle,
+    deleteLink: (id) => {
+      if (id) deleteLink(id);
+      selectedEdgeId = null;
+      closeMenu();
+    },
+  };
+
   function handleMenuKeyDown(event: KeyboardEvent) {
     if (event.key !== 'Escape') return;
     event.preventDefault();
@@ -2275,36 +2232,16 @@
   // manual endpoint placements are no longer written or honored.
 
   function handleWindowMouseMove(event: MouseEvent) {
-    if (zenMode) return;
-    const snap = getDragLinkSnapshot();
-    if (snap.state === 'idle' || snap.state === 'confirming') return;
-    dragLinkStore.move({ pointer: { x: event.clientX, y: event.clientY } });
+    if (!zenMode) moveCanvasLinkDrag(event);
   }
 
   function handleWindowMouseUp(event: MouseEvent) {
-    if (zenMode) return;
-    const snap = getDragLinkSnapshot();
-    if (snap.state === 'idle' || snap.state === 'confirming') return;
-    if (snap.state === 'near_target') {
-      // Mouse-up over target is handled by the port's mouseup; if we got here
-      // without a target, treat as a far-from-target cancel.
-      if (!snap.target) {
-        dragLinkStore.cancel();
-      }
-      return;
-    }
-    // dragging / port_pressed without entering a target hot zone → cancel.
-    dragLinkStore.release({
-      pointer: { x: event.clientX, y: event.clientY },
-      targetReachable: false,
-    });
+    if (!zenMode) releaseCanvasLinkDrag(event);
   }
 
   function handleWindowKeyDown(event: KeyboardEvent) {
     if (zenMode || event.key !== 'Escape') return;
-    const snap = getDragLinkSnapshot();
-    if (snap.state !== 'idle') {
-      dragLinkStore.cancel();
+    if (cancelCanvasLinkDrag()) {
       dragLinkSourceAnchor = null;
     } else if (focusedId) {
       setExplicitFocus(null);
@@ -2764,11 +2701,11 @@
       // #275: no hover focus while a wire drag is choosing a target —
       // the drag's own highlight owns the visual then.
       if (!dragLinkSourceAnchor) {
-        setHoverFocus(event.detail.node.id);
+        hoverFocus.enter(event.detail.node.id);
       }
     }}
     on:nodemouseleave={() => {
-      scheduleHoverClear();
+      hoverFocus.leave();
     }}
     on:paneclick={() => {
       selectedEdgeId = null;
@@ -3249,354 +3186,20 @@
   {/if}
 
   {#if menu && (!zenMode || menu.targetType === 'node' || menu.targetType === 'network' || menu.targetType === 'pane')}
-    <div
-      role="menu"
-      tabindex="-1"
-      class="fixed z-30 min-w-44 rounded-lg border border-gray-700 bg-gray-900/95 p-1 shadow-xl shadow-black/30 backdrop-blur"
-      use:anchoredMenu={{ x: menu.x, y: menu.y }}
-      on:keydown|stopPropagation={handleMenuKeyDown}
-      on:mousedown|stopPropagation
-      on:mouseup|stopPropagation
-      on:click|stopPropagation
-    >
-      <div class="px-1.5 py-0.5 text-[9px] uppercase tracking-[0.22em] text-gray-500">
-        {menu.targetType === 'node' ? 'Node actions' : menu.targetType === 'network' ? 'Network actions' : menu.targetType === 'port' ? 'Connection point' : menu.targetType === 'pane' ? 'Add to canvas' : 'Link actions'}
-      </div>
-      {#if menu?.targetType === 'pane'}
-        <button
-          type="button"
-          class="menu-item"
-          data-testid="pane-menu-add-node"
-          on:click|preventDefault|stopPropagation={() => {
-            if (paneMenuPosition) openCreateNodeModalAt(paneMenuPosition);
-          }}
-        >
-          <span>Add node here</span>
-          <Plus class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-        </button>
-        <div class="px-1.5 pt-1.5 text-[10px] uppercase tracking-[0.22em] text-gray-500">
-          Add network here
-        </div>
-        {#each networkPaletteItems as item}
-          <button
-            type="button"
-            class="menu-item"
-            data-testid={`pane-menu-add-network-${item.networkType}`}
-            on:click|preventDefault|stopPropagation={() => {
-              if (paneMenuPosition) addPaletteItemAt(item, paneMenuPosition);
-            }}
-          >
-            <span>{item.title}</span>
-          </button>
-        {/each}
-      {/if}
-      {#if menu?.targetType === 'node'}
-        <button type="button" class="menu-item" data-testid="node-menu-focus" on:click|preventDefault|stopPropagation={() => setExplicitFocus(menu?.targetId ?? null)}>
-          <span>Focus</span><LocateFixed class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-        </button>
-        <button type="button" class="menu-item" data-testid="node-menu-info" on:click|preventDefault|stopPropagation={() => handleNodeInfo(menu?.targetId ?? '')}>
-          <span>Node Info</span><Info class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-        </button>
-        <button type="button" class="menu-item" on:click|preventDefault|stopPropagation={() => handleNodeAction('start', menu?.targetId ?? '')}>
-          <span>Start</span><Play class="h-3.5 w-3.5 text-gray-400" />
-        </button>
-        <button type="button" class="menu-item" on:click|preventDefault|stopPropagation={() => handleNodeAction('stop', menu?.targetId ?? '')}>
-          <span>Stop</span><Square class="h-3.5 w-3.5 text-gray-400" />
-        </button>
-        {#if menuNode && isEligibleForIolSnapshot(menuNode)}
-          <button
-            type="button"
-            class="menu-item disabled:cursor-not-allowed disabled:opacity-50"
-            data-testid="node-menu-iol-snapshot"
-            disabled={iolSnapshotPending[menuNode.id] === true}
-            aria-busy={iolSnapshotPending[menuNode.id] === true}
-            on:click|preventDefault|stopPropagation={() => handleNodeAction('iol-snapshot', menu?.targetId ?? '')}
-          >
-            <span>{iolSnapshotPending[menuNode.id] === true ? 'Saving snapshot…' : 'Save snapshot'}</span>
-            {#if iolSnapshotPending[menuNode.id] === true}
-              <LoaderCircle class="h-3.5 w-3.5 animate-spin text-gray-400" aria-hidden="true" />
-            {:else}
-              <Save class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-            {/if}
-          </button>
-        {/if}
-        {#if menuNode && supportsIolSnapshots(menuNode)}
-          <button
-            type="button"
-            class="menu-item disabled:cursor-not-allowed disabled:opacity-50"
-            data-testid="node-menu-iol-export"
-            disabled={Boolean(iolExportPending[menuNode.id])}
-            aria-busy={Boolean(iolExportPending[menuNode.id])}
-            on:click|preventDefault|stopPropagation={() => handleNodeAction('iol-export', menu?.targetId ?? '')}
-          >
-            <span>{iolExportPending[menuNode.id] ? 'Exporting snapshot…' : 'Export snapshot'}</span>
-            {#if iolExportPending[menuNode.id]}
-              <LoaderCircle class="h-3.5 w-3.5 animate-spin text-gray-400" aria-hidden="true" />
-            {:else}
-              <Download class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-            {/if}
-          </button>
-        {/if}
-        {#if menuNode && supportsIolSnapshots(menuNode)}
-          <button
-            type="button"
-            class="menu-item"
-            data-testid="node-menu-nvram-recovery"
-            on:click|preventDefault|stopPropagation={() => handleNodeAction('nvram-recovery', menu?.targetId ?? '')}
-          >
-            <span>NVRAM recovery…</span><Archive class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-          </button>
-        {/if}
-        <button type="button" class="menu-item" on:click|preventDefault|stopPropagation={() => handleNodeAction('wipe', menu?.targetId ?? '')}>
-          <span>Wipe</span><Eraser class="h-3.5 w-3.5 text-gray-400" />
-        </button>
-        {#if menuNode && menuNode.status === 0 && !menuNode.transientStatus}
-          <button
-            type="button"
-            class="menu-item disabled:cursor-not-allowed disabled:opacity-50"
-            data-testid="node-menu-purge-backups"
-            disabled={nodePurgeBusy}
-            on:click|preventDefault|stopPropagation={() => handleNodeAction('purge-backups', menu?.targetId ?? '')}
-          >
-            <span>Purge backups…</span><Trash2 class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-          </button>
-        {/if}
-        {#if menuNode && supportsConfigBackups(menuNode)}
-          <button
-            type="button"
-            class="menu-item"
-            data-testid="node-menu-config-backups"
-            on:click|preventDefault|stopPropagation={() => {
-              configBackupsNode = menuNode;
-              closeMenu();
-            }}
-          >
-            <span>Config backups…</span><Archive class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-          </button>
-        {/if}
-        <!-- #268: one clickable row per console session — the primary, plus
-             a "2nd" row when the node declares a secondary console. The
-             console type rides as small right-aligned text next to the
-             icon (fits the menu width; the old pill buttons were too wide
-             and left the row itself unclickable). -->
-        <button
-          type="button"
-          class="menu-item"
-          data-testid="node-menu-console-primary"
-          on:click|preventDefault|stopPropagation={() => handleNodeAction('console', menu?.targetId ?? '', 'primary')}
-        >
-          <span>Console</span>
-          <span class="flex items-center gap-1.5">
-            {#if menuNode}
-              <span class="text-[9px] uppercase tracking-wide text-gray-500">{consolePillLabel(menuNode.console)}</span>
-            {/if}
-            <Monitor class="h-3.5 w-3.5 text-gray-400" />
-          </span>
-        </button>
-        {#if menuNode?.secondConsole}
-          <button
-            type="button"
-            class="menu-item"
-            data-testid="node-menu-console-secondary"
-            on:click|preventDefault|stopPropagation={() => handleNodeAction('console', menu?.targetId ?? '', 'second')}
-          >
-            <span>2nd Console</span>
-            <span class="flex items-center gap-1.5">
-              <span class="text-[9px] uppercase tracking-wide text-gray-500">{consolePillLabel(menuNode.secondConsole)}</span>
-              <Monitor class="h-3.5 w-3.5 text-gray-400" />
-            </span>
-          </button>
-        {/if}
-        {#each menuSnippetRoles as role (role)}
-          <button
-            type="button"
-            class="menu-item"
-            data-testid={role === 'second' ? 'node-menu-run-snippet-secondary' : 'node-menu-run-snippet'}
-            title="Open this console and run a snippet on it"
-            on:click|preventDefault|stopPropagation={() => handleNodeAction('run-snippet', menu?.targetId ?? '', role)}
-          >
-            <span>{role === 'second' ? 'Run snippet (2nd console)' : 'Run snippet'}</span>
-            <SquareTerminal class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-          </button>
-        {/each}
-        <button
-          type="button"
-          class="menu-item"
-          data-testid="node-menu-recordings"
-          on:click|preventDefault|stopPropagation={() => handleNodeAction('recordings', menu?.targetId ?? '')}
-        >
-          <span>Recordings</span><ListVideo class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          class="menu-item"
-          data-testid="node-menu-snippets"
-          on:click|preventDefault|stopPropagation={() => handleNodeAction('snippets', menu?.targetId ?? '')}
-        >
-          <span>Snippet runs</span><History class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-        </button>
-        <button type="button" class="menu-item" on:click|preventDefault|stopPropagation={() => handleEditNode(menu?.targetId ?? '')}>
-          <span>Edit Node</span><Pencil class="h-3.5 w-3.5 text-gray-400" />
-        </button>
-        <button type="button" class="menu-item text-red-200" on:click|preventDefault|stopPropagation={() => handleNodeAction('delete', menu?.targetId ?? '')}>
-          <span>Delete Node</span><Trash2 class="h-3.5 w-3.5 text-red-200/80" />
-        </button>
-      {:else if menu?.targetType === 'network'}
-        <button type="button" class="menu-item" data-testid="network-menu-focus" on:click|preventDefault|stopPropagation={() => setExplicitFocus(menu?.targetId ?? null)}>
-          <span>Focus</span><LocateFixed class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          class="menu-item"
-          data-testid="network-menu-info"
-          on:click|preventDefault|stopPropagation={() => handleNetworkInfo(menu?.targetId ?? '')}
-        >
-          <span>Network Info</span><Info class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-        </button>
-        {#if menuDhcp && menuNetwork}
-          <button
-            type="button"
-            class="menu-item disabled:cursor-not-allowed disabled:opacity-50"
-            data-testid="network-menu-dhcp"
-            disabled={menuDhcpPending}
-            aria-busy={menuDhcpPending}
-            title={menuDhcp.enabled
-              ? `Stop the DHCP server. ${LEASES_KEPT_NOTE}`
-              : networkKind(menuNetwork) === 'linux_bridge'
-                ? `Start a DHCP server on this network. ${ONE_DHCP_SERVER_NOTE}`
-                : 'Start a DHCP server on this network.'}
-            on:click|preventDefault|stopPropagation={() =>
-              handleDhcpToggle(menu?.targetId ?? '', !menuDhcp?.enabled)}
-          >
-            <span>
-              {#if menuDhcpPending}
-                {menuDhcp.enabled ? 'Disabling DHCP…' : 'Enabling DHCP…'}
-              {:else}
-                {menuDhcp.enabled ? 'Disable DHCP' : 'Enable DHCP'}
-              {/if}
-            </span>
-            {#if menuDhcpPending}
-              <LoaderCircle class="h-3.5 w-3.5 animate-spin text-gray-400" aria-hidden="true" />
-            {:else if menuDhcp.enabled}
-              <PowerOff class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-            {:else}
-              <Power class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-            {/if}
-          </button>
-        {/if}
-        {#if menuConfigurable && menuNetwork}
-          <button
-            type="button"
-            class="menu-item disabled:cursor-not-allowed disabled:opacity-50"
-            data-testid="network-menu-configure"
-            disabled={menuDhcpPending}
-            title={menuSharing?.role === 'member'
-              ? 'Settings are managed by the lab that owns this network.'
-              : menuNetwork.type === 'bridge_cloud'
-                ? 'Name only; the host bridge is fixed at creation'
-                : menuNetwork.type === 'nat_cloud'
-                  ? 'DHCP and name settings'
-                  : 'Name, subnet and DHCP settings'}
-            on:click|preventDefault|stopPropagation={() => handleNetworkConfigure(menu?.targetId ?? '')}
-          >
-            <span>Configure…</span>
-            <span class="flex items-center gap-1.5">
-              <span class="text-[9px] uppercase tracking-wide text-gray-500">
-                {menuSharing?.role === 'member'
-                  ? 'Read-only'
-                  : menuNetwork.type === 'bridge_cloud'
-                    ? 'Host bridge fixed'
-                    : dhcpEnabled(menuNetwork) ? 'DHCP on' : 'DHCP off'}
-              </span>
-              <Settings2 class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-            </span>
-          </button>
-        {/if}
-        {#if menuSharing}
-          <button
-            type="button"
-            class="menu-item disabled:cursor-not-allowed disabled:opacity-50"
-            role="menuitemcheckbox"
-            aria-checked={menuSharing.role !== null}
-            data-testid="network-menu-sharing"
-            disabled={!menuSharing.canToggle}
-            title={menuSharing.hint}
-            on:click|preventDefault|stopPropagation={() =>
-              handleNetworkSharing(menu?.targetId ?? '', menuSharing?.role !== 'owner')}
-          >
-            <span>{menuSharing.role === 'member' ? 'Shared from another lab' : 'Make shared'}</span>
-            {#if menuSharing.role}
-              <Check class="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
-            {:else}
-              <Share2 class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-            {/if}
-          </button>
-        {/if}
-        <button type="button" class="menu-item text-red-200" on:click|preventDefault|stopPropagation={() => handleNetworkDelete(menu?.targetId ?? '')}>
-          <span>Delete Network</span><Trash2 class="h-3.5 w-3.5 text-red-200/80" />
-        </button>
-      {:else if menu?.targetType === 'port'}
-        <!-- #258: connection points are auto-positioned; no port menu actions.
-             This branch stays so right-clicking a port shows an empty menu
-             instead of falling through to the edge line-style menu. -->
-        <div class="px-2 pt-1 pb-0.5 text-[10px] uppercase tracking-widest text-gray-500">
-          Auto-positioned
-        </div>
-      {:else if menu?.targetType === 'edge'}
-        <button
-          type="button"
-          class="menu-item"
-          role="menuitem"
-          data-testid="edge-menu-link-settings"
-          on:click|preventDefault|stopPropagation={() => {
-            const edgeId = menu?.targetId;
-            if (edgeId) openLinkInspector(edgeId, 'appearance', menuReturnFocus ?? edgeFocusElement(edgeId));
-          }}
-        >
-          <span>Link settings</span><SlidersHorizontal class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          class="menu-item"
-          role="menuitem"
-          data-testid="edge-menu-capture"
-          on:click|preventDefault|stopPropagation={() => {
-            const edgeId = menu?.targetId;
-            if (edgeId) openLinkInspector(edgeId, 'capture', menuReturnFocus ?? edgeFocusElement(edgeId));
-          }}
-        >
-          <span>Capture packets</span><Download class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
-        </button>
-        <div class="mx-2 my-1 border-t border-gray-700"></div>
-        <div class="px-2 pt-1 pb-0.5 text-[10px] uppercase tracking-widest text-gray-500">Line style</div>
-        {#each ([['straight', 'Straight'], ['bezier', 'Curved'], ['orthogonal', 'Orthogonal']] as const) as [styleVal, styleLabel]}
-          <button
-            type="button"
-            class="menu-item"
-            on:click|preventDefault|stopPropagation={() => {
-              if (menu?.targetId) setLinkStyle(menu.targetId, styleVal);
-              closeMenu();
-            }}
-          >
-            <span>{styleLabel}</span>
-          </button>
-        {/each}
-        <div class="mx-2 my-1 border-t border-gray-700"></div>
-        <button
-          type="button"
-          class="menu-item text-red-200"
-          on:click|preventDefault|stopPropagation={() => {
-            if (menu?.targetId) {
-              deleteLink(menu.targetId);
-            }
-            selectedEdgeId = null;
-            closeMenu();
-          }}
-        >
-          <span>Delete Link</span><Trash2 class="h-3.5 w-3.5 text-red-200/80" />
-        </button>
-      {/if}
-    </div>
+    <CanvasContextMenu
+      {menu}
+      {menuNode}
+      {menuNetwork}
+      {networkPaletteItems}
+      {iolSnapshotPending}
+      {iolExportPending}
+      {dhcpPending}
+      {nodePurgeBusy}
+      canCaptureSnapshot={menuNode ? isEligibleForIolSnapshot(menuNode) : false}
+      hasSnapshots={menuNode ? supportsIolSnapshots(menuNode) : false}
+      hasConfigBackups={menuNode ? supportsConfigBackups(menuNode) : false}
+      actions={menuActions}
+    />
   {/if}
 
   {#if !zenMode && linkInspector && inspectorEdge}
@@ -3877,22 +3480,4 @@
     background: transparent;
   }
 
-  .menu-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.5rem;
-    width: 100%;
-    border-radius: 0.375rem;
-    padding: 0.35rem 0.55rem;
-    text-align: left;
-    font-size: 0.7rem;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
-    color: rgb(var(--gray-200-rgb));
-  }
-
-  .menu-item:hover {
-    background: rgb(var(--blue-500-rgb) / 0.12);
-  }
 </style>
