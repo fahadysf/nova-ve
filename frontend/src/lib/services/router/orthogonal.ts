@@ -70,7 +70,7 @@ export async function routeOrthogonal(
   // serialize(); aligned ports collapse to a straight line.
   const axis = facingAxis(from, to);
   if (axis && corridorClear(from, to, axis, obstacles)) {
-    return serialize(centeredFacingSegments(from, to, axis).filter(isNonDegenerate));
+    return serializeLane(centeredFacingSegments(from, to, axis).filter(isNonDegenerate), req);
   }
 
   // Compute bounds based only on the from/to box (with padding). Filter
@@ -106,9 +106,7 @@ export async function routeOrthogonal(
   // exposed for the multi-edge pass driven by the canvas.
   const reduced = reduceCrossings(segments);
 
-  // Build path string + metrics.
-  const { d, bends, lengthPx } = serialize(reduced);
-  return { d, bends, lengthPx };
+  return serializeLane(reduced, req);
 }
 
 // ---------- facing-port fast path -------------------------------------------
@@ -981,6 +979,76 @@ function serialize(segments: Segment[]): {
   // geometry so consumers see stable values.
   const d = roundedOrthogonalPath(mergeSubPixelPoints(segmentsToPoints(segments)));
   return { d, bends, lengthPx };
+}
+
+function mergeLaneRuns(segments: Segment[]): Segment[] {
+  const merged: Segment[] = [];
+  for (const segment of segments) {
+    const previous = merged.at(-1);
+    if (previous?.x2 === segment.x1 && previous.y2 === segment.y1) {
+      const sameHorizontal = previous.y1 === previous.y2 && segment.y1 === segment.y2 && (previous.x2 - previous.x1) * (segment.x2 - segment.x1) > 0;
+      const sameVertical = previous.x1 === previous.x2 && segment.x1 === segment.x2 && (previous.y2 - previous.y1) * (segment.y2 - segment.y1) > 0;
+      if (sameHorizontal || sameVertical) {
+        merged[merged.length - 1] = { ...previous, x2: segment.x2, y2: segment.y2 };
+        continue;
+      }
+    }
+    merged.push(segment);
+  }
+  return merged;
+}
+
+/**
+ * Stagger a long middle run when the corridor has space for the detour.
+ * Keep the original endpoint stubs and the original route wherever adding
+ * a lane would enter an obstacle's clearance area.
+ */
+function serializeLane(segments: Segment[], req: RouteRequest): RouteResult {
+  const offset = req.laneOffset;
+  if (!offset) return serialize(segments);
+
+  const runs = mergeLaneRuns(segments);
+  const ranked = runs.map((segment, index) => ({
+    segment, index, length: Math.hypot(segment.x2 - segment.x1, segment.y2 - segment.y1),
+  })).sort((left, right) =>
+    right.length - left.length ||
+    Math.min(left.segment.x1, left.segment.x2) - Math.min(right.segment.x1, right.segment.x2) ||
+    Math.min(left.segment.y1, left.segment.y2) - Math.min(right.segment.y1, right.segment.y2) ||
+    Math.max(left.segment.x1, left.segment.x2) - Math.max(right.segment.x1, right.segment.x2)
+  );
+  for (const { segment, index, length } of ranked) {
+    if (segment.x1 !== segment.x2 && segment.y1 !== segment.y2) continue;
+    const inset = Math.min(length / 4, 24);
+    const exitStub = MIN_EXIT_CELLS * GRID_STEP;
+    const startInset = index === 0 ? Math.max(inset, exitStub) : inset;
+    const endInset = index === runs.length - 1 ? Math.max(inset, exitStub) : inset;
+    if (length - startInset - endInset < ORTHOGONAL_CORNER_RADIUS * 2) continue;
+
+    const from = { x: segment.x1, y: segment.y1 };
+    const to = { x: segment.x2, y: segment.y2 };
+    const start = pointToward(from, to, startInset);
+    const end = pointToward(to, from, endInset);
+    const dx = segment.x1 === segment.x2 ? offset : 0;
+    const dy = segment.y1 === segment.y2 ? offset : 0;
+    const shiftedStart = { x: start.x + dx, y: start.y + dy };
+    const shiftedEnd = { x: end.x + dx, y: end.y + dy };
+    const minX = Math.min(start.x, end.x, shiftedStart.x, shiftedEnd.x) - PORT_CLEARANCE;
+    const minY = Math.min(start.y, end.y, shiftedStart.y, shiftedEnd.y) - PORT_CLEARANCE;
+    const maxX = Math.max(start.x, end.x, shiftedStart.x, shiftedEnd.x) + PORT_CLEARANCE;
+    const maxY = Math.max(start.y, end.y, shiftedStart.y, shiftedEnd.y) + PORT_CLEARANCE;
+    if (req.obstacles.some(obstacle => rectsIntersect(obstacle, minX, minY, maxX, maxY))) continue;
+
+    const points = [from, start, shiftedStart, shiftedEnd, end, to];
+    const detour = points.slice(0, -1).map((point, i) => ({
+      x1: point.x, y1: point.y, x2: points[i + 1].x, y2: points[i + 1].y,
+    }));
+    const path = [...runs.slice(0, index), ...detour, ...runs.slice(index + 1)];
+    return {
+      ...serialize(path),
+      labelPosition: { x: (shiftedStart.x + shiftedEnd.x) / 2, y: (shiftedStart.y + shiftedEnd.y) / 2 },
+    };
+  }
+  return serialize(segments);
 }
 
 // ---------- exports for tests ----------------------------------------------
