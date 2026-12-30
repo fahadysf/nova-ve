@@ -6,15 +6,23 @@ import type { LabEditorState } from '$lib/stores/labState';
 import type { SavedTheme } from '$lib/stores/appearance';
 import type { DragEndpoint } from '$lib/stores/dragLink';
 import { COLLAPSE_SIZE, collapseCol, collapseLerp } from '$lib/stores/nodeCollapse';
-import type { Link, LinkReconciliation, NetworkData, NodeCatalog, NodeData, PortPosition } from '$lib/types';
+import type { Link, LinkReconciliation, NodeCatalog, NodeData, PortPosition } from '$lib/types';
 import { attachRouteObstacles, deriveEdges, slotPosition } from './canvasEdges';
 import { nodeHostBadgeLabel } from './cluster';
 import { createIdentityStabilizer } from './flowIdentity';
+import {
+  connectedInterfaceIndexesForNode,
+  firstFreeInterfaceDefaultPosition,
+  networkCardWidth,
+  NETWORK_CARD_HEIGHT,
+  nodeCardWidth,
+  separatePositionRecord,
+} from './canvasPlacement';
 import { reservedMgmtInterfaceIndex } from './mgmtNic';
-import { FRAME_ROW_LIMIT, FRAME_WIDTH, frameRowPosition, networkFrameHeight, networkFrameRows } from './networkFrame';
+import { FRAME_ROW_LIMIT, frameRowPosition, networkFrameHeight, networkFrameRows } from './networkFrame';
 import { networkSharing } from './networkSharing';
 import { resolveNodeIcon } from './nodeIcons';
-import { createPortPositionMemo, nudgeAwayFromPorts, placeInterfaces, separatePortPositions, type NodeBox } from './portLayout';
+import { createPortPositionMemo, nudgeAwayFromPorts, type NodeBox } from './portLayout';
 import type { Obstacle } from './router';
 
 type LinkEndpointKey = 'from' | 'to';
@@ -45,25 +53,8 @@ export interface CanvasProjectionInput extends CanvasGeometryInput {
   reconciliation?: Readonly<Record<string, LinkReconciliation>>;
 }
 
-export const NETWORK_CARD_HEIGHT = 50;
-
 function frameIsExpanded(geometry: CanvasGeometryInput, networkId: number): boolean {
   return geometry.requestedFrameId === networkId && geometry.activeFrameBox !== null;
-}
-
-function frameRows(state: CanvasProjectionState, networkId: number) {
-  return networkFrameRows(networkId, state.links, state.nodes);
-}
-
-function nodeCardWidth(node: NodeData): number {
-  const savedWidth = node.width ? Number.parseInt(node.width, 10) : 0;
-  const hostnameWidth = Math.min(Math.max(node.name.length * 5.5 + 44, 152), 220);
-  return Math.max(Number.isFinite(savedWidth) ? savedWidth + 48 : 0, hostnameWidth);
-}
-
-function networkCardWidth(geometry: CanvasGeometryInput, network: NetworkData): number {
-  const compactWidth = network.width ? network.width + 40 : 130;
-  return frameIsExpanded(geometry, network.id) ? Math.max(FRAME_WIDTH, compactWidth) : compactWidth;
 }
 
 function highlightedTargetForNode(candidateNodeId: number, target: DragEndpoint | null): number | null {
@@ -75,23 +66,6 @@ function highlightedTargetForNode(candidateNodeId: number, target: DragEndpoint 
 
 function highlightedNewConnectionForNode(candidateNodeId: number, target: DragEndpoint | null): boolean {
   return target?.kind === 'node-slot' && target.nodeId === candidateNodeId;
-}
-
-function connectedInterfaceIndexesForNode(node: NodeData, links: readonly Link[]): number[] {
-  const indexes = new Set<number>();
-  for (const [index, iface] of node.interfaces.entries()) {
-    if ((iface.network_id ?? 0) > 0) {
-      indexes.add(iface.index ?? index);
-    }
-  }
-  for (const link of links) {
-    for (const endpoint of [link.from, link.to]) {
-      if (endpoint?.node_id === node.id && typeof endpoint.interface_index === 'number') {
-        indexes.add(endpoint.interface_index);
-      }
-    }
-  }
-  return [...indexes];
 }
 
 function computeHoverFocus(hoveredId: string, edges: Edge[]): Set<string> {
@@ -225,8 +199,8 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
     return stableBox(`network:${networkId}`, {
       x: network.left || 100,
       y: network.top || 100,
-      w: networkCardWidth(geometry, network),
-      h: frameIsExpanded(geometry, networkId) ? networkFrameHeight(frameRows(geometry.state, networkId).length) : NETWORK_CARD_HEIGHT,
+      w: networkCardWidth(network, frameIsExpanded(geometry, network.id)),
+      h: frameIsExpanded(geometry, networkId) ? networkFrameHeight(networkFrameRows(networkId, geometry.state.links, geometry.state.nodes).length) : NETWORK_CARD_HEIGHT,
     });
   }
 
@@ -404,7 +378,7 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
       if (box) {
         const adjusted = separatePositionRecord(positions, box);
         if (frameIsExpanded(geometry, networkId)) {
-          frameRows(geometry.state, networkId).slice(0, FRAME_ROW_LIMIT).forEach((row, index) => {
+          networkFrameRows(networkId, geometry.state.links, geometry.state.nodes).slice(0, FRAME_ROW_LIMIT).forEach((row, index) => {
             adjusted[row.linkId] = frameRowPosition(index, box.h, row.peerX !== null && row.peerX > box.x + box.w / 2 ? 'right' : 'left');
           });
         }
@@ -418,7 +392,7 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
     // shifts to the nearest free stretch of that side (placed ports never
     // move, so no edge geometry changes).
     for (const nodeRecord of Object.values(geometry.state.nodes)) {
-      const slot = firstFreeInterfaceDefaultPosition(geometry.state, nodeRecord);
+      const slot = firstFreeInterfaceDefaultPosition(nodeRecord, geometry.state.links);
       const box = nodeBox(geometry, nodeRecord.id);
       if (!slot || !box) continue;
       nodeOpenSlot.set(
@@ -443,36 +417,6 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
     }
 
     return { node, nodeRefs, network, networkRefs, nodeOpenSlot, networkOpenSlot };
-  }
-
-  /**
-   * Canonical perimeter position of a node's dotted "new connection" slot —
-   * the first interface that is neither link-connected nor attached to a
-   * network, mirroring PortLayer's firstAvailableEntry selection exactly.
-   */
-  function firstFreeInterfaceDefaultPosition(state: CanvasProjectionState, node: NodeData): PortPosition | null {
-    const interfaces = node.interfaces ?? [];
-    if (interfaces.length === 0) return null;
-    const connected = new Set(connectedInterfaceIndexesForNode(node, state.links));
-    const reserved = reservedMgmtInterfaceIndex(node);
-    const index = interfaces.findIndex(
-      (iface, i) =>
-        !connected.has(iface.index ?? i) && (iface.network_id ?? 0) <= 0 && (iface.index ?? i) !== reserved
-    );
-    if (index < 0) return null;
-    return placeInterfaces(interfaces.length)[index] ?? null;
-  }
-
-  function separatePositionRecord(
-    positionsByKey: Record<string, PortPosition>,
-    box: NodeBox
-  ): Record<string, PortPosition> {
-    const keys = Object.keys(positionsByKey);
-    const separated = separatePortPositions(
-      keys.map((key) => positionsByKey[key]),
-      box
-    );
-    return Object.fromEntries(keys.map((key, index) => [key, separated[index]]));
   }
 
   function buildFlowNodes(input: CanvasProjectionInput, divergentByLinkId: Record<string, LinkReconciliation>): Node[] {
@@ -554,13 +498,13 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
           portPositionsByLinkId: connectionPointPositions.network.get(network.id) ?? {},
           portRefsByLinkId: connectionPointPositions.networkRefs.get(network.id) ?? {},
           openSlotPosition: connectionPointPositions.networkOpenSlot.get(network.id) ?? null,
-          frameRows: frameRows(state, network.id),
+          frameRows: networkFrameRows(network.id, state.links, state.nodes),
           frameExpanded: frameIsExpanded(input, network.id),
           frameRequested: input.requestedFrameId === network.id,
           toggleFrame: () => actions.toggleNetworkFrame(network.id),
           brokenImplicit: isBrokenImplicit
         },
-        style: `width: ${networkCardWidth(input, network)}px;`
+        style: `width: ${networkCardWidth(network, frameIsExpanded(input, network.id))}px;`
       });
     }
 

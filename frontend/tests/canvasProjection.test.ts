@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, it } from 'vitest';
+import { expandedNetworkFrameBox } from '$lib/services/canvasPlacement';
 import { createCanvasProjection, type CanvasProjectionActions, type CanvasProjectionInput } from '$lib/services/canvasProjection';
 import { BUILTIN_THEMES } from '$lib/stores/appearance';
 import { makeCanvasProjectionFixture, summarizeCanvasProjection } from './fixtures/canvasProjection';
@@ -39,6 +40,19 @@ describe('canvas projection', () => {
       const summary = summarizeCanvasProjection(nodes, edges);
       expect(JSON.parse(JSON.stringify(summary))).toEqual(golden[`${collapse}`]);
     }
+  });
+
+  it('uses the same frame dimensions for the network, its row handle and routing obstacles', () => {
+    const projection = createCanvasProjection(actions);
+    const input = fixtureInput();
+    const frame = expandedNetworkFrameBox(input.state.networks['7'], 1);
+    expect(frame).toEqual({ x: 265, y: 135, w: 210, h: 85 });
+    const { nodes, edges } = projection.projectCanvas({ ...input, requestedFrameId: 7, activeFrameBox: frame });
+    const network = nodes.find(node => node.id === 'network7');
+    const otherLink = edges.find(edge => edge.id === 'pair:net8');
+    expect(network?.style).toBe('width: 210px;');
+    expect(network?.data.portPositionsByLinkId).toEqual({ shared: { side: 'left', offset: 70 / 85 } });
+    expect(otherLink?.data?.obstacles).toContainEqual(frame);
   });
 
   it('retains unchanged entries and replaces geometry that follows a morph', () => {

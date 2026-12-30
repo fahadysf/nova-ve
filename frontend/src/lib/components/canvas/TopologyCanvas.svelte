@@ -52,7 +52,6 @@
   import { anchoredMenu } from '$lib/services/menuPlacement';
   import {
     createCanvasProjection,
-    NETWORK_CARD_HEIGHT,
     projectNodeIcons,
     type CanvasGeometryInput,
     type CanvasProjectionActions,
@@ -79,7 +78,12 @@
   import { canvasPrefs } from '$lib/stores/canvasPrefs';
   import { infoPanels } from '$lib/stores/infoPanels';
   import { networkSharing, type NetworkModalType } from '$lib/services/networkSharing';
-  import { FRAME_WIDTH, networkFrameHeight, networkFrameRows, frameFits } from '$lib/services/networkFrame';
+  import {
+    expandedNetworkFrameBox,
+    NETWORK_CARD_HEIGHT,
+    networkCardWidth,
+  } from '$lib/services/canvasPlacement';
+  import { frameFits, networkFrameRows } from '$lib/services/networkFrame';
   import {
     dhcpEnabled,
     dhcpToggle,
@@ -750,7 +754,7 @@
       projectionDeferred = true;
       return;
     }
-    if (requestedFrameId !== null && frameRows(requestedFrameId).length === 0) requestedFrameId = null;
+    if (requestedFrameId !== null && networkFrameRows(requestedFrameId, $labState.links, $labState.nodes).length === 0) requestedFrameId = null;
     // Compute the expanded obstacle once per projection, not once per edge.
     activeFrameBox = requestedFrameId !== null && frameZoomHigh && frameHasSpace(requestedFrameId)
       ? frameCandidate(requestedFrameId)
@@ -839,14 +843,10 @@
     (item): item is PaletteNetworkItem => item.kind === 'network'
   );
 
-  function frameRows(networkId: number) {
-    return networkFrameRows(networkId, $labState.links, $labState.nodes);
-  }
-
   function frameCandidate(networkId: number): NodeBox | null {
     const network = $labState.networks[String(networkId)];
     if (!network) return null;
-    return { x: network.left || 100, y: network.top || 100, w: Math.max(FRAME_WIDTH, network.width ? network.width + 40 : 130), h: networkFrameHeight(frameRows(networkId).length) };
+    return expandedNetworkFrameBox(network, networkFrameRows(networkId, $labState.links, $labState.nodes).length);
   }
 
   function frameHasSpace(networkId: number): boolean {
@@ -860,7 +860,7 @@
     }
     for (const network of Object.values($labState.networks)) {
       if (network.id === networkId || !network.visibility) continue;
-      others.push({ x: network.left || 100, y: network.top || 100, w: network.width ? network.width + 40 : 130, h: NETWORK_CARD_HEIGHT });
+      others.push({ x: network.left || 100, y: network.top || 100, w: networkCardWidth(network), h: NETWORK_CARD_HEIGHT });
     }
     return frameFits(candidate, others);
   }
