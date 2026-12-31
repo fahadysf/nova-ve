@@ -516,13 +516,12 @@
     z-index: 11;
   }
 
-  /* Selection halo (#254) — Svelte Flow marks the wrapping element with
-     .selected; ring the card itself so the halo hugs the rounded box. */
-  :global(.svelte-flow__node.selected) .nb-card:not(:has(.nb-details.open)) {
-    box-shadow: 0 0 0 4px var(--card-canvas-halo);
+  /* Selection recolors the existing perimeter in either presentation. */
+  :global(.svelte-flow__node.selected) .nb-rest-icon {
+    box-shadow: 0 0 0 var(--nv-node-ring-width) var(--card-canvas-halo);
   }
   :global(.svelte-flow__node.selected) .nb-details {
-    box-shadow: 0 0 0 2px var(--card-canvas-halo);
+    border-color: var(--card-canvas-halo);
   }
 
   /* An open card paints over neighbouring nodes. While it closes it stays

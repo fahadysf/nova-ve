@@ -3038,7 +3038,7 @@
     }
   }
 
-  :global(.svelte-flow__node.nv-focus-pulse) :global(.nb-rest-icon:not(.covered)) {
+  :global(.svelte-flow__node.nv-focus-pulse:not(.selected)) :global(.nb-rest-icon:not(.covered)) {
     animation: nv-status-pulse 2s ease-in-out infinite;
   }
   :global {
@@ -3046,7 +3046,7 @@
       50% { box-shadow: 0 0 0 var(--nv-node-ring-width) rgb(var(--nv-node-state-rgb) / 0.5); }
     }
   }
-  :global(.svelte-flow__node.nv-focus-pulse) :global(.nb-details) {
+  :global(.svelte-flow__node.nv-focus-pulse:not(.selected)) :global(.nb-details) {
     animation: nv-focus-pulse 2s ease-in-out infinite;
   }
 
