@@ -256,6 +256,35 @@ test('keeps the minimap controls reachable with a selection at phone width', asy
   await expect(selectionActions(page)).toContainText('2 selected');
 });
 
+test('selection controls receive pointer input instead of the canvas pan handler', async ({ page }) => {
+  await openLab(page);
+  await selectNodes(page, [1]);
+  await page.evaluate(() => {
+    const flow = document.querySelector('.svelte-flow');
+    if (!flow) throw new Error('The canvas is missing');
+    flow.addEventListener('pointerdown', event => {
+      if ((event.target as Element).closest('[data-testid="canvas-selection-actions"]')) {
+        document.documentElement.dataset.selectionPanelPointerDown = 'received';
+      }
+    });
+  });
+
+  const start = selectionActions(page).getByRole('button', { name: 'Start selected nodes' });
+  expect(await start.evaluate(button => {
+    const bounds = button.getBoundingClientRect();
+    return {
+      cursor: getComputedStyle(button).cursor,
+      hit: button.contains(document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)),
+      panelZIndex: Number(getComputedStyle(button.closest('.svelte-flow__panel') as HTMLElement).zIndex),
+      groupZIndex: Number(getComputedStyle(button.parentElement as HTMLElement).zIndex),
+    };
+  })).toEqual({ cursor: 'pointer', hit: true, panelZIndex: 60, groupZIndex: 60 });
+
+  await start.click();
+  await expect(page.getByTestId('selection-lifecycle-confirm-dialog')).toBeVisible();
+  expect(await page.locator('html').getAttribute('data-selection-panel-pointer-down')).toBeNull();
+});
+
 test('confirms only eligible selected nodes and reports a partial start failure', async ({ page }) => {
   const { starts } = await openLab(page, { failStartOf: 2 });
   await selectNodes(page, [1, 2, 3]);
