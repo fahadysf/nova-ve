@@ -8,8 +8,16 @@
  * equivalent, and the receiving `Port` shows a badge.
  */
 
-import { cleanup, fireEvent, render } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  centerIndicatorPositions,
+  createLinkIndicatorGeometry,
+  endpointIndicatorOffset,
+  LINK_INDICATOR_GEOMETRY_CONTEXT,
+  type IndicatorPath,
+} from '$lib/services/linkIndicatorGeometry';
+import { defaultScheduler } from '$lib/services/router';
 import { deriveEdges } from '$lib/services/canvasEdges';
 import LinkEdge from '$lib/components/canvas/LinkEdge.svelte';
 import Port from '$lib/components/canvas/Port.svelte';
@@ -91,6 +99,31 @@ function indicatorKinds(container: HTMLElement): string[] {
 }
 
 describe('LinkEdge glyphs', () => {
+  it('keeps every center glyph on an orthogonal bend even with a custom label', async () => {
+    const d = 'M 0,0 L 0,50 L 50,50 L 50,100';
+    vi.spyOn(defaultScheduler, 'route').mockResolvedValue({ d, bends: 2, lengthPx: 150 });
+    const { container } = render(LinkEdge, {
+      props: edgeProps({ indicators: { down: true, impaired: true } }, 'WAN'),
+    });
+    const path = container.querySelector<SVGPathElement>('.svelte-flow__edge-path')!;
+    path.getTotalLength = () => 150;
+    path.getPointAtLength = (distance) => {
+      const point = distance < 50 ? { x: 0, y: distance }
+        : distance < 100 ? { x: distance - 50, y: 50 }
+        : { x: 50, y: distance - 50 };
+      return point as DOMPoint;
+    };
+
+    await waitFor(() => {
+      expect(path.getAttribute('d')).toBe(d);
+      expect(container.querySelector('[data-indicator="down"]')?.getAttribute('transform'))
+        .toBe('translate(18, 50)');
+      expect(container.querySelector('[data-indicator="impaired"]')?.getAttribute('transform'))
+        .toBe('translate(32, 50)');
+      expect(container.querySelector('.svelte-flow__edge-label')?.getAttribute('y')).toBe('36');
+    });
+  });
+
   it('renders down, impaired and capturing glyphs in precedence order with text equivalents', async () => {
     pendingCapture();
     startCapture({ labPath: 'demo.json', nodeId: 3, interfaceIndex: 2 }, { interfaceName: 'eth2' });
@@ -141,6 +174,76 @@ describe('LinkEdge glyphs', () => {
   });
 });
 
+describe('Port badge geometry', () => {
+  const source = { x: 0, y: 0 };
+  const target = { x: 180, y: 0 };
+  const straight: IndicatorPath = { length: 180, pointAt: (distance) => ({ x: distance, y: 0 }) };
+
+  it('positions the same distance beyond the pill at either end of a link', () => {
+    expect(endpointIndicatorOffset({ path: straight, atEnd: false, port: source, limit: 90, centerPoints: [{ x: 90, y: 0 }] }, 'right', 8.5, 38, 10))
+      .toEqual({ x: 56.5, y: 0 });
+    expect(endpointIndicatorOffset({ path: straight, atEnd: true, port: target, limit: 90, centerPoints: [{ x: 90, y: 0 }] }, 'left', 8.5, 38, 10))
+      .toEqual({ x: -56.5, y: 0 });
+  });
+
+  it('passes the relocated bottom pill while staying on a bent route', () => {
+    const path: IndicatorPath = {
+      length: 220,
+      pointAt: (distance) => ({ x: Math.max(0, distance - 48), y: Math.min(distance, 48) }),
+    };
+    expect(endpointIndicatorOffset({ path, atEnd: false, port: source, limit: 110, centerPoints: [{ x: 62, y: 48 }] }, 'bottom', 30.5, 30, 10))
+      .toEqual({ x: 22.5, y: 48 });
+  });
+
+  it('advances further along a diagonal if the badge still intersects the pill', () => {
+    const path: IndicatorPath = {
+      length: 180,
+      pointAt: (distance) => ({ x: distance * 0.98, y: distance * 0.199 }),
+    };
+    const point = endpointIndicatorOffset({ path, atEnd: false, port: source, limit: 90, centerPoints: [{ x: 90, y: 0 }] }, 'right', 8.5, 38, 10);
+    expect(point?.x).toBeCloseTo(57.33);
+    expect(point?.y).toBeCloseTo(11.6415);
+  });
+
+  it('finds a tighter gap on a constrained link without touching either glyph', () => {
+    const tight: IndicatorPath = { ...straight, length: 136 };
+    const path = { path: tight, atEnd: false, port: source, limit: 68, centerPoints: [{ x: 68, y: 0 }] };
+    expect(endpointIndicatorOffset(path, 'right', 8.5, 38, 10)).toEqual({ x: 52.5, y: 0 });
+  });
+
+  it('reports when a link has no on-path space for the endpoint badge', () => {
+    expect(endpointIndicatorOffset({ path: straight, atEnd: false, port: source, limit: 34, centerPoints: [{ x: 34, y: 0 }] }, 'left', 8.5, 38, 10))
+      .toBeUndefined();
+  });
+
+  it('separates center glyphs on either side of a right-angle corner', () => {
+    const path: IndicatorPath = {
+      length: 100,
+      pointAt: (distance) => ({ x: Math.min(distance, 50), y: Math.max(distance - 50, 0) }),
+    };
+    const [first, second] = centerIndicatorPositions(path, 2).map(({ point }) => point);
+    expect(first).toEqual({ x: 40, y: 0 });
+    expect(second).toEqual({ x: 50, y: 10 });
+  });
+
+  it('delivers a replacement route without clearing a newer publisher', () => {
+    const geometry = createLinkIndicatorGeometry();
+    const notify = vi.fn();
+    const initial = { path: straight, atEnd: false, port: source, limit: 90, centerPoints: [{ x: 90, y: 0 }] };
+    const rerouted = { ...initial, atEnd: true, port: target };
+    const unsubscribe = geometry.subscribe('lnk_a', notify);
+    const clearInitial = geometry.publish('lnk_a', initial);
+    const clearRerouted = geometry.publish('lnk_a', rerouted);
+    clearInitial();
+    expect(notify.mock.calls).toEqual([[undefined], [initial], [rerouted]]);
+    clearRerouted();
+    expect(notify).toHaveBeenLastCalledWith(undefined);
+    unsubscribe();
+    geometry.publish('lnk_a', initial);
+    expect(notify).toHaveBeenCalledTimes(4);
+  });
+});
+
 describe('Port badge', () => {
   const portProps = {
     interfaceData: { index: 1, name: 'eth1', network_id: 10, planned_mac: null },
@@ -158,6 +261,33 @@ describe('Port badge', () => {
     expect(badge.getAttribute('title')).toBe('Carrier down. Impaired: 50 ms delay');
     expect(container.querySelector('[role="button"]')?.getAttribute('aria-label'))
       .toBe('Port eth1. Carrier down. Impaired: 50 ms delay');
+  });
+
+  it('aligns the connected badge and keeps its port fallback when the route cannot fit it', async () => {
+    labState.setLinks(PAIR);
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(38);
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(10);
+
+    const geometry = createLinkIndicatorGeometry();
+    const context = new Map([[LINK_INDICATOR_GEOMETRY_CONTEXT, geometry]]);
+    const view = render(Port, { context, props: { ...portProps, connected: true } });
+    const badge = () => view.container.querySelector<HTMLElement>('[data-testid="port-indicator"]')!;
+    expect(badge().textContent).toBe('≈');
+    expect(badge().style.left).toBe('');
+
+    const path: IndicatorPath = { length: 180, pointAt: (x) => ({ x, y: 0 }) };
+    const port = { x: 0, y: 0 };
+    geometry.publish(PAIR[0].id, { path, atEnd: false, port, limit: 90, centerPoints: [{ x: 90, y: 0 }] });
+    await waitFor(() => expect(badge().style.left).toBe('calc(50% + 56.5px)'));
+
+    const clear = geometry.publish(PAIR[0].id, {
+      path, atEnd: false, port, limit: 42, centerPoints: [{ x: 42, y: 0 }],
+    });
+    await waitFor(() => expect(badge().style.left).toBe(''));
+    expect(badge().textContent).toBe('≈');
+
+    clear();
+    expect(badge().textContent).toBe('≈');
   });
 
   it('has no badge without saved control', () => {

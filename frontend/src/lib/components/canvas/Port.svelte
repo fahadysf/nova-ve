@@ -12,6 +12,12 @@
   import { togglePortInfo } from '$lib/stores/portInfo';
   import { labState } from '$lib/stores/labState';
   import { captureSession } from '$lib/services/captureSession';
+  import {
+    endpointIndicatorOffset,
+    LINK_INDICATOR_GEOMETRY_CONTEXT,
+    type EndpointPath,
+    type LinkIndicatorGeometry,
+  } from '$lib/services/linkIndicatorGeometry';
   import { linkForInterface, portIndicators } from '$lib/services/linkRuntime';
   import PortTooltip from './PortTooltip.svelte';
 
@@ -62,6 +68,12 @@
     'nova-ve:connection-point-context-menu'
   );
 
+  const indicatorGeometry = getContext<LinkIndicatorGeometry | undefined>(LINK_INDICATOR_GEOMETRY_CONTEXT);
+  let endpointPath: EndpointPath | undefined;
+  let unsubscribeEndpointPath: (() => void) | undefined;
+  let pillWidth = 0;
+  let pillHeight = 0;
+
   let hoverTimer: ReturnType<typeof setTimeout> | null = null;
   let showTooltip = false;
   let portHandle: HTMLSpanElement | null = null;
@@ -109,28 +121,28 @@
 
   $: labelVertical = position.side === 'top' || position.side === 'bottom';
   // #799: the resting name band hugs the node's lower edge — a bottom pill
-  // would land inside it, so it sits further down its own link line and its
-  // markers ride along beside it.
+  // would land inside it, so it sits further down its own link line.
   $: pillRelocated = position.side === 'bottom';
+  $: pillGap = pillRelocated ? 28 : 6;
   $: pinnedLabelStyle = (() => {
     // North/south ports get a vertical pill (text reads top→bottom), east/
     // west ports a horizontal one (#254) — the pill hugs the link tangent.
     const writingMode = labelVertical ? 'writing-mode: vertical-rl;' : '';
-    const gap = pillRelocated ? 28 : 6;
     switch (position.side) {
       case 'top':
-        return `${writingMode} bottom: calc(100% + ${gap}px); left: 50%; transform: translate(-50%, 0);`;
+        return `${writingMode} bottom: calc(100% + ${pillGap}px); left: 50%; transform: translate(-50%, 0);`;
       case 'right':
-        return `${writingMode} left: calc(100% + ${gap}px); top: 50%; transform: translate(0, -50%);`;
+        return `${writingMode} left: calc(100% + ${pillGap}px); top: 50%; transform: translate(0, -50%);`;
       case 'bottom':
-        return `${writingMode} top: calc(100% + ${gap}px); left: 50%; transform: translate(-50%, 0);`;
+        return `${writingMode} top: calc(100% + ${pillGap}px); left: 50%; transform: translate(-50%, 0);`;
       case 'left':
       default:
-        return `${writingMode} right: calc(100% + ${gap}px); top: 50%; transform: translate(0, -50%);`;
+        return `${writingMode} right: calc(100% + ${pillGap}px); top: 50%; transform: translate(0, -50%);`;
     }
   })();
 
   $: hasMismatch = liveMac?.state === 'mismatch';
+  $: portLink = newConnectionSlot ? null : linkForInterface($labState.links, nodeId, interfaceIndex);
 
   // #799: the idle dot is fused into its link line — same stroke, no ring.
   // The canvas resolves the stroke (link color, divergent/orphan overlay)
@@ -138,22 +150,69 @@
   $: dotColor = newConnectionSlot
     ? 'transparent'
     : connectionPointRef?.stroke ||
-      linkForInterface($labState.links, nodeId, interfaceIndex)?.color ||
+      portLink?.color ||
       'var(--edge-default)';
 
   // #473: the receiving port holds its link's runtime control, so carrier
   // down / impaired / capturing show here as one small badge (the highest
   // precedence glyph) with every state in its text equivalent.
-  $: portControl = newConnectionSlot
-    ? null
-    : linkForInterface($labState.links, nodeId, interfaceIndex)?.control ?? null;
   $: portCapturing = !newConnectionSlot
     && $captureSession?.status === 'capturing'
     && $captureSession.target.labPath === ($labState.labId ?? '')
     && $captureSession.target.nodeId === nodeId
     && $captureSession.target.interfaceIndex === interfaceIndex;
-  $: portBadges = newConnectionSlot ? [] : portIndicators(portControl, portCapturing);
+  $: portBadges = portIndicators(portLink?.control, portCapturing);
   $: portBadgeText = portBadges.map((entry) => entry.text).join('. ');
+  $: badgeLinkId = connected && portBadges.length ? portLink?.id : undefined;
+
+  function watchEndpointPath(linkId: string | undefined) {
+    unsubscribeEndpointPath?.();
+    endpointPath = undefined;
+    unsubscribeEndpointPath = linkId
+      ? indicatorGeometry?.subscribe(linkId, (geometry) => { endpointPath = geometry; })
+      : undefined;
+  }
+
+  $: watchEndpointPath(badgeLinkId);
+  onDestroy(() => unsubscribeEndpointPath?.());
+
+  function measureBadgePill(element: HTMLSpanElement, enabled: boolean) {
+    let observer: ResizeObserver | undefined;
+
+    function measure() {
+      pillWidth = element.offsetWidth;
+      pillHeight = element.offsetHeight;
+    }
+
+    function update(active: boolean) {
+      observer?.disconnect();
+      observer = undefined;
+      if (!active) return;
+      measure();
+      if (typeof ResizeObserver !== 'undefined') {
+        observer = new ResizeObserver(measure);
+        observer.observe(element, { box: 'border-box' });
+      }
+    }
+
+    update(enabled);
+    return { update, destroy: () => observer?.disconnect() };
+  }
+
+  $: badgeOffset = endpointPath && pillWidth && pillHeight
+    ? endpointIndicatorOffset(
+        endpointPath,
+        position.side,
+        pillGap + 2.5, // the port's 5px dot is centered at the path endpoint
+        labelVertical ? pillHeight : pillWidth,
+        labelVertical ? pillWidth : pillHeight,
+      )
+    : undefined;
+  $: badgeStyle = badgeOffset
+    ? `left: calc(50% + ${badgeOffset.x}px); top: calc(50% + ${badgeOffset.y}px); transform: translate(-50%, -50%);`
+    // Keep the directional badge at its port if the link is too short
+    // to fit both sets of glyphs beyond the pill.
+    : pillRelocated ? 'left: -15px; top: calc(100% + 30px); bottom: auto;' : '';
 
   // Only render the XYFlow Handle when we are actually inside a SvelteFlow
   // component tree. Outside that context (e.g. unit tests) the Handle calls
@@ -499,14 +558,16 @@
   {/if}
   {#if portBadges.length > 0}
     <span
-      class={`port-affordance port-indicator pointer-events-none absolute -bottom-2 -left-2 flex h-3 w-3 items-center justify-center rounded-full border bg-gray-950 font-mono text-[8px] font-bold leading-none ${
+      class={`port-affordance port-indicator pointer-events-none absolute flex h-3 w-3 items-center justify-center rounded-full border bg-gray-950 font-mono text-[8px] font-bold leading-none ${
+        badgeOffset ? '' : '-bottom-2 -left-2'
+      } ${
         portBadges[0].kind === 'down'
           ? 'border-red-400 text-red-400'
           : portBadges[0].kind === 'capturing'
             ? 'border-sky-400 text-sky-400'
             : 'border-amber-300 text-amber-300'
       }`}
-      style={pillRelocated ? 'left: -15px; top: calc(100% + 30px); bottom: auto;' : ''}
+      style={badgeStyle}
       data-testid="port-indicator"
       data-indicators={portBadges.map((entry) => entry.kind).join(' ')}
       title={portBadgeText}
@@ -523,6 +584,7 @@
         labelVertical ? 'py-1.5 px-px' : 'px-1.5 py-px'
       } font-mono text-[7.5px] leading-none text-gray-200 shadow-sm shadow-black/30 backdrop-blur-sm`}
       style={pinnedLabelStyle}
+      use:measureBadgePill={!!indicatorGeometry && !!badgeLinkId}
       data-testid="port-pinned-label"
       aria-hidden="true"
     >{renderedInterfaceName}</span>
