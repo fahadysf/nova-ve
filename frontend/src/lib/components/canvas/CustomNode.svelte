@@ -409,7 +409,7 @@
   }
   /* 24px glyph in the 44px tile, in proportion at the 72px rest size. */
   .nb-rest-icon {
-    --nv-glyph: 39.27px;
+    --nv-glyph: 45.16px;
     left: 0;
     top: 0;
     width: 72px;
@@ -460,7 +460,7 @@
     height: 44px;
     border-radius: 9.78px;
     transform-origin: top left;
-    transform: translate(-14px, -14px) scale(1.63636);
+    transform: translate(-14px, -14px) scale(1.88169);
     transition:
       transform 240ms var(--nb-ease),
       border-radius 240ms var(--nb-ease);
