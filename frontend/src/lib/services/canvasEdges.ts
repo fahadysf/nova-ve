@@ -10,54 +10,40 @@ export interface DeriveEdgesDefaults {
   link_style?: LinkStyle;
 }
 
-/**
- * Structural shape ``deriveEdges`` needs to tell an implicit bridge from a
- * promoted/explicit one. Stays compatible with both the v2 ``Network`` and
- * the v1 ``NetworkData`` types used by the canvas — we only need
- * ``implicit`` (truthy when the bridge is paired-create scaffolding) and
- * ``visibility`` (falsy when the bridge is hidden on the canvas).
- */
 export interface NetworkShape {
   implicit?: boolean;
   visibility: boolean | number;
 }
 
 /**
- * HIDDEN networks (``visibility`` falsy — the paired-create scaffolding
- * flags them ``implicit: true``, and users can hide explicit bridges too)
- * keep their wiring visible by collapsing: when exactly two declared links
- * meet on a hidden bridge, they render as a single visual edge between the
- * two endpoints. When the data is broken — an orphan half left over after a
- * peer was repointed, or a single-ended wiring — the collapse does not
- * apply: implicit orphans still render with an amber warning stroke toward
- * their force-shown network node, while orphan halves of user-hidden
- * explicit bridges stay hidden with the bridge itself.
+ * Visibility alone defines a hidden bridge for both edges and port placement.
+ * Implicit scaffolding is a subset. Users can also hide explicit networks.
+ * A missing network record supplies no evidence of a hidden bridge.
  */
-function _buildImplicitNetMeta(
-  links: readonly Link[],
-  networks: Readonly<Record<string, NetworkShape>> | null | undefined
-): {
-  pairsByNet: Map<number, Link[]>;
-  isImplicit: (networkId: number) => boolean;
-} {
-  const pairsByNet = new Map<number, Link[]>();
-  // Any hidden network counts — explicit bridges hidden for decluttering
-  // must collapse their wiring exactly like implicit scaffolding bridges,
-  // or the endpoints render ports with no lines (#ports-show-only-when-linked).
-  const isImplicit = (networkId: number): boolean => {
-    if (!networks) return false;
-    const network = networks[String(networkId)];
-    return !!network && !network.visibility;
-  };
+export function isHiddenBridge(network: NetworkShape | undefined): boolean {
+  return !!network && !network.visibility;
+}
+
+export function linksByNetwork(links: readonly Link[]): Map<number, Link[]> {
+  const groups = new Map<number, Link[]>();
   for (const link of links) {
     if (!link?.id) continue;
-    const networkId = link.to?.network_id;
-    if (typeof networkId !== 'number') continue;
-    if (!isImplicit(networkId)) continue;
-    if (!pairsByNet.has(networkId)) pairsByNet.set(networkId, []);
-    pairsByNet.get(networkId)!.push(link);
+    const id = link.to?.network_id;
+    if (typeof id !== 'number') continue;
+    const group = groups.get(id);
+    if (group) group.push(link);
+    else groups.set(id, [link]);
   }
-  return { pairsByNet, isImplicit };
+  return groups;
+}
+
+/** Only a hidden bridge with exactly two device endpoints has a unique peer. */
+export function isHiddenBridgePair(
+  network: NetworkShape | undefined,
+  links: readonly Link[] | undefined
+): links is readonly [Link, Link] {
+  return isHiddenBridge(network) && links?.length === 2 &&
+    typeof links[0].from?.node_id === 'number' && typeof links[1].from?.node_id === 'number';
 }
 
 export type NetworkSide = 'top' | 'right' | 'bottom' | 'left';
@@ -136,18 +122,13 @@ export function assignNetworkSlots(linkIds: readonly string[]): Map<string, numb
 export function buildNetworkSlotMap(
   links: Link[] | null | undefined
 ): Map<number, Map<string, number>> {
+  return slotsForNetworks(linksByNetwork(links ?? []));
+}
+
+function slotsForNetworks(groups: ReadonlyMap<number, Link[]>): Map<number, Map<string, number>> {
   const out = new Map<number, Map<string, number>>();
-  if (!links) return out;
-  const grouped = new Map<number, string[]>();
-  for (const link of links) {
-    if (!link?.id) continue;
-    const networkId = link.to?.network_id;
-    if (typeof networkId !== 'number') continue;
-    if (!grouped.has(networkId)) grouped.set(networkId, []);
-    grouped.get(networkId)!.push(link.id);
-  }
-  for (const [networkId, ids] of grouped) {
-    out.set(networkId, assignNetworkSlots(ids));
+  for (const [networkId, group] of groups) {
+    out.set(networkId, assignNetworkSlots(group.map(link => link.id)));
   }
   return out;
 }
@@ -252,39 +233,24 @@ export function deriveEdges(
   links: Link[] | null | undefined,
   defaults: DeriveEdgesDefaults | null | undefined = null,
   divergentByLinkId: Record<string, LinkReconciliation> | null | undefined = null,
-  networks: Readonly<Record<string, NetworkShape>> | null | undefined = null
+  networks: Readonly<Record<string, NetworkShape>> | null | undefined = null,
+  groups = linksByNetwork(links ?? [])
 ): Edge[] {
-  const hasLinks = !!(links && links.length > 0);
-  if (!hasLinks) {
+  if (!links?.length) {
     return [];
   }
 
   const defaultStyle: LinkStyle = defaults?.link_style ?? 'orthogonal';
   const edges: Edge[] = [];
   const peerLanes = new Map<string, PeerLaneMember[]>();
-  const slotMapByNetwork = buildNetworkSlotMap(links);
+  const slotMapByNetwork = slotsForNetworks(groups);
 
-  // Identify implicit-bridge networks so paired halves can collapse into a
-  // single node-to-node edge. ``handledImplicitLinkIds`` tracks halves that
-  // we've already emitted (as a collapsed edge or skipped as the peer of
-  // one); the regular loop below skips them. Broken implicit networks
-  // (refcount != 2) fall through to the regular branch with an amber
-  // overlay style — TopologyCanvas force-shows their network node so the
-  // orphan edge has a target.
-  const implicitMeta = hasLinks
-    ? _buildImplicitNetMeta(links!, networks)
-    : { pairsByNet: new Map<number, Link[]>(), isImplicit: () => false };
-  const handledImplicitLinkIds = new Set<string>();
-  if (hasLinks) for (const [networkId, pair] of implicitMeta.pairsByNet) {
-    if (pair.length !== 2) continue;
-    const [a, b] = pair;
-    const aNode = a.from?.node_id;
-    const bNode = b.from?.node_id;
-    if (typeof aNode !== 'number' || typeof bNode !== 'number') continue;
-    const aIface = a.from?.interface_index;
-    const bIface = b.from?.interface_index;
-    handledImplicitLinkIds.add(a.id);
-    handledImplicitLinkIds.add(b.id);
+  const pairedLinkIds = new Set<string>();
+  for (const [networkId, group] of groups) {
+    if (!isHiddenBridgePair(networks?.[networkId], group)) continue;
+    const [a, b] = group;
+    pairedLinkIds.add(a.id);
+    pairedLinkIds.add(b.id);
     // Deterministic edge id and orientation: sort by (node_id, iface_idx)
     // so the same pair produces the same edge id regardless of which half
     // was iterated first.
@@ -331,9 +297,9 @@ export function deriveEdges(
     collectPeerLane(peerLanes, edge, srcNode, dstNode, srcIface, dstIface);
   }
 
-  if (hasLinks) for (const link of links!) {
+  for (const link of links) {
     if (!link || !link.id) continue;
-    if (handledImplicitLinkIds.has(link.id)) continue;
+    if (pairedLinkIds.has(link.id)) continue;
 
     const fromNodeId = link.from?.node_id;
     if (typeof fromNodeId !== 'number') continue;
@@ -385,8 +351,8 @@ export function deriveEdges(
     // glance.
     const isOrphanImplicit =
       typeof link.to?.network_id === 'number'
-        && implicitMeta.isImplicit(link.to.network_id)
-        && (implicitMeta.pairsByNet.get(link.to.network_id)?.length ?? 0) !== 2;
+        && isHiddenBridge(networks?.[link.to.network_id])
+        && (groups.get(link.to.network_id)?.length ?? 0) !== 2;
 
     let edgeStyle: string;
     if (isDivergent) {

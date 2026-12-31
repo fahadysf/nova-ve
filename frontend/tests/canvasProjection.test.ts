@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import * as portLayout from '$lib/services/portLayout';
 import { expandedNetworkFrameBox } from '$lib/services/canvasPlacement';
 import { createCanvasProjection, type CanvasProjectionActions, type CanvasProjectionInput } from '$lib/services/canvasProjection';
 import { BUILTIN_THEMES } from '$lib/stores/appearance';
@@ -32,6 +33,87 @@ const actions: CanvasProjectionActions = {
 };
 
 describe('canvas projection', () => {
+  it.each([1, 0])('faces both ends of a hidden explicit pair toward the peer (collapse=%s)', (collapse) => {
+    const input = fixtureInput();
+    const { nodes, networks } = input.state;
+    nodes['1'] = {
+      ...nodes['1'], left: 100, top: 350, ethernet: 6,
+      interfaces: Array.from({ length: 6 }, (_, index) => ({ index, name: `eth${index}`, network_id: 0 })),
+    };
+    nodes['2'] = { ...nodes['2'], left: 100, top: 50 };
+    // Saved bridge coordinates lie south of both cards and must never steer either port.
+    input.state.networks = { '8': { ...networks['8'], implicit: false, visibility: false, left: 100, top: 700 } };
+    input.state.links = [
+      { id: 'south', from: { node_id: 1, interface_index: 4 }, to: { network_id: 8 } },
+      { id: 'north', from: { node_id: 2, interface_index: 2 }, to: { network_id: 8 } },
+    ];
+    const projection = createCanvasProjection(actions);
+    const result = projection.projectCanvas({ ...input, collapseCols: new Map([[1, collapse], [2, collapse]]) });
+    expect(result.edges).toMatchObject([{
+      source: 'node1', sourceHandle: 'iface-4', target: 'node2', targetHandle: 'iface-2',
+    }]);
+    expect(result.nodes.find(n => n.id === 'node1')?.data.portPositionsByInterfaceIndex)
+      .toMatchObject({ '4': { side: 'top' } });
+    expect(result.nodes.find(n => n.id === 'node2')?.data.portPositionsByInterfaceIndex)
+      .toMatchObject({ '2': { side: 'bottom' } });
+  });
+
+  it('rechecks bridge visibility when the same links are projected again', () => {
+    const input = fixtureInput();
+    const projection = createCanvasProjection(actions);
+    input.state.networks['8'] = { ...input.state.networks['8'], implicit: false, left: 100, top: 600 };
+    const hidden = projection.projectCanvas(input);
+    expect(hidden.edges.some(edge => edge.id === 'pair:net8')).toBe(true);
+    expect(hidden.nodes.find(n => n.id === 'node1')?.data.portPositionsByInterfaceIndex)
+      .toMatchObject({ '0': { side: 'right' } });
+
+    input.state.networks['8'] = { ...input.state.networks['8'], visibility: true };
+    const visible = projection.projectCanvas(input);
+    expect(visible.edges.filter(edge => edge.target === 'network8')).toHaveLength(2);
+    expect(visible.nodes.find(n => n.id === 'node1')?.data.portPositionsByInterfaceIndex)
+      .toMatchObject({ '0': { side: 'bottom' } });
+  });
+
+  it('retains placement and link metadata for a hidden explicit bridge without a pair', () => {
+    const input = fixtureInput();
+    input.state.links = [input.state.links[0]];
+    input.state.networks = { '7': { ...input.state.networks['7'], visibility: false, left: 100, top: 40 } };
+    input.state.nodes['1'].top = 350;
+    const { nodes } = createCanvasProjection(actions).projectCanvas(input);
+    expect(nodes.some(n => n.id === 'network7')).toBe(false);
+    const device = nodes.find(n => n.id === 'node1');
+    expect(device?.data.portPositionsByInterfaceIndex).toMatchObject({ '1': { side: 'top' } });
+    expect(device?.data.portRefsByInterfaceIndex).toMatchObject({ '1': { linkId: 'shared', endpointKey: 'from' } });
+  });
+
+  it('keeps a linked interface without inventing geometry for a missing peer', () => {
+    const input = fixtureInput();
+    input.state.links = [{ id: 'missing', from: { node_id: 1, interface_index: 1 }, to: { node_id: 99 } }];
+    const { nodes } = createCanvasProjection(actions).projectCanvas(input);
+    const device = nodes.find(n => n.id === 'node1');
+    expect(device?.data.connectedInterfaceIndexes).toEqual([1]);
+    expect(device?.data.portPositionsByInterfaceIndex).toEqual({});
+  });
+
+  it('faces a visible network when route-aware placement produces no position', () => {
+    const input = fixtureInput();
+    input.state.links = [input.state.links[0]];
+    input.state.networks = { '7': { ...input.state.networks['7'], left: 100, top: 40 } };
+    input.state.nodes['1'].top = 350;
+    // Interface 1 of 3 would otherwise use the bottom perimeter slot.
+    expect(portLayout.placeInterfaces(3)[1].side).toBe('bottom');
+    const memo = vi.spyOn(portLayout, 'createPortPositionMemo').mockReturnValue(() => vi.fn());
+    try {
+      const { nodes } = createCanvasProjection(actions).projectCanvas(input);
+      expect(nodes.find(n => n.id === 'node1')?.data.portPositionsByInterfaceIndex)
+        .toMatchObject({ '1': { side: 'top' } });
+      expect(nodes.find(n => n.id === 'network7')?.data.portPositionsByLinkId)
+        .toMatchObject({ shared: { side: 'bottom' } });
+    } finally {
+      memo.mockRestore();
+    }
+  });
+
   it('matches mounted-canvas geometry at rest, halfway and fully open', () => {
     const projection = createCanvasProjection(actions);
     const input = fixtureInput();

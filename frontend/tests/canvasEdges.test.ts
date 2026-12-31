@@ -315,7 +315,7 @@ describe('canvasEdges.deriveEdges — implicit-bridge collapse and orphan', () =
     };
   }
 
-  it('collapses a healthy 2-half implicit bridge into a single node-to-node edge', () => {
+  it.each([true, false])('collapses a hidden two-link bridge (implicit=%s) into one peer edge', (implicit) => {
     const links: Link[] = [
       {
         id: 'lnk_pair_a',
@@ -336,7 +336,7 @@ describe('canvasEdges.deriveEdges — implicit-bridge collapse and orphan', () =
         width: '1',
       },
     ];
-    const networks = { '7': implicitNetwork(7) };
+    const networks = { '7': implicitNetwork(7, { implicit }) };
     const edges = deriveEdges(links, { link_style: 'orthogonal' }, null, networks);
     expect(edges).toHaveLength(1);
     expect(edges[0].id).toBe('pair:net7');
@@ -373,7 +373,7 @@ describe('canvasEdges.deriveEdges — implicit-bridge collapse and orphan', () =
     expect(data.orphan_implicit).toBe(true);
   });
 
-  it('does not collapse when the network is not implicit (regular paired-via-explicit-bridge stays as two edges)', () => {
+  it('keeps both links on a visible explicit bridge', () => {
     const links: Link[] = [
       {
         id: 'lnk_a',
