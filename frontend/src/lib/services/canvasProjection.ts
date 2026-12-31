@@ -7,11 +7,10 @@ import type { SavedTheme } from '$lib/stores/appearance';
 import type { DragEndpoint } from '$lib/stores/dragLink';
 import { COLLAPSE_SIZE, collapseCol, collapseLerp } from '$lib/stores/nodeCollapse';
 import type { Link, LinkReconciliation, NodeCatalog, NodeData, PortPosition } from '$lib/types';
-import { attachRouteObstacles, deriveEdges, slotPosition } from './canvasEdges';
+import { attachRouteObstacles, deriveEdges, isHiddenBridge, isHiddenBridgePair, linksByNetwork, slotPosition } from './canvasEdges';
 import { nodeHostBadgeLabel } from './cluster';
 import { createIdentityStabilizer } from './flowIdentity';
 import {
-  connectedInterfaceIndexesForNode,
   firstFreeInterfaceDefaultPosition,
   networkCardWidth,
   NETWORK_CARD_HEIGHT,
@@ -22,8 +21,7 @@ import { reservedMgmtInterfaceIndex } from './mgmtNic';
 import { FRAME_ROW_LIMIT, frameRowPosition, networkFrameHeight, networkFrameRows } from './networkFrame';
 import { networkSharing } from './networkSharing';
 import { resolveNodeIcon } from './nodeIcons';
-import { createPortPositionMemo, nudgeAwayFromPorts, type NodeBox } from './portLayout';
-import type { Obstacle } from './router';
+import { closestPortPositionToBox, createPortPositionMemo, nudgeAwayFromPorts, type NodeBox } from './portLayout';
 
 type LinkEndpointKey = 'from' | 'to';
 type ConnectionPointRef = { linkId: string; endpointKey: LinkEndpointKey; stroke?: string };
@@ -196,57 +194,14 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
   function networkBox(geometry: CanvasGeometryInput, networkId: number): NodeBox | null {
     const network = geometry.state.networks[String(networkId)];
     if (!network) return null;
+    const expanded = frameIsExpanded(geometry, networkId);
+    const links = networkGroups(geometry.state.links).get(networkId) ?? [];
     return stableBox(`network:${networkId}`, {
       x: network.left || 100,
       y: network.top || 100,
-      w: networkCardWidth(network, frameIsExpanded(geometry, network.id)),
-      h: frameIsExpanded(geometry, networkId) ? networkFrameHeight(networkFrameRows(networkId, geometry.state.links, geometry.state.nodes).length) : NETWORK_CARD_HEIGHT,
+      w: networkCardWidth(network, expanded),
+      h: expanded ? networkFrameHeight(networkFrameRows(networkId, links, geometry.state.nodes).length) : NETWORK_CARD_HEIGHT,
     });
-  }
-
-  function endpointBox(geometry: CanvasGeometryInput, endpoint: Link['from'] | Link['to'] | null | undefined): NodeBox | null {
-    if (!endpoint) return null;
-    if (typeof endpoint.node_id === 'number') return nodeBox(geometry, endpoint.node_id);
-    if (typeof endpoint.network_id === 'number') return networkBox(geometry, endpoint.network_id);
-    return null;
-  }
-
-  function implicitLinkPairsByNetwork(state: CanvasProjectionState): Map<number, Link[]> {
-    const pairs = new Map<number, Link[]>();
-    for (const link of state.links) {
-      const networkId = link.to?.network_id;
-      if (typeof networkId !== 'number') continue;
-      const network = state.networks[String(networkId)];
-      if (!network || network.implicit !== true || network.visibility) continue;
-      if (!pairs.has(networkId)) pairs.set(networkId, []);
-      pairs.get(networkId)!.push(link);
-    }
-    return pairs;
-  }
-
-  function autoPeerEndpointFor(
-    link: Link,
-    key: LinkEndpointKey,
-    implicitPairs: Map<number, Link[]>
-  ): Link['from'] | Link['to'] | null {
-    const otherKey: LinkEndpointKey = key === 'from' ? 'to' : 'from';
-    const ownEndpoint = link[key];
-    const otherEndpoint = link[otherKey];
-
-    if (key === 'from' && typeof ownEndpoint?.node_id === 'number') {
-      const networkId = otherEndpoint?.network_id;
-      if (typeof networkId === 'number') {
-        const pair = implicitPairs.get(networkId);
-        if (pair?.length === 2) {
-          const peer = pair.find((candidate) => candidate.id !== link.id);
-          if (peer?.from && typeof peer.from.node_id === 'number') {
-            return peer.from;
-          }
-        }
-      }
-    }
-
-    return otherEndpoint ?? null;
   }
 
   const memoPortPositions = createPortPositionMemo();
@@ -257,44 +212,39 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
     return null;
   }
 
-  let countedLinks: Link[] | undefined;
-  let countsByNetwork = new Map<number, number>();
+  // Reuse link groups across morph frames. Visibility is evaluated against
+  // the current network record even when the links array stays unchanged.
+  let indexedLinks: Link[] | undefined;
+  let groups = new Map<number, Link[]>();
 
-  function networkLinkCounts(links: Link[]): ReadonlyMap<number, number> {
-    if (links === countedLinks) return countsByNetwork;
-    countedLinks = links;
-    countsByNetwork = new Map();
-    for (const link of links) {
-      const networkId = link?.to?.network_id;
-      if (link?.id && typeof networkId === 'number') {
-        countsByNetwork.set(networkId, (countsByNetwork.get(networkId) ?? 0) + 1);
-      }
+  function networkGroups(links: Link[]) {
+    if (links !== indexedLinks) {
+      groups = linksByNetwork(links);
+      indexedLinks = links;
     }
-    return countsByNetwork;
+    return groups;
   }
 
-  function endpointPortPosition(
+  function visibleBoxes(geometry: CanvasGeometryInput) {
+    const boxes = new Map<string, NodeBox>();
+    const byNetwork = networkGroups(geometry.state.links);
+    for (const node of Object.values(geometry.state.nodes)) {
+      boxes.set(`node${node.id}`, nodeBox(geometry, node.id)!);
+    }
+    for (const network of Object.values(geometry.state.networks)) {
+      const forceVisible = network.implicit === true && byNetwork.get(network.id)?.length !== 2;
+      if (isHiddenBridge(network) && !forceVisible) continue;
+      boxes.set(`network${network.id}`, networkBox(geometry, network.id)!);
+    }
+    return boxes;
+  }
+
+  function buildConnectionPointPositions(
     geometry: CanvasGeometryInput,
-    link: Link,
-    key: LinkEndpointKey,
-    implicitPairs: Map<number, Link[]>,
-    portPosition: ReturnType<typeof memoPortPositions>
-  ): PortPosition | null {
-    // Fully automatic (#258): the side faces the peer and the offset projects
-    // toward the peer center — relocated to an unconstricted side when an
-    // unrelated card blocks the gap-facing exit (bestRouteAwarePortPosition).
-    // Persisted manual placements (endpoint_positions.mode 'manual') are no
-    // longer honored — NetBird-style auto-positioning is the only truth.
-    const ownEndpoint = link[key];
-    const peerEndpoint = autoPeerEndpointFor(link, key, implicitPairs);
-    const ownBox = endpointBox(geometry, ownEndpoint);
-    const peerBox = endpointBox(geometry, peerEndpoint);
-    if (!ownBox || !peerBox) return null;
-
-    return portPosition(link, key, endpointFlowId(ownEndpoint), ownBox, endpointFlowId(peerEndpoint), peerBox);
-  }
-
-  function buildConnectionPointPositions(geometry: CanvasGeometryInput, divergentByLinkId: Record<string, LinkReconciliation>): {
+    divergentByLinkId: Record<string, LinkReconciliation>,
+    routeBoxes: ReadonlyMap<string, NodeBox>
+  ): {
+    connected: Map<number, Set<number>>;
     node: Map<number, Record<string, PortPosition>>;
     nodeRefs: Map<number, Record<string, ConnectionPointRef>>;
     network: Map<number, Record<string, PortPosition>>;
@@ -308,34 +258,20 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
     const networkRefs = new Map<number, Record<string, ConnectionPointRef>>();
     const nodeOpenSlot = new Map<number, PortPosition>();
     const networkOpenSlot = new Map<number, PortPosition>();
-    const implicitPairs = implicitLinkPairsByNetwork(geometry.state);
-
-    // Card boxes (visible ones only) so port placement can tell when the
-    // gap-facing side's exit is boxed in by an unrelated card (#258).
-    const routeBoxes = new Map<string, NodeBox>();
-    const linkCounts = networkLinkCounts(geometry.state.links);
-    for (const nodeRecord of Object.values(geometry.state.nodes)) {
-      const box = nodeBox(geometry, nodeRecord.id);
-      if (box) routeBoxes.set(`node${nodeRecord.id}`, box);
-    }
-    for (const networkRecord of Object.values(geometry.state.networks)) {
-      const box = networkBox(geometry, networkRecord.id);
-      if (!box) continue;
-      const networkLinkCount = linkCounts.get(networkRecord.id) ?? 0;
-      const forceVisible = networkRecord.implicit === true && networkLinkCount !== 2;
-      if (!networkRecord.visibility && !forceVisible) continue;
-      routeBoxes.set(`network${networkRecord.id}`, box);
-    }
-
+    const connected = new Map<number, Set<number>>();
+    const byNetwork = networkGroups(geometry.state.links);
     const portPosition = memoPortPositions(routeBoxes);
     for (const link of geometry.state.links) {
       // #799: idle port dots fuse into their link line — carry the resolved
       // edge stroke (link color, or the divergent/orphan overlay color) on
       // the connection-point ref so Port can paint the dot with it.
-      const orphanImplicit =
-        typeof link.to?.network_id === 'number' &&
-        implicitPairs.has(link.to.network_id) &&
-        (implicitPairs.get(link.to.network_id)?.length ?? 0) !== 2;
+      const networkId = link.to?.network_id;
+      const bridge = typeof networkId === 'number' ? geometry.state.networks[networkId] : undefined;
+      const group = typeof networkId === 'number' ? byNetwork.get(networkId) : undefined;
+      const target = isHiddenBridgePair(bridge, group)
+        ? (group[0] === link ? group[1] : group[0]).from
+        : link.to;
+      const orphanImplicit = bridge?.implicit === true && isHiddenBridge(bridge) && group?.length !== 2;
       const linkStroke = divergentByLinkId[link.id]
         ? 'var(--edge-divergent)'
         : orphanImplicit
@@ -345,8 +281,30 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
             : 'var(--edge-default)';
       for (const key of ['from', 'to'] as const) {
         const endpoint = link[key];
-        const port = endpointPortPosition(geometry, link, key, implicitPairs, portPosition);
-        if (!endpoint || !port) continue;
+        // Link membership is independent of geometry. Keep a connected port
+        // even if the peer has not loaded yet, but never infer one from an
+        // interface's network_id alone.
+        if (typeof endpoint?.node_id === 'number' && typeof endpoint.interface_index === 'number') {
+          const indexes = connected.get(endpoint.node_id) ?? new Set<number>();
+          indexes.add(endpoint.interface_index);
+          connected.set(endpoint.node_id, indexes);
+        }
+
+        const ownId = endpointFlowId(endpoint);
+        const ownBox = ownId && routeBoxes.get(ownId);
+        if (!endpoint || !ownBox) continue;
+        const peer = key === 'to' ? link.from : target;
+        const peerId = endpointFlowId(peer);
+        if (!peerId) continue;
+        // A hidden non-pair has no peer device. Its saved network box can
+        // still guide the device port without becoming a routing obstacle.
+        const peerBox = routeBoxes.get(peerId) ??
+          (typeof peer?.network_id === 'number' ? networkBox(geometry, peer.network_id) : null);
+        if (!peerBox) continue;
+
+        // Only a missing peer box should leave PortLayer to use an index slot.
+        const port = portPosition(link, key, ownId, ownBox, peerId, peerBox)
+          ?? closestPortPositionToBox(ownBox, peerBox);
 
         if (typeof endpoint.node_id === 'number' && typeof endpoint.interface_index === 'number') {
           const perNode = node.get(endpoint.node_id) ?? {};
@@ -369,16 +327,16 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
     }
 
     for (const [nodeId, positions] of node.entries()) {
-      const box = nodeBox(geometry, nodeId);
+      const box = routeBoxes.get(`node${nodeId}`);
       if (box) node.set(nodeId, separatePositionRecord(positions, box));
     }
 
     for (const [networkId, positions] of network.entries()) {
-      const box = networkBox(geometry, networkId);
+      const box = routeBoxes.get(`network${networkId}`);
       if (box) {
         const adjusted = separatePositionRecord(positions, box);
         if (frameIsExpanded(geometry, networkId)) {
-          networkFrameRows(networkId, geometry.state.links, geometry.state.nodes).slice(0, FRAME_ROW_LIMIT).forEach((row, index) => {
+          networkFrameRows(networkId, byNetwork.get(networkId) ?? [], geometry.state.nodes).slice(0, FRAME_ROW_LIMIT).forEach((row, index) => {
             adjusted[row.linkId] = frameRowPosition(index, box.h, row.peerX !== null && row.peerX > box.x + box.w / 2 ? 'right' : 'left');
           });
         }
@@ -392,8 +350,8 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
     // shifts to the nearest free stretch of that side (placed ports never
     // move, so no edge geometry changes).
     for (const nodeRecord of Object.values(geometry.state.nodes)) {
-      const slot = firstFreeInterfaceDefaultPosition(nodeRecord, geometry.state.links);
-      const box = nodeBox(geometry, nodeRecord.id);
+      const slot = firstFreeInterfaceDefaultPosition(nodeRecord, connected.get(nodeRecord.id));
+      const box = routeBoxes.get(`node${nodeRecord.id}`);
       if (!slot || !box) continue;
       nodeOpenSlot.set(
         nodeRecord.id,
@@ -402,9 +360,9 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
     }
 
     for (const networkRecord of Object.values(geometry.state.networks)) {
-      const box = networkBox(geometry, networkRecord.id);
+      const box = routeBoxes.get(`network${networkRecord.id}`);
       if (!box) continue;
-      const linkCount = linkCounts.get(networkRecord.id) ?? 0;
+      const linkCount = byNetwork.get(networkRecord.id)?.length ?? 0;
       const openSlot = slotPosition(linkCount, linkCount + 1);
       networkOpenSlot.set(
         networkRecord.id,
@@ -416,13 +374,17 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
       );
     }
 
-    return { node, nodeRefs, network, networkRefs, nodeOpenSlot, networkOpenSlot };
+    return { connected, node, nodeRefs, network, networkRefs, nodeOpenSlot, networkOpenSlot };
   }
 
-  function buildFlowNodes(input: CanvasProjectionInput, divergentByLinkId: Record<string, LinkReconciliation>): Node[] {
+  function buildFlowNodes(
+    input: CanvasProjectionInput,
+    divergentByLinkId: Record<string, LinkReconciliation>,
+    boxes: ReadonlyMap<string, NodeBox>
+  ): Node[] {
     const { state, collapseCols, hostNames, showHostBadges, dragTarget } = input;
     const flowNodes: Node[] = [];
-    const connectionPointPositions = buildConnectionPointPositions(input, divergentByLinkId);
+    const connectionPointPositions = buildConnectionPointPositions(input, divergentByLinkId, boxes);
 
     for (const node of Object.values(state.nodes)) {
       flowNodes.push({
@@ -444,7 +406,7 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
           onOpenConsole: actions.openConsole,
           nodeId: node.id,
           interfaces: node.interfaces ?? [],
-          connectedInterfaceIndexes: connectedInterfaceIndexesForNode(node, state.links),
+          connectedInterfaceIndexes: Array.from(connectionPointPositions.connected.get(node.id) ?? []),
           reservedMgmtInterfaceIndex: reservedMgmtInterfaceIndex(node),
           portPositionsByInterfaceIndex: connectionPointPositions.node.get(node.id) ?? {},
           portRefsByInterfaceIndex: connectionPointPositions.nodeRefs.get(node.id) ?? {},
@@ -463,26 +425,11 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
       });
     }
 
-    const linkIdsByNetwork = new Map<number, string[]>();
-    for (const link of state.links) {
-      if (!link?.id) continue;
-      const networkId = link.to?.network_id;
-      if (typeof networkId !== 'number') continue;
-      if (!linkIdsByNetwork.has(networkId)) linkIdsByNetwork.set(networkId, []);
-      linkIdsByNetwork.get(networkId)!.push(link.id);
-    }
-
+    const byNetwork = networkGroups(state.links);
     for (const network of Object.values(state.networks)) {
-      // Implicit bridges normally render as paired collapsed edges (handled
-      // in canvasEdges.ts) and the bridge node itself stays hidden. But an
-      // implicit network with refcount != 2 is in a broken state — orphan
-      // half left over after the peer was repointed. Force-show those so
-      // the orphan edge has a target node to land on; otherwise the link
-      // disappears from the canvas and the corruption is invisible.
-      const networkLinkIds = linkIdsByNetwork.get(network.id) ?? [];
-      const isBrokenImplicit =
-        network.implicit === true && networkLinkIds.length !== 2;
-      if (!network.visibility && !isBrokenImplicit) continue;
+      if (!boxes.has(`network${network.id}`)) continue;
+      const networkLinks = byNetwork.get(network.id) ?? [];
+      const isBrokenImplicit = network.implicit === true && networkLinks.length !== 2;
       flowNodes.push({
         id: `network${network.id}`,
         type: 'network',
@@ -494,11 +441,11 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
           count: network.count ?? 0,
           networkId: network.id,
           sharingRole: networkSharing(network).role,
-          linkIds: networkLinkIds,
+          linkIds: networkLinks.map(link => link.id),
           portPositionsByLinkId: connectionPointPositions.network.get(network.id) ?? {},
           portRefsByLinkId: connectionPointPositions.networkRefs.get(network.id) ?? {},
           openSlotPosition: connectionPointPositions.networkOpenSlot.get(network.id) ?? null,
-          frameRows: networkFrameRows(network.id, state.links, state.nodes),
+          frameRows: networkFrameRows(network.id, networkLinks, state.nodes),
           frameExpanded: frameIsExpanded(input, network.id),
           frameRequested: input.requestedFrameId === network.id,
           toggleFrame: () => actions.toggleNetworkFrame(network.id),
@@ -531,27 +478,15 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
     return divergentByLinkId;
   }
 
-  function buildFlowEdges(geometry: CanvasGeometryInput, reconciliation?: Readonly<Record<string, LinkReconciliation>>): Edge[] {
+  function buildFlowEdges(
+    geometry: CanvasGeometryInput,
+    reconciliation?: Readonly<Record<string, LinkReconciliation>>,
+    routeObstacles = visibleBoxes(geometry)
+  ): Edge[] {
     const { state } = geometry;
     const divergentByLinkId = divergentMapByLinkId(reconciliation);
-    // Obstacle-avoiding orthogonal routes (#254/#258): hand every edge the
-    // other cards' boxes so the router adds joints and detours around them
-    // instead of passing underneath. Hidden implicit bridges stay
-    // non-obstacles — nothing is drawn there to avoid.
-    const routeObstacles = new Map<string, Obstacle>();
-    const linkCounts = networkLinkCounts(state.links);
-    for (const node of Object.values(state.nodes)) {
-      routeObstacles.set(`node${node.id}`, nodeBox(geometry, node.id)!);
-    }
-    for (const network of Object.values(state.networks)) {
-      const networkLinkCount = linkCounts.get(network.id) ?? 0;
-      const forceVisible = network.implicit === true && networkLinkCount !== 2;
-      if (!network.visibility && !forceVisible) continue;
-      routeObstacles.set(`network${network.id}`, networkBox(geometry, network.id)!);
-    }
-
     return attachRouteObstacles(
-      deriveEdges(state.links, state.defaults, divergentByLinkId, state.networks),
+      deriveEdges(state.links, state.defaults, divergentByLinkId, state.networks, networkGroups(state.links)),
       routeObstacles
     );
   }
@@ -559,8 +494,9 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
   function projectCanvas(input: CanvasProjectionInput) {
     retainStableBoxes(input.state, previousState);
     const divergentByLinkId = divergentMapByLinkId(input.reconciliation);
-    const builtNodes = buildFlowNodes(input, divergentByLinkId);
-    const builtEdges = buildFlowEdges(input, input.reconciliation);
+    const boxes = visibleBoxes(input);
+    const builtNodes = buildFlowNodes(input, divergentByLinkId, boxes);
+    const builtEdges = buildFlowEdges(input, input.reconciliation, boxes);
     const focusedId = input.focusedId && builtNodes.some((node) => node.id === input.focusedId)
       ? input.focusedId
       : null;

@@ -278,6 +278,9 @@ export function separatePortPositions(
   nodeBox: NodeBox,
   minCenterGapPx = PORT_HANDLE_MIN_CENTER_GAP_PX
 ): PortPosition[] {
+  // A single port is always centered and cannot collide with another side.
+  if (positions.length === 1) return [{ side: positions[0].side, offset: 0.5 }];
+
   const result = positions.map((position) => ({
     side: position.side,
     offset: clamp01(position.offset),
@@ -410,7 +413,8 @@ const EXIT_STRIP_HALF_WIDTH_PX = PORT_HANDLE_MIN_CENTER_GAP_PX / 2 + 1;
 /**
  * True when the area immediately in front of ``position`` is free of
  * inflated obstacles — i.e. the link can leave the port moving forward
- * instead of being forced to bend back behind the origin card.
+ * instead of being forced to bend back behind the origin card. This local
+ * rectangle test cannot predict later bends in the actual routed path.
  */
 function exitStripIsClear(
   position: PortPosition,

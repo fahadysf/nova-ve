@@ -169,6 +169,16 @@ describe('portLayout.closestPortPositionToBox', () => {
 });
 
 describe('portLayout.separatePortPositions', () => {
+  it('spreads four east-facing ports without displacing the north-facing port', () => {
+    const box = { x: 200, y: 200, w: 72, h: 72 };
+    const north = bestRouteAwarePortPosition(box, { ...box, y: 20 });
+    const east = [160, 180, 220, 240].map(y => bestRouteAwarePortPosition(box, { ...box, x: 500, y }));
+    const [top, ...right] = separatePortPositions([north, ...east], box);
+    expect(top).toEqual(north);
+    expect(right.every(port => port.side === 'right')).toBe(true);
+    expect(new Set(right.map(port => port.offset)).size).toBe(4);
+  });
+
   it('keeps same-side handle edges at least 1px apart', () => {
     const box = { x: 0, y: 0, w: 100, h: 100 };
 
