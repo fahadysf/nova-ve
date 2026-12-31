@@ -460,14 +460,14 @@
     height: 44px;
     border-radius: 9.78px;
     transform-origin: top left;
-    transform: translate(-19.4px, -19.4px) scale(1.88169);
+    transform: translate(-20.4px, -20.4px) scale(1.88169);
     transition:
       transform 240ms var(--nb-ease),
       border-radius 240ms var(--nb-ease);
   }
   .nb-details.open .nb-tile-copy {
     border-radius: 8px;
-    transform: none;
+    transform: translate(-1px, -1px);
   }
 
   .nb-body {
