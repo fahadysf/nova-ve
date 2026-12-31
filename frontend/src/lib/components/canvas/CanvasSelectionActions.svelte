@@ -16,12 +16,13 @@
   export let onZoom: () => void;
   export let onCopy: () => void;
 
-  const button = 'inline-flex h-8 w-8 items-center justify-center rounded-md text-gray-200 hover:bg-blue-500/15 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[color:var(--accent-ring)] disabled:cursor-not-allowed disabled:opacity-40';
+  const button = 'inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-gray-200 hover:bg-blue-500/15 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[color:var(--accent-ring)] disabled:cursor-not-allowed disabled:opacity-40';
 </script>
 
-<Panel position="bottom-center" class="canvas-selection-panel">
+<Panel position="bottom-center" class="canvas-selection-panel z-[60] pointer-events-auto">
   <div role="group" aria-label="Selection actions" data-testid="canvas-selection-actions"
-    class="flex items-center gap-1 rounded-xl border border-gray-700 bg-gray-900/95 px-1.5 py-1 text-xs shadow-lg shadow-black/30 backdrop-blur">
+    class="pointer-events-auto relative z-[60] flex items-center gap-1 rounded-xl border border-gray-700 bg-gray-900/95 px-1.5 py-1 text-xs shadow-lg shadow-black/30 backdrop-blur"
+    on:pointerdown|stopPropagation>
     <span class="px-1.5 text-gray-300">{count} selected</span>
     {#if nodeCount}
       <button type="button" class={button} on:click={() => onLifecycle('start')} disabled={!canStart}
@@ -43,6 +44,11 @@
 
 
 <style>
+  :global(.svelte-flow__panel.canvas-selection-panel) {
+    z-index: 60;
+    pointer-events: auto;
+  }
+
   @media (max-width: 640px) {
     :global(.svelte-flow__panel.canvas-selection-panel) {
       bottom: 3.5rem;
