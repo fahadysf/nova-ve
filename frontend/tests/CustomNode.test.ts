@@ -345,9 +345,7 @@ describe('CustomNode netbird-style card visuals (#254)', () => {
     // and the idle name rides under the squircle (never the legacy testid).
     expect(screen.queryByTestId('node-status-dot')).toBeNull();
     expect(screen.queryByTestId('node-status-indicator')).toBeNull();
-    expect(screen.getByTestId('node-icon-container')).toHaveClass(
-      'shadow-[0_0_0_2px_rgb(var(--emerald-400-rgb))]'
-    );
+    expect(screen.getByTestId('node-icon-container')).toHaveStyle('--nv-node-state-rgb: var(--emerald-400-rgb)');
 
     // Secondary line: NIC count + console, no template/type metadata.
     expect(screen.getByText('2 NICs · telnet')).toBeInTheDocument();
@@ -360,7 +358,7 @@ describe('CustomNode netbird-style card visuals (#254)', () => {
       props: { data: { label: 'n1', status: 0, nodeId: 1, interfaces: [] } },
     });
     expect(screen.queryByTestId('node-status-dot')).toBeNull();
-    expect(screen.getByTestId('node-icon-container')).toHaveClass('shadow-[0_0_0_2px_rgb(var(--gray-500-rgb))]');
+    expect(screen.getByTestId('node-icon-container')).toHaveStyle('--nv-node-state-rgb: var(--gray-500-rgb)');
     stopped.unmount();
 
     render(CustomNode, {
@@ -369,7 +367,7 @@ describe('CustomNode netbird-style card visuals (#254)', () => {
       },
     });
     expect(screen.queryByTestId('node-status-dot')).toBeNull();
-    expect(screen.getByTestId('node-icon-container')).toHaveClass('shadow-[0_0_0_2px_rgb(var(--amber-300-rgb))]');
+    expect(screen.getByTestId('node-icon-container')).toHaveStyle('--nv-node-state-rgb: var(--amber-300-rgb)');
   });
 });
 
@@ -381,15 +379,15 @@ describe('CustomNode icon-container run-state outline (#274)', () => {
 
     // #421: the ring reads the palette channel (emerald-400 = #34d399 in Dark).
     const icon = screen.getByTestId('node-icon-container');
-    expect(icon).toHaveClass('shadow-[0_0_0_2px_rgb(var(--emerald-400-rgb))]');
-    expect(icon).not.toHaveClass('shadow-[0_0_0_2px_rgb(var(--gray-500-rgb))]');
+    expect(icon).toHaveStyle('--nv-node-state-rgb: var(--emerald-400-rgb)');
+    expect(icon).not.toHaveStyle('--nv-node-state-rgb: var(--gray-500-rgb)');
   });
 
   it('rings grey when stopped and amber while transitioning', () => {
     const stopped = render(CustomNode, {
       props: { data: { label: 'n1', status: 0, nodeId: 1, interfaces: [] } },
     });
-    expect(screen.getByTestId('node-icon-container')).toHaveClass('shadow-[0_0_0_2px_rgb(var(--gray-500-rgb))]');
+    expect(screen.getByTestId('node-icon-container')).toHaveStyle('--nv-node-state-rgb: var(--gray-500-rgb)');
     stopped.unmount();
 
     render(CustomNode, {
@@ -397,17 +395,18 @@ describe('CustomNode icon-container run-state outline (#274)', () => {
         data: { label: 'n1', status: 0, transientStatus: 'stopping', nodeId: 1, interfaces: [] },
       },
     });
-    expect(screen.getByTestId('node-icon-container')).toHaveClass('shadow-[0_0_0_2px_rgb(var(--amber-300-rgb))]');
+    expect(screen.getByTestId('node-icon-container')).toHaveStyle('--nv-node-state-rgb: var(--amber-300-rgb)');
   });
 
-  it('keeps the outline off the card border — no layout-bearing status classes on the card', () => {
+  it('shows the status ring without a second border on the resting card', () => {
     render(CustomNode, {
       props: { data: { label: 'n1', status: 2, nodeId: 1, interfaces: [] } },
     });
 
     const card = screen.getByTestId('custom-node-card');
     expect(card.className).not.toContain('shadow-');
-    expect(card.className).toContain('border-[var(--card-canvas-border)]');
+    expect(card).not.toHaveClass('border-[var(--card-canvas-border)]');
+    expect(screen.getByTestId('node-details')).toHaveClass('border-[var(--card-canvas-border)]');
   });
 });
 
