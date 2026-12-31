@@ -299,7 +299,7 @@
               title={`Compute host: ${data.hostLabel}`}
               data-testid="node-host-badge"
             >
-              <Server class="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+              <Server class="h-[0.71875rem] w-[0.71875rem] shrink-0" aria-hidden="true" />
               <span class="truncate">{data.hostLabel}</span>
             </span>
           {/if}
