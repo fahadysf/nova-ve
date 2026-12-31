@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 <script lang="ts">
-  import { getContext, onDestroy } from 'svelte';
+  import { getContext, onDestroy, tick } from 'svelte';
   import {
     defaultScheduler,
     type Obstacle,
@@ -11,6 +11,13 @@
     type RouteResult,
     type Style,
   } from '$lib/services/router';
+  import {
+    centerIndicatorPositions,
+    indicatorPath,
+    LINK_INDICATOR_GEOMETRY_CONTEXT,
+    type IndicatorPath,
+    type LinkIndicatorGeometry,
+  } from '$lib/services/linkIndicatorGeometry';
   import type { LinkStyle } from '$lib/types';
   import { labState } from '$lib/stores/labState';
   import { captureSession } from '$lib/services/captureSession';
@@ -52,6 +59,12 @@
 
   const keyboard = getContext<LinkEdgeKeyboard | undefined>(LINK_EDGE_KEYBOARD_CONTEXT);
 
+  const indicatorGeometry = getContext<LinkIndicatorGeometry | undefined>(LINK_INDICATOR_GEOMETRY_CONTEXT);
+  let visiblePath: SVGPathElement;
+  let measuredPath: IndicatorPath | undefined;
+  let glyphPositions: ReturnType<typeof centerIndicatorPositions> = [];
+  let pathRevision = 0;
+  let releaseEndpoints: (() => void)[] = [];
   let result: RouteResult | null = null;
   let lastRoute: RouteRequest | undefined;
   const noObstacles: Obstacle[] = [];
@@ -128,6 +141,8 @@
   onDestroy(() => {
     lastRoute = undefined;
     defaultScheduler.cancel(id);
+    pathRevision++;
+    releaseEndpoints.forEach((release) => release());
   });
 
   $: dAttr = result?.d ?? `M ${from.x},${from.y} L ${to.x},${to.y}`;
@@ -148,9 +163,51 @@
     const states = indicators.map((entry) => entry.text);
     return states.length ? `${base}. ${states.join('. ')}` : base;
   })();
-  /** Glyphs sit just above the midpoint so the link label stays readable. */
-  const GLYPH_SPACING = 14;
-  $: glyphY = label ? midY - 14 : midY;
+  $: measureIndicatorPath(visiblePath, dAttr, from, to, indicators.length, data?.endpoints);
+  // Keep a custom label readable beside the indicator cluster.
+  function positionLabel(path: IndicatorPath | undefined, x: number, y: number) {
+    if (!path) return { x, y, anchor: 'middle' };
+    const center = path.pointAt(path.length / 2);
+    const before = path.pointAt(Math.max(0, path.length / 2 - 7));
+    const after = path.pointAt(Math.min(path.length, path.length / 2 + 7));
+    return Math.abs(after.y - before.y) > Math.abs(after.x - before.x)
+      ? { x: center.x + 13, y: center.y, anchor: 'start' }
+      : { x: center.x, y: center.y - 14, anchor: 'middle' };
+  }
+
+  $: labelPosition = label ? positionLabel(measuredPath, midX, midY) : undefined;
+
+  async function measureIndicatorPath(
+    element: SVGPathElement | undefined,
+    d: string,
+    from: PortRef,
+    to: PortRef,
+    count: number,
+    endpoints: EdgeEndpointRef[] | undefined,
+  ) {
+    const revision = ++pathRevision;
+    if (element && count) {
+      // The reactive route can change before Svelte writes the new d attribute.
+      await tick();
+      if (revision !== pathRevision || element.getAttribute('d') !== d) return;
+    }
+    releaseEndpoints.forEach((release) => release());
+    releaseEndpoints = [];
+    measuredPath = element && count ? indicatorPath(element, from, to) : undefined;
+    glyphPositions = measuredPath ? centerIndicatorPositions(measuredPath, count) : [];
+    if (!measuredPath || !indicatorGeometry || !endpoints) return;
+    const path = measuredPath;
+    const centerPoints = glyphPositions.map(({ point }) => point);
+    endpoints.forEach(({ link_id }, index) => {
+      releaseEndpoints.push(indicatorGeometry.publish(link_id, {
+        path,
+        atEnd: index === 1,
+        port: index === 1 ? to : from,
+        limit: glyphPositions[0].distance,
+        centerPoints,
+      }));
+    });
+  }
 
   let hovered = false;
   let focused = false;
@@ -244,6 +301,7 @@
 {/if}
 
 <path
+  bind:this={visiblePath}
   {id}
   class="svelte-flow__edge-path"
   class:nv-link-edge-hovered={hovered}
@@ -255,11 +313,11 @@
   pointer-events="none"
 />
 
-{#if label}
+{#if label && labelPosition}
   <text
-    x={midX}
-    y={midY}
-    text-anchor="middle"
+    x={labelPosition.x}
+    y={labelPosition.y}
+    text-anchor={labelPosition.anchor}
     dominant-baseline="middle"
     style={labelStyle ?? ''}
     class="svelte-flow__edge-label"
@@ -273,13 +331,14 @@
      shape and a text equivalent (<title> + aria-label), so the state
      reads without color. -->
 {#each indicators as indicator, index (indicator.kind)}
+  {@const position = glyphPositions[index]?.point ?? { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 }}
   <g
     class="nv-link-edge-indicator nv-link-edge-indicator-{indicator.kind}"
     data-testid={indicator.kind === 'divergent' ? 'divergent-glyph' : `edge-indicator-${indicator.kind}`}
     data-indicator={indicator.kind}
     role="img"
     aria-label={indicator.text}
-    transform={`translate(${midX + (index - (indicators.length - 1) / 2) * GLYPH_SPACING}, ${indicator.kind === 'divergent' ? midY : glyphY})`}
+    transform={`translate(${position.x}, ${position.y})`}
   >
     <title>{indicator.text}</title>
     {#if indicator.kind !== 'divergent' && indicator.kind !== 'orphan'}

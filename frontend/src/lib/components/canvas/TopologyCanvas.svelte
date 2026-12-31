@@ -57,6 +57,7 @@
   import NetworkConfigModal from '$lib/components/canvas/NetworkConfigModal.svelte';
   import PortInfoPopover from '$lib/components/canvas/PortInfoPopover.svelte';
   import LinkInspector from '$lib/components/canvas/LinkInspector.svelte';
+  import { createLinkIndicatorGeometry, LINK_INDICATOR_GEOMETRY_CONTEXT } from '$lib/services/linkIndicatorGeometry';
   import { edgeAccessibleName, edgeEndpoints, LINK_EDGE_KEYBOARD_CONTEXT, type LinkEdgeKeyboard } from '$lib/services/linkRuntime';
   import { selectedPortInfoStore, type SelectedPortInfo } from '$lib/stores/portInfo';
   import { canvasPrefs } from '$lib/stores/canvasPrefs';
@@ -2412,6 +2413,8 @@
       edgeFocusElement(closing.edgeId)?.focus();
     }
   }
+
+  setContext(LINK_INDICATOR_GEOMETRY_CONTEXT, createLinkIndicatorGeometry());
 
   setContext<LinkEdgeKeyboard>(LINK_EDGE_KEYBOARD_CONTEXT, {
     activate: (edgeId, element) => {
