@@ -407,9 +407,8 @@
     height: var(--nv-glyph);
     object-fit: contain;
   }
-  /* 24px glyph in the 44px tile, in proportion at the 72px rest size. */
   .nb-rest-icon {
-    --nv-glyph: 45.16px;
+    --nv-glyph: 48px;
     left: 0;
     top: 0;
     width: 72px;
@@ -451,7 +450,8 @@
       opacity 0s;
   }
 
-  /* The copy starts on the resting squircle and lands in the icon tile. */
+  /* Scale the 24px glyph up to 48px around its center. The translation
+     offsets the details card's 1px border in both states. */
   .nb-tile-copy {
     --nv-glyph: 24px;
     left: 14px;
@@ -459,8 +459,7 @@
     width: 44px;
     height: 44px;
     border-radius: 9.78px;
-    transform-origin: top left;
-    transform: translate(-20.4px, -20.4px) scale(1.88169);
+    transform: translate(-1px, -1px) scale(2);
     transition:
       transform 240ms var(--nb-ease),
       border-radius 240ms var(--nb-ease);
