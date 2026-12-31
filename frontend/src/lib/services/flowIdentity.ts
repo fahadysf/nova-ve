@@ -2,19 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * #801 — identity stabilization for per-frame canvas projections.
+ * #801 — identity stabilization for canvas projections.
  *
- * The collapse morph re-projects the whole flow canvas once per animation
- * frame. Rebuilding every node/edge object each frame forced Svelte Flow,
- * LinkEdge and Port to re-diff and re-route the entire canvas per frame
- * (O(nodes x links) work while only one card changes). Stabilizing identity
- * fixes that: an entry whose serialized content is unchanged keeps its
- * previous object, so everything not affected by the morph is skipped by
- * downstream reactive consumers.
+ * Rebuilding every node/edge object on each projection would force Svelte
+ * Flow, LinkEdge and Port to re-diff and re-route the entire canvas. An entry
+ * whose serialized content is unchanged keeps its previous object, so
+ * downstream reactive consumers skip it.
  *
  * Serialization deliberately drops functions: the flow-node data callbacks
  * close over component-stable scope, so reusing the previous closure is
- * behaviorally identical, and per-frame closure identities must not defeat
+ * behaviorally identical, and per-projection closure identities must not defeat
  * the cache.
  */
 export function createIdentityStabilizer<T extends { id: string }>() {

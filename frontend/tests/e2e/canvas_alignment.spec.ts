@@ -74,7 +74,7 @@ async function openLab(page: Page, zoom: number, grouped = false, alreadyAligned
 }
 
 async function startDrag(page: Page, nodeId = positions.dragged.id) {
-  const icon = node(page, nodeId).getByTestId('node-icon-container');
+  const icon = node(page, nodeId).getByTestId('custom-node-card');
   await icon.hover();
   const bounds = await icon.boundingBox();
   if (!bounds) throw new Error('The dragged node has no bounds');
@@ -140,12 +140,11 @@ for (const zoom of [1, 0.5]) {
 test('snaps selected nodes together, preserving their spacing in the saved layout', async ({ page }) => {
   const writes = await openLab(page, 1, true);
   const { dragged, sibling, partner } = positions;
-  const partnerIcon = node(page, partner.id).getByTestId('node-icon-container');
+  const partnerIcon = node(page, partner.id).getByTestId('custom-node-card');
   await partnerIcon.hover();
-  await expect(node(page, partner.id)).toHaveCSS('width', '152px');
-  await expect(page.getByTestId('topology-canvas')).not.toHaveClass(/canvas-morphing/);
+  await expect(node(page, partner.id).getByTestId('node-details')).toHaveClass(/\bopen\b/);
   // Use Flow's click selection without moving away from the grab target.
-  // This keeps the group drag fixture independent of the hover morph.
+  // This keeps the group drag fixture independent of the hover details.
   await node(page, dragged.id).evaluate((element: HTMLElement) => element.click());
   await partnerIcon.click({ modifiers: ['ControlOrMeta'] });
   await expect(node(page, dragged.id)).toHaveClass(/\bselected\b/);

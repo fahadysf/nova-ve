@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-import { cleanup, render, screen } from '@testing-library/svelte';
+import { render, screen } from '@testing-library/svelte';
 import { describe, expect, it } from 'vitest';
 import PortLayer from './PortLayer.svelte';
 import type { NodeInterface } from '$lib/types';
@@ -39,8 +39,7 @@ describe('PortLayer', () => {
         portRefsByInterfaceIndex: {
           0: { linkId: 'l1', endpointKey: 'from', stroke: '#ff8800' }
         },
-        portPositionsByInterfaceIndex: { 0: { side: 'right', offset: 0.5 } },
-        collapse: 1
+        portPositionsByInterfaceIndex: { 0: { side: 'right', offset: 0.5 } }
       }
     });
 
@@ -48,21 +47,16 @@ describe('PortLayer', () => {
     expect(dot.style.background).toBe('rgb(255, 136, 0)'); // jsdom normalizes
   });
 
-  // #799: bottom pills slide past the idle-name band while folded, with
-  // their status markers riding beside them.
-  it('relocates bottom pills past the idle-name band while folded', () => {
-    const props = {
-      nodeId: 1,
-      interfaces,
-      connectedInterfaceIndexes: [0],
-      portPositionsByInterfaceIndex: { 0: { side: 'bottom' as const, offset: 0.5 } },
-    };
-
-    render(PortLayer, { props: { ...props, collapse: 1 } });
+  // #799: bottom pills sit past the resting name band under the node.
+  it('keeps bottom pills past the resting name band', () => {
+    render(PortLayer, {
+      props: {
+        nodeId: 1,
+        interfaces,
+        connectedInterfaceIndexes: [0],
+        portPositionsByInterfaceIndex: { 0: { side: 'bottom' as const, offset: 0.5 } },
+      },
+    });
     expect(screen.getByTestId('port-pinned-label').style.top).toBe('calc(100% + 28px)');
-    cleanup();
-
-    render(PortLayer, { props: { ...props, collapse: 0 } });
-    expect(screen.getByTestId('port-pinned-label').style.top).toBe('calc(100% + 6px)');
   });
 });

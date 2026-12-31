@@ -5,7 +5,6 @@ import type { Edge, Node } from '@xyflow/svelte';
 import type { LabEditorState } from '$lib/stores/labState';
 import type { SavedTheme } from '$lib/stores/appearance';
 import type { DragEndpoint } from '$lib/stores/dragLink';
-import { COLLAPSE_SIZE, collapseCol, collapseLerp } from '$lib/stores/nodeCollapse';
 import type { Link, LinkReconciliation, NodeCatalog, NodeData, PortPosition } from '$lib/types';
 import { attachRouteObstacles, deriveEdges, isHiddenBridge, isHiddenBridgePair, linksByNetwork, slotPosition } from './canvasEdges';
 import { nodeHostBadgeLabel } from './cluster';
@@ -15,6 +14,7 @@ import {
   networkCardWidth,
   NETWORK_CARD_HEIGHT,
   nodeCardWidth,
+  NODE_SQUIRCLE_SIZE,
   separatePositionRecord,
 } from './canvasPlacement';
 import { reservedMgmtInterfaceIndex } from './mgmtNic';
@@ -29,7 +29,6 @@ type CanvasProjectionState = Pick<LabEditorState, 'labId' | 'nodes' | 'networks'
 
 export interface CanvasGeometryInput {
   state: CanvasProjectionState;
-  collapseCols: ReadonlyMap<number, number>;
   requestedFrameId: number | null;
   activeFrameBox: NodeBox | null;
 }
@@ -88,6 +87,27 @@ function computeHoverFocus(hoveredId: string, edges: Edge[]): Set<string> {
   return focusNodes;
 }
 
+/**
+ * #275 hover pulse, as classes on already projected entries. Hovering never
+ * re-runs the projection (#831); the projection applies the same function so a
+ * later one keeps the pulse. Entries whose class is already right are returned
+ * as they are.
+ */
+export function applyHoverFocus(flowNodes: Node[], edges: Edge[], hoveredId: string | null): Node[] {
+  // A stale hover target (node removed while hovered) must not light ghosts.
+  const focus =
+    hoveredId && flowNodes.some((node) => node.id === hoveredId)
+      ? computeHoverFocus(hoveredId, edges)
+      : null;
+  return flowNodes.map((node) => {
+    const classes = node.class?.split(' ') ?? [];
+    const pulse = focus?.has(node.id) ?? false;
+    if (classes.includes('nv-focus-pulse') === pulse) return node;
+    const next = pulse ? [...classes, 'nv-focus-pulse'] : classes.filter((name) => name !== 'nv-focus-pulse');
+    return { ...node, class: next.join(' ') || undefined };
+  });
+}
+
 export function projectNodeIcons(
   flowNodes: Node[],
   state: CanvasProjectionState,
@@ -128,13 +148,13 @@ export function projectNodeIcons(
 
 /**
  * One synchronous projector per canvas. Keep the per-canvas box and flow
- * identity stabilizers alive across calls so a morph frame can reuse entries.
+ * identity stabilizers alive across calls so unchanged entries are reused.
  */
 export function createCanvasProjection(actions: CanvasProjectionActions) {
   let previousState: CanvasProjectionState | undefined;
 
   // #801: box identity stabilization — a box whose geometry is unchanged
-  // keeps its object across per-frame projections, so downstream obstacle
+  // keeps its object across projections, so downstream obstacle
   // arrays and placement math compare by reference. Frozen: callers must
   // treat boxes as read-only.
   const stableBoxes = new Map<string, { sig: string; box: NodeBox }>();
@@ -165,29 +185,17 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
   }
 
   // #801: flow entry identity stabilization — see services/flowIdentity.ts.
-  // Without it, each of the ~19 tween frames rebuilt every node/edge object,
-  // forcing Svelte Flow to re-diff and LinkEdge to re-route the WHOLE canvas
-  // per frame while only one card actually changes.
   const stableFlowNodes = createIdentityStabilizer<Node>();
   const stableFlowEdges = createIdentityStabilizer<Edge>();
 
   function nodeBox(geometry: CanvasGeometryInput, nodeId: number): NodeBox | null {
     const node = geometry.state.nodes[String(nodeId)];
     if (!node) return null;
-    // #799: collapsed (or morphing) nodes present their interpolated
-    // squircle box so port placement, spread and edge routing track the
-    // animation frame by frame. Only the width interpolates — the card is
-    // COLLAPSE_SIZE tall in both states (the expanded card is 72px too),
-    // so the height stays constant.
-    const col = collapseCol(nodeId, geometry.collapseCols);
-    // #801: stable identity when unchanged — per-frame morph projections
-    // reuse the same box object so obstacle arrays and port placement can
-    // compare by reference instead of rediffing values.
     return stableBox(`node:${nodeId}`, {
       x: node.left,
       y: node.top,
-      w: collapseLerp(nodeCardWidth(node), col),
-      h: COLLAPSE_SIZE,
+      w: NODE_SQUIRCLE_SIZE,
+      h: NODE_SQUIRCLE_SIZE,
     });
   }
 
@@ -212,7 +220,7 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
     return null;
   }
 
-  // Reuse link groups across morph frames. Visibility is evaluated against
+  // Reuse link groups across projections. Visibility is evaluated against
   // the current network record even when the links array stays unchanged.
   let indexedLinks: Link[] | undefined;
   let groups = new Map<number, Link[]>();
@@ -382,7 +390,7 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
     divergentByLinkId: Record<string, LinkReconciliation>,
     boxes: ReadonlyMap<string, NodeBox>
   ): Node[] {
-    const { state, collapseCols, hostNames, showHostBadges, dragTarget } = input;
+    const { state, hostNames, showHostBadges, dragTarget } = input;
     const flowNodes: Node[] = [];
     const connectionPointPositions = buildConnectionPointPositions(input, divergentByLinkId, boxes);
 
@@ -414,14 +422,9 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
           highlightedInterfaceIndex: highlightedTargetForNode(node.id, dragTarget),
           highlightedNewConnection: highlightedNewConnectionForNode(node.id, dragTarget),
           interface_naming_scheme: node.interface_naming_scheme ?? null,
-          // #799 — collapsing presentation: morph progress (0 = expanded
-          // card, 1 = idle squircle) and the expanded width the canvas
-          // geometry uses (nodeCardWidth) so the card's inline size matches
-          // the box the placement math sees.
-          collapse: collapseCol(node.id, collapseCols),
           cardWidth: nodeCardWidth(node)
         },
-        style: `width: ${collapseLerp(nodeCardWidth(node), collapseCol(node.id, collapseCols)).toFixed(0)}px;`
+        style: `width: ${NODE_SQUIRCLE_SIZE}px;`
       });
     }
 
@@ -500,7 +503,6 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
     const focusedId = input.focusedId && builtNodes.some((node) => node.id === input.focusedId)
       ? input.focusedId
       : null;
-    const hoverFocusId = input.hoverFocusId;
     const focusedNodes = focusedId ? computeHoverFocus(focusedId, builtEdges) : null;
     const focusedNetworks = new Set(
       focusedId
@@ -510,25 +512,16 @@ export function createCanvasProjection(actions: CanvasProjectionActions) {
             .filter((id) => id.startsWith('network'))
         : []
     );
-    // A stale hover target (node removed while hovered) must not light
-    // ghosts — focus only applies to nodes that still render.
-    const focusNodes =
-      hoverFocusId && builtNodes.some((node) => node.id === hoverFocusId)
-        ? computeHoverFocus(hoverFocusId, builtEdges)
-        : null;
     // #801: stabilize identity — entries whose content is unchanged since
     // the last projection keep their object, so Svelte Flow, LinkEdge and
-    // Port skip them entirely during morph frames instead of re-diffing and
-    // re-routing the whole canvas.
-    const stabilizedNodes = builtNodes.map((node) => {
-      const classes = [node.class];
-      if (focusNodes?.has(node.id)) classes.push('nv-focus-pulse');
-      if (focusedNodes && !focusedNodes.has(node.id)) classes.push('nv-focus-dimmed');
-      const resolved = classes.filter(Boolean).length
-        ? { ...node, class: classes.filter(Boolean).join(' ') }
-        : node;
-      return stableFlowNodes.stabilize(resolved);
-    });
+    // Port skip them entirely instead of re-diffing and re-routing.
+    const classedNodes = builtNodes.map((node) =>
+      focusedNodes && !focusedNodes.has(node.id)
+        ? { ...node, class: node.class ? `${node.class} nv-focus-dimmed` : 'nv-focus-dimmed' }
+        : node
+    );
+    const stabilizedNodes = applyHoverFocus(classedNodes, builtEdges, input.hoverFocusId)
+      .map((node) => stableFlowNodes.stabilize(node));
     const stabilizedEdges = builtEdges.map((edge) => {
       const onPath = edge.source === focusedId || edge.target === focusedId ||
         focusedNetworks.has(edge.source) || focusedNetworks.has(edge.target);

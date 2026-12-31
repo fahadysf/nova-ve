@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
+import * as canvasEdges from '$lib/services/canvasEdges';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -146,7 +147,6 @@ import CanvasChangedHarness from './mocks/CanvasChangedHarness.svelte';
 import { apiRequest } from '$lib/api';
 import { infoPanels } from '$lib/stores/infoPanels';
 import { labState } from '$lib/stores/labState';
-import { collapseCol, collapseCols, flushCollapse, setCollapseTarget } from '$lib/stores/nodeCollapse';
 import { canvasPrefs } from '$lib/stores/canvasPrefs';
 import { toastStore } from '$lib/stores/toasts';
 import { appearance } from '$lib/stores/appearance';
@@ -2262,6 +2262,46 @@ describe('TopologyCanvas hover focus (#275)', () => {
     expect(classOf('nodes', 'node2') ?? '').not.toContain('nv-focus-dimmed');
   });
 
+  it('changes only the pulse classes on hover, without projecting geometry (#831)', async () => {
+    renderCanvas(
+      { '1': makeNode(1, 'edge-a', 0, caps), '2': makeNode(2, 'edge-b', 0, caps) },
+      { '9': makeNetwork(9, 'bridge-a') },
+      [link('l1', 1, 9), link('l2', 2, 9)]
+    );
+    // Let the catalog and other mount-time publications land first.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const read = () => {
+      let projected: { nodes: Node[]; edges: Edge[] } | undefined;
+      screen.getByTestId('svelte-flow-mock').dispatchEvent(new CustomEvent('mock-flow-read-projection', {
+        detail: { onResult: (nodes: Node[], edges: Edge[]) => { projected = { nodes, edges }; } },
+      }));
+      return projected!;
+    };
+    const resting = read();
+    const derive = vi.spyOn(canvasEdges, 'deriveEdges');
+    const obstacles = vi.spyOn(canvasEdges, 'attachRouteObstacles');
+    const expectSameGeometry = () => {
+      const current = read();
+      expect(current.edges).toBe(resting.edges);
+      current.nodes.forEach((node, index) => {
+        expect(node.data).toBe(resting.nodes[index].data);
+        expect(node.position).toBe(resting.nodes[index].position);
+      });
+    };
+
+    hoverNode('node1');
+    await tick();
+    expect(pulsing('nodes', 'node2')).toBe(true);
+    expectSameGeometry();
+    leaveNode();
+    await waitFor(() => expect(pulsing('nodes', 'node1')).toBe(false), { timeout: 1500 });
+    expectSameGeometry();
+    expect(derive).not.toHaveBeenCalled();
+    expect(obstacles).not.toHaveBeenCalled();
+    derive.mockRestore();
+    obstacles.mockRestore();
+  });
+
   it('pulses the hovered node and its connected nodes; everything else is untouched', async () => {
     renderCanvas(
       {
@@ -3037,80 +3077,20 @@ describe('Backspace multi-node deletion (#527)', () => {
   });
 });
 
-describe('TopologyCanvas collapse store resync (#799)', () => {
-  const capabilities = { hotplug: true, max_nics: 8, machine: 'q35' } as TemplateCapabilities;
-
-  it('rests cards folded on lab open and forgets the store when nodes or labs change', async () => {
-    labState.reset();
-    labState.setLabId('lab-a');
-    labState.applySnapshot({
-      nodes: { '1': makeNode(1, 'R1', 2, capabilities) },
-      networks: {},
-      topology: [],
-      links: [],
-      defaults: { link_style: 'orthogonal' },
-    });
-    render(TopologyCanvas, {
-      props: { labId: 'lab-a', consoleSelectorWindows: [], consoleMinimizedWindows: [] },
-    });
-    await tick();
-
-    // A card left expanded in lab A…
-    setCollapseTarget(1, 0, 0);
-    flushCollapse();
-    expect(collapseCol(1)).toBe(0);
-
-    // …rests folded again when the same node id shows up in another lab.
-    labState.reset();
-    labState.setLabId('lab-b');
-    labState.applySnapshot({
-      nodes: { '1': makeNode(1, 'R1', 2, capabilities) },
-      networks: {},
-      topology: [],
-      links: [],
-      defaults: { link_style: 'orthogonal' },
-    });
-    await tick();
-    expect(collapseCol(1)).toBe(1);
-
-    // Deleting the node forgets it entirely — no stale entry.
-    labState.reset();
-    labState.setLabId('lab-b');
-    labState.applySnapshot({
-      nodes: {},
-      networks: {},
-      topology: [],
-      links: [],
-      defaults: { link_style: 'orthogonal' },
-    });
-    await tick();
-    expect(get(collapseCols).has(1)).toBe(false);
-  });
-});
-
-
 describe('TopologyCanvas projection fixture (#816)', () => {
-  it('publishes the same node, port and edge geometry through the collapse morph', async () => {
+  it('publishes the resting squircle node, port and edge geometry', async () => {
     const fixture = makeCanvasProjectionFixture();
     renderCanvas(fixture.nodes, fixture.networks, fixture.links);
     await tick();
-    const flow = screen.getByTestId('svelte-flow-mock');
-
-    for (const collapse of [1, 0.5, 0] as const) {
-      setCollapseTarget(1, collapse, 0);
-      flushCollapse();
-      await tick();
-      let projected: ReturnType<typeof summarizeCanvasProjection> | undefined;
-      flow.dispatchEvent(new CustomEvent('mock-flow-read-projection', {
-        detail: {
-          onResult: (nodes: Node[], edges: Edge[]) => {
-            projected = summarizeCanvasProjection(nodes, edges);
-          },
+    let projected: ReturnType<typeof summarizeCanvasProjection> | undefined;
+    screen.getByTestId('svelte-flow-mock').dispatchEvent(new CustomEvent('mock-flow-read-projection', {
+      detail: {
+        onResult: (nodes: Node[], edges: Edge[]) => {
+          projected = summarizeCanvasProjection(nodes, edges);
         },
-      }));
-      expect(projected?.nodes.find(node => node.id === 'node1')?.collapse).toBe(collapse);
-      expect(JSON.parse(JSON.stringify(projected))).toEqual(canvasProjectionGolden[`${collapse}`]);
-    }
+      },
+    }));
+    expect(JSON.parse(JSON.stringify(projected))).toEqual(canvasProjectionGolden);
   });
 });
 
