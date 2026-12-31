@@ -460,7 +460,7 @@
     height: 44px;
     border-radius: 9.78px;
     transform-origin: top left;
-    transform: translate(-14px, -14px) scale(1.88169);
+    transform: translate(-19.4px, -19.4px) scale(1.88169);
     transition:
       transform 240ms var(--nb-ease),
       border-radius 240ms var(--nb-ease);
