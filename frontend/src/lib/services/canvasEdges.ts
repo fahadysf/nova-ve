@@ -23,15 +23,15 @@ export interface NetworkShape {
 }
 
 /**
- * Networks that are flagged ``implicit: true`` are kept invisible on the
- * canvas (the paired-create UX hides the bridge node and renders the two
- * link halves as a single visual edge between the two endpoints). When the
- * data is healthy this is exactly two declared links to the bridge; we
- * collapse them into one edge. When the data is broken — orphan half left
- * over after a peer was repointed — we still need to surface the link, so
- * the orphan half renders with an amber warning stroke to whichever target
- * the regular branch produces. ``TopologyCanvas`` force-shows broken
- * implicit networks so the orphan has a node to point at.
+ * HIDDEN networks (``visibility`` falsy — the paired-create scaffolding
+ * flags them ``implicit: true``, and users can hide explicit bridges too)
+ * keep their wiring visible by collapsing: when exactly two declared links
+ * meet on a hidden bridge, they render as a single visual edge between the
+ * two endpoints. When the data is broken — an orphan half left over after a
+ * peer was repointed, or a single-ended wiring — the collapse does not
+ * apply: implicit orphans still render with an amber warning stroke toward
+ * their force-shown network node, while orphan halves of user-hidden
+ * explicit bridges stay hidden with the bridge itself.
  */
 function _buildImplicitNetMeta(
   links: readonly Link[],
@@ -41,10 +41,13 @@ function _buildImplicitNetMeta(
   isImplicit: (networkId: number) => boolean;
 } {
   const pairsByNet = new Map<number, Link[]>();
+  // Any hidden network counts — explicit bridges hidden for decluttering
+  // must collapse their wiring exactly like implicit scaffolding bridges,
+  // or the endpoints render ports with no lines (#ports-show-only-when-linked).
   const isImplicit = (networkId: number): boolean => {
     if (!networks) return false;
     const network = networks[String(networkId)];
-    return !!network && network.implicit === true && !network.visibility;
+    return !!network && !network.visibility;
   };
   for (const link of links) {
     if (!link?.id) continue;
