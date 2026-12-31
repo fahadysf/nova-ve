@@ -59,10 +59,11 @@
   $: firstAvailableEntry =
     entries.find((entry) => !entry.connected && entry.interfaceIndex !== reservedMgmtInterfaceIndex) ??
     null;
-  $: reservedMgmtEntry =
-    entries.find(
-      (entry) => !entry.connected && entry.interfaceIndex === reservedMgmtInterfaceIndex
-    ) ?? null;
+  // The management interface renders NO port when unconnected — an unused
+  // port with a label must never show; only the dotted new-connection slot
+  // represents free interfaces. (reservedMgmtInterfaceIndex still steers the
+  // slot away from mgmt.) When mgmt IS connected, its regular port + name
+  // pill render through visibleInterfaceEntries like every other link.
 
   function handlePortMouseDown(detail: {
     event: MouseEvent;
@@ -114,29 +115,6 @@
         on:port:mouseenter={(e) => dispatch('port:mouseenter', e.detail)}
         on:port:mouseleave={(e) => dispatch('port:mouseleave', e.detail)}
       />
-    </div>
-  {/if}
-  {#if reservedMgmtEntry}
-    {@const port = resolvedPorts[reservedMgmtEntry.index]}
-    <div
-      class="pointer-events-none absolute z-10"
-      style={`${
-        port.side === 'top'
-          ? `top: 0; left: ${(port.offset * 100).toFixed(2)}%; transform: translate(-50%, -50%);`
-          : port.side === 'right'
-            ? `right: 0; top: ${(port.offset * 100).toFixed(2)}%; transform: translate(50%, -50%);`
-            : port.side === 'bottom'
-              ? `bottom: 0; left: ${(port.offset * 100).toFixed(2)}%; transform: translate(-50%, 50%);`
-              : `left: 0; top: ${(port.offset * 100).toFixed(2)}%; transform: translate(-50%, -50%);`
-      } opacity: ${(1 - Math.min(Math.max(collapse, 0), 1)).toFixed(2)};`}
-      data-testid="port-mgmt-badge"
-      title={`${reservedMgmtEntry.iface.name} is the management NIC`}
-    >
-      <span
-        class="block rounded border border-amber-400/70 bg-amber-950/90 px-1 py-px font-mono text-[7px] leading-none text-amber-200 shadow-sm"
-      >
-        mgmt
-      </span>
     </div>
   {/if}
 </div>

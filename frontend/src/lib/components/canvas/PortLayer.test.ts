@@ -12,33 +12,21 @@ const interfaces = [
 ] as unknown as NodeInterface[];
 
 describe('PortLayer', () => {
-  it('marks the interface the management NIC occupies', () => {
+  // Ports render only for real links; an unconnected mgmt interface shows
+  // nothing (no badge, no port) and never receives the new-connection slot.
+  it('hides the unconnected mgmt interface and steers the slot to a free port', () => {
     render(PortLayer, { props: { nodeId: 1, interfaces, reservedMgmtInterfaceIndex: 0 } });
 
-    expect(screen.getByTestId('port-mgmt-badge').getAttribute('title')).toBe('eth0 is the management NIC');
+    expect(screen.queryByTestId('port-mgmt-badge')).toBeNull();
+    // eth0 is reserved mgmt, so the slot falls to eth1.
+    expect(screen.getByTestId('port-new-connection-handle')).toBeTruthy();
+    expect(screen.queryByTestId('port-handle')).toBeNull();
   });
 
   it('draws plain ports when no management NIC sits among the interfaces', () => {
     render(PortLayer, { props: { nodeId: 1, interfaces } });
 
     expect(screen.queryByTestId('port-mgmt-badge')).toBeNull();
-  });
-
-  // #799: the mgmt pill takes no link — it folds away with the rectangle.
-  it('fades the mgmt pill while the node is folded', () => {
-    render(PortLayer, {
-      props: { nodeId: 1, interfaces, reservedMgmtInterfaceIndex: 0, collapse: 1 }
-    });
-
-    expect(screen.getByTestId('port-mgmt-badge').style.opacity).toBe('0');
-  });
-
-  it('keeps the mgmt pill visible on the expanded card', () => {
-    render(PortLayer, {
-      props: { nodeId: 1, interfaces, reservedMgmtInterfaceIndex: 0, collapse: 0 }
-    });
-
-    expect(screen.getByTestId('port-mgmt-badge').style.opacity).toBe('1');
   });
 
   // #799: connected ports hand their resolved edge stroke to the port dot.
