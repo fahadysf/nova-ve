@@ -15,8 +15,6 @@
   export let connectedInterfaceIndexes: number[] = [];
   /** Interface index the node's management NIC occupies; links never use it. */
   export let reservedMgmtInterfaceIndex: number | null = null;
-  /** #799 morph progress: 0 = expanded card, 1 = idle icon squircle. */
-  export let collapse = 1;
   export let portPositionsByInterfaceIndex: Record<string, PortPosition> = {};
   export let portRefsByInterfaceIndex: Record<string, NodeConnectionPointRef> = {};
   /** Canvas-computed position for the dotted new-connection slot (#258). */
@@ -87,7 +85,6 @@
         interfaceIndex={entry.interfaceIndex}
         connectionPointRef={portRefsByInterfaceIndex[String(entry.interfaceIndex)]}
         connected={true}
-        {collapse}
         highlighted={highlightedInterfaceIndex === entry.interfaceIndex}
         on:port:mousedown={(e) => handlePortMouseDown(e.detail)}
         on:port:mouseup={(e) => dispatch('port:mouseup', e.detail)}
@@ -99,7 +96,9 @@
   {#if firstAvailableEntry}
     {@const port =
       newConnectionPortPosition ?? resolvedPorts[firstAvailableEntry.index]}
-    <div class="pointer-events-none absolute inset-0">
+    <!-- The fixed right-edge slot shares the details text area. The card
+         covers it while open; slots on the other edges stay reachable. -->
+    <div class="pointer-events-none absolute inset-0 {port.side === 'right' ? '' : 'z-[31]'}">
       <Port
         interfaceData={firstAvailableEntry.iface}
         position={port}
@@ -108,7 +107,6 @@
         interfaceIndex={firstAvailableEntry.interfaceIndex}
         connected={false}
         newConnectionSlot={true}
-        {collapse}
         highlighted={highlightedNewConnection}
         on:port:mousedown={(e) => handlePortMouseDown(e.detail)}
         on:port:mouseup={(e) => dispatch('port:mouseup', e.detail)}

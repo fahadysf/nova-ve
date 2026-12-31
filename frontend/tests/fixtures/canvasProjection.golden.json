@@ -1,698 +1,230 @@
 {
-  "0": {
-    "edges": [
-      {
-        "endpoints": [
-          {
-            "interface_index": 0,
-            "link_id": "west",
-            "network_id": 8,
-            "node_id": 1
-          },
-          {
-            "interface_index": 0,
-            "link_id": "east",
-            "network_id": 8,
-            "node_id": 2
-          }
-        ],
-        "id": "pair:net8",
-        "implicitPair": [
-          "west",
-          "east"
-        ],
-        "obstacles": [
-          {
-            "h": 50,
-            "w": 140,
-            "x": 265,
-            "y": 135
-          },
-          {
-            "h": 50,
-            "w": 140,
-            "x": 625,
-            "y": 135
-          }
-        ],
-        "source": "node1",
-        "sourceHandle": "iface-0",
-        "style": "stroke: #9966aa; stroke-width: 1px;",
-        "target": "node2",
-        "targetHandle": "iface-0"
-      },
-      {
-        "endpoints": [
-          {
-            "interface_index": 1,
-            "link_id": "shared",
-            "network_id": 7,
-            "node_id": 1
-          }
-        ],
-        "id": "link:shared",
-        "obstacles": [
-          {
-            "h": 72,
-            "w": 72,
-            "x": 500,
-            "y": 290
-          },
-          {
-            "h": 50,
-            "w": 140,
-            "x": 625,
-            "y": 135
-          }
-        ],
-        "orphanImplicit": false,
-        "source": "node1",
-        "sourceHandle": "iface-1",
-        "style": "stroke: var(--edge-default); stroke-width: 1px;",
-        "target": "network7",
-        "targetHandle": "network:7:slot:0"
-      },
-      {
-        "endpoints": [
-          {
-            "interface_index": 1,
-            "link_id": "orphan",
-            "network_id": 9,
-            "node_id": 2
-          }
-        ],
-        "id": "link:orphan",
-        "obstacles": [
-          {
-            "h": 72,
-            "w": 152,
-            "x": 100,
-            "y": 110
-          },
-          {
-            "h": 50,
-            "w": 140,
-            "x": 265,
-            "y": 135
-          }
-        ],
-        "orphanImplicit": true,
-        "source": "node2",
-        "sourceHandle": "iface-1",
-        "style": "stroke: var(--edge-warning); stroke-dasharray: 4 3; opacity: 0.85;",
-        "target": "network9",
-        "targetHandle": "network:9:slot:0"
-      }
-    ],
-    "nodes": [
-      {
-        "collapse": 0,
-        "connections": {
-          "0": {
-            "offset": 0.5763888958333333,
-            "side": "right"
-          },
-          "1": {
-            "offset": 0.4236111041666667,
-            "side": "right"
-          }
+  "edges": [
+    {
+      "endpoints": [
+        {
+          "interface_index": 0,
+          "link_id": "west",
+          "network_id": 8,
+          "node_id": 1
         },
-        "id": "node1",
-        "nextPort": {
-          "offset": 0.3333333333333335,
-          "side": "left"
-        },
-        "portRefs": {
-          "0": {
-            "endpointKey": "from",
-            "linkId": "west",
-            "stroke": "#9966aa"
-          },
-          "1": {
-            "endpointKey": "from",
-            "linkId": "shared",
-            "stroke": "var(--edge-default)"
-          }
-        },
-        "position": {
-          "x": 100,
-          "y": 110
-        },
-        "style": "width: 152px;",
-        "type": "device"
-      },
-      {
-        "collapse": 1,
-        "connections": {
-          "0": {
-            "offset": 0.5,
-            "side": "left"
-          },
-          "1": {
-            "offset": 0.5,
-            "side": "top"
-          }
-        },
-        "id": "node2",
-        "nextPort": {
-          "offset": 0.3333333333333335,
-          "side": "left"
-        },
-        "portRefs": {
-          "0": {
-            "endpointKey": "from",
-            "linkId": "east",
-            "stroke": "var(--edge-default)"
-          },
-          "1": {
-            "endpointKey": "from",
-            "linkId": "orphan",
-            "stroke": "var(--edge-warning)"
-          }
-        },
-        "position": {
-          "x": 500,
-          "y": 290
-        },
-        "style": "width: 72px;",
-        "type": "device"
-      },
-      {
-        "brokenImplicit": false,
-        "connections": {
-          "shared": {
-            "offset": 0.5,
-            "side": "left"
-          }
-        },
-        "id": "network7",
-        "nextPort": {
-          "offset": 0.5,
-          "side": "bottom"
-        },
-        "portRefs": {
-          "shared": {
-            "endpointKey": "to",
-            "linkId": "shared"
-          }
-        },
-        "position": {
+        {
+          "interface_index": 0,
+          "link_id": "east",
+          "network_id": 8,
+          "node_id": 2
+        }
+      ],
+      "id": "pair:net8",
+      "implicitPair": [
+        "west",
+        "east"
+      ],
+      "obstacles": [
+        {
+          "h": 50,
+          "w": 140,
           "x": 265,
           "y": 135
         },
-        "style": "width: 140px;",
-        "type": "network"
-      },
-      {
-        "brokenImplicit": true,
-        "connections": {
-          "orphan": {
-            "offset": 0.5,
-            "side": "bottom"
-          }
-        },
-        "id": "network9",
-        "nextPort": {
-          "offset": 0.4214285642857143,
-          "side": "bottom"
-        },
-        "portRefs": {
-          "orphan": {
-            "endpointKey": "to",
-            "linkId": "orphan"
-          }
-        },
-        "position": {
+        {
+          "h": 50,
+          "w": 140,
           "x": 625,
           "y": 135
-        },
-        "style": "width: 140px;",
-        "type": "network"
-      }
-    ]
-  },
-  "1": {
-    "edges": [
-      {
-        "endpoints": [
-          {
-            "interface_index": 0,
-            "link_id": "west",
-            "network_id": 8,
-            "node_id": 1
-          },
-          {
-            "interface_index": 0,
-            "link_id": "east",
-            "network_id": 8,
-            "node_id": 2
-          }
-        ],
-        "id": "pair:net8",
-        "implicitPair": [
-          "west",
-          "east"
-        ],
-        "obstacles": [
-          {
-            "h": 50,
-            "w": 140,
-            "x": 265,
-            "y": 135
-          },
-          {
-            "h": 50,
-            "w": 140,
-            "x": 625,
-            "y": 135
-          }
-        ],
-        "source": "node1",
-        "sourceHandle": "iface-0",
-        "style": "stroke: #9966aa; stroke-width: 1px;",
-        "target": "node2",
-        "targetHandle": "iface-0"
-      },
-      {
-        "endpoints": [
-          {
-            "interface_index": 1,
-            "link_id": "shared",
-            "network_id": 7,
-            "node_id": 1
-          }
-        ],
-        "id": "link:shared",
-        "obstacles": [
-          {
-            "h": 72,
-            "w": 72,
-            "x": 500,
-            "y": 290
-          },
-          {
-            "h": 50,
-            "w": 140,
-            "x": 625,
-            "y": 135
-          }
-        ],
-        "orphanImplicit": false,
-        "source": "node1",
-        "sourceHandle": "iface-1",
-        "style": "stroke: var(--edge-default); stroke-width: 1px;",
-        "target": "network7",
-        "targetHandle": "network:7:slot:0"
-      },
-      {
-        "endpoints": [
-          {
-            "interface_index": 1,
-            "link_id": "orphan",
-            "network_id": 9,
-            "node_id": 2
-          }
-        ],
-        "id": "link:orphan",
-        "obstacles": [
-          {
-            "h": 72,
-            "w": 72,
-            "x": 100,
-            "y": 110
-          },
-          {
-            "h": 50,
-            "w": 140,
-            "x": 265,
-            "y": 135
-          }
-        ],
-        "orphanImplicit": true,
-        "source": "node2",
-        "sourceHandle": "iface-1",
-        "style": "stroke: var(--edge-warning); stroke-dasharray: 4 3; opacity: 0.85;",
-        "target": "network9",
-        "targetHandle": "network:9:slot:0"
-      }
-    ],
-    "nodes": [
-      {
-        "collapse": 1,
-        "connections": {
-          "0": {
-            "offset": 0.5763888958333333,
-            "side": "right"
-          },
-          "1": {
-            "offset": 0.4236111041666667,
-            "side": "right"
-          }
-        },
-        "id": "node1",
-        "nextPort": {
-          "offset": 0.3333333333333335,
-          "side": "left"
-        },
-        "portRefs": {
-          "0": {
-            "endpointKey": "from",
-            "linkId": "west",
-            "stroke": "#9966aa"
-          },
-          "1": {
-            "endpointKey": "from",
-            "linkId": "shared",
-            "stroke": "var(--edge-default)"
-          }
-        },
-        "position": {
-          "x": 100,
-          "y": 110
-        },
-        "style": "width: 72px;",
-        "type": "device"
-      },
-      {
-        "collapse": 1,
-        "connections": {
-          "0": {
-            "offset": 0.5,
-            "side": "left"
-          },
-          "1": {
-            "offset": 0.5,
-            "side": "top"
-          }
-        },
-        "id": "node2",
-        "nextPort": {
-          "offset": 0.3333333333333335,
-          "side": "left"
-        },
-        "portRefs": {
-          "0": {
-            "endpointKey": "from",
-            "linkId": "east",
-            "stroke": "var(--edge-default)"
-          },
-          "1": {
-            "endpointKey": "from",
-            "linkId": "orphan",
-            "stroke": "var(--edge-warning)"
-          }
-        },
-        "position": {
+        }
+      ],
+      "source": "node1",
+      "sourceHandle": "iface-0",
+      "style": "stroke: #9966aa; stroke-width: 1px;",
+      "target": "node2",
+      "targetHandle": "iface-0"
+    },
+    {
+      "endpoints": [
+        {
+          "interface_index": 1,
+          "link_id": "shared",
+          "network_id": 7,
+          "node_id": 1
+        }
+      ],
+      "id": "link:shared",
+      "obstacles": [
+        {
+          "h": 72,
+          "w": 72,
           "x": 500,
           "y": 290
         },
-        "style": "width: 72px;",
-        "type": "device"
-      },
-      {
-        "brokenImplicit": false,
-        "connections": {
-          "shared": {
-            "offset": 0.5,
-            "side": "left"
-          }
-        },
-        "id": "network7",
-        "nextPort": {
-          "offset": 0.5,
-          "side": "bottom"
-        },
-        "portRefs": {
-          "shared": {
-            "endpointKey": "to",
-            "linkId": "shared"
-          }
-        },
-        "position": {
-          "x": 265,
-          "y": 135
-        },
-        "style": "width: 140px;",
-        "type": "network"
-      },
-      {
-        "brokenImplicit": true,
-        "connections": {
-          "orphan": {
-            "offset": 0.5,
-            "side": "bottom"
-          }
-        },
-        "id": "network9",
-        "nextPort": {
-          "offset": 0.4214285642857143,
-          "side": "bottom"
-        },
-        "portRefs": {
-          "orphan": {
-            "endpointKey": "to",
-            "linkId": "orphan"
-          }
-        },
-        "position": {
+        {
+          "h": 50,
+          "w": 140,
           "x": 625,
           "y": 135
-        },
-        "style": "width: 140px;",
-        "type": "network"
-      }
-    ]
-  },
-  "0.5": {
-    "edges": [
-      {
-        "endpoints": [
-          {
-            "interface_index": 0,
-            "link_id": "west",
-            "network_id": 8,
-            "node_id": 1
-          },
-          {
-            "interface_index": 0,
-            "link_id": "east",
-            "network_id": 8,
-            "node_id": 2
-          }
-        ],
-        "id": "pair:net8",
-        "implicitPair": [
-          "west",
-          "east"
-        ],
-        "obstacles": [
-          {
-            "h": 50,
-            "w": 140,
-            "x": 265,
-            "y": 135
-          },
-          {
-            "h": 50,
-            "w": 140,
-            "x": 625,
-            "y": 135
-          }
-        ],
-        "source": "node1",
-        "sourceHandle": "iface-0",
-        "style": "stroke: #9966aa; stroke-width: 1px;",
-        "target": "node2",
-        "targetHandle": "iface-0"
-      },
-      {
-        "endpoints": [
-          {
-            "interface_index": 1,
-            "link_id": "shared",
-            "network_id": 7,
-            "node_id": 1
-          }
-        ],
-        "id": "link:shared",
-        "obstacles": [
-          {
-            "h": 72,
-            "w": 72,
-            "x": 500,
-            "y": 290
-          },
-          {
-            "h": 50,
-            "w": 140,
-            "x": 625,
-            "y": 135
-          }
-        ],
-        "orphanImplicit": false,
-        "source": "node1",
-        "sourceHandle": "iface-1",
-        "style": "stroke: var(--edge-default); stroke-width: 1px;",
-        "target": "network7",
-        "targetHandle": "network:7:slot:0"
-      },
-      {
-        "endpoints": [
-          {
-            "interface_index": 1,
-            "link_id": "orphan",
-            "network_id": 9,
-            "node_id": 2
-          }
-        ],
-        "id": "link:orphan",
-        "obstacles": [
-          {
-            "h": 72,
-            "w": 112,
-            "x": 100,
-            "y": 110
-          },
-          {
-            "h": 50,
-            "w": 140,
-            "x": 265,
-            "y": 135
-          }
-        ],
-        "orphanImplicit": true,
-        "source": "node2",
-        "sourceHandle": "iface-1",
-        "style": "stroke: var(--edge-warning); stroke-dasharray: 4 3; opacity: 0.85;",
-        "target": "network9",
-        "targetHandle": "network:9:slot:0"
-      }
-    ],
-    "nodes": [
-      {
-        "collapse": 0.5,
-        "connections": {
-          "0": {
-            "offset": 0.5763888958333333,
-            "side": "right"
-          },
-          "1": {
-            "offset": 0.4236111041666667,
-            "side": "right"
-          }
-        },
-        "id": "node1",
-        "nextPort": {
-          "offset": 0.3333333333333335,
-          "side": "left"
-        },
-        "portRefs": {
-          "0": {
-            "endpointKey": "from",
-            "linkId": "west",
-            "stroke": "#9966aa"
-          },
-          "1": {
-            "endpointKey": "from",
-            "linkId": "shared",
-            "stroke": "var(--edge-default)"
-          }
-        },
-        "position": {
+        }
+      ],
+      "orphanImplicit": false,
+      "source": "node1",
+      "sourceHandle": "iface-1",
+      "style": "stroke: var(--edge-default); stroke-width: 1px;",
+      "target": "network7",
+      "targetHandle": "network:7:slot:0"
+    },
+    {
+      "endpoints": [
+        {
+          "interface_index": 1,
+          "link_id": "orphan",
+          "network_id": 9,
+          "node_id": 2
+        }
+      ],
+      "id": "link:orphan",
+      "obstacles": [
+        {
+          "h": 72,
+          "w": 72,
           "x": 100,
           "y": 110
         },
-        "style": "width: 112px;",
-        "type": "device"
-      },
-      {
-        "collapse": 1,
-        "connections": {
-          "0": {
-            "offset": 0.5,
-            "side": "left"
-          },
-          "1": {
-            "offset": 0.5,
-            "side": "top"
-          }
-        },
-        "id": "node2",
-        "nextPort": {
-          "offset": 0.3333333333333335,
-          "side": "left"
-        },
-        "portRefs": {
-          "0": {
-            "endpointKey": "from",
-            "linkId": "east",
-            "stroke": "var(--edge-default)"
-          },
-          "1": {
-            "endpointKey": "from",
-            "linkId": "orphan",
-            "stroke": "var(--edge-warning)"
-          }
-        },
-        "position": {
-          "x": 500,
-          "y": 290
-        },
-        "style": "width: 72px;",
-        "type": "device"
-      },
-      {
-        "brokenImplicit": false,
-        "connections": {
-          "shared": {
-            "offset": 0.5,
-            "side": "left"
-          }
-        },
-        "id": "network7",
-        "nextPort": {
-          "offset": 0.5,
-          "side": "bottom"
-        },
-        "portRefs": {
-          "shared": {
-            "endpointKey": "to",
-            "linkId": "shared"
-          }
-        },
-        "position": {
+        {
+          "h": 50,
+          "w": 140,
           "x": 265,
           "y": 135
+        }
+      ],
+      "orphanImplicit": true,
+      "source": "node2",
+      "sourceHandle": "iface-1",
+      "style": "stroke: var(--edge-warning); stroke-dasharray: 4 3; opacity: 0.85;",
+      "target": "network9",
+      "targetHandle": "network:9:slot:0"
+    }
+  ],
+  "nodes": [
+    {
+      "connections": {
+        "0": {
+          "offset": 0.5763888958333333,
+          "side": "right"
         },
-        "style": "width: 140px;",
-        "type": "network"
+        "1": {
+          "offset": 0.4236111041666667,
+          "side": "right"
+        }
       },
-      {
-        "brokenImplicit": true,
-        "connections": {
-          "orphan": {
-            "offset": 0.5,
-            "side": "bottom"
-          }
+      "id": "node1",
+      "nextPort": {
+        "offset": 0.3333333333333335,
+        "side": "left"
+      },
+      "portRefs": {
+        "0": {
+          "endpointKey": "from",
+          "linkId": "west",
+          "stroke": "#9966aa"
         },
-        "id": "network9",
-        "nextPort": {
-          "offset": 0.4214285642857143,
+        "1": {
+          "endpointKey": "from",
+          "linkId": "shared",
+          "stroke": "var(--edge-default)"
+        }
+      },
+      "position": {
+        "x": 100,
+        "y": 110
+      },
+      "style": "width: 72px;",
+      "type": "device"
+    },
+    {
+      "connections": {
+        "0": {
+          "offset": 0.5,
+          "side": "left"
+        },
+        "1": {
+          "offset": 0.5,
+          "side": "top"
+        }
+      },
+      "id": "node2",
+      "nextPort": {
+        "offset": 0.3333333333333335,
+        "side": "left"
+      },
+      "portRefs": {
+        "0": {
+          "endpointKey": "from",
+          "linkId": "east",
+          "stroke": "var(--edge-default)"
+        },
+        "1": {
+          "endpointKey": "from",
+          "linkId": "orphan",
+          "stroke": "var(--edge-warning)"
+        }
+      },
+      "position": {
+        "x": 500,
+        "y": 290
+      },
+      "style": "width: 72px;",
+      "type": "device"
+    },
+    {
+      "brokenImplicit": false,
+      "connections": {
+        "shared": {
+          "offset": 0.5,
+          "side": "left"
+        }
+      },
+      "id": "network7",
+      "nextPort": {
+        "offset": 0.5,
+        "side": "bottom"
+      },
+      "portRefs": {
+        "shared": {
+          "endpointKey": "to",
+          "linkId": "shared"
+        }
+      },
+      "position": {
+        "x": 265,
+        "y": 135
+      },
+      "style": "width: 140px;",
+      "type": "network"
+    },
+    {
+      "brokenImplicit": true,
+      "connections": {
+        "orphan": {
+          "offset": 0.5,
           "side": "bottom"
-        },
-        "portRefs": {
-          "orphan": {
-            "endpointKey": "to",
-            "linkId": "orphan"
-          }
-        },
-        "position": {
-          "x": 625,
-          "y": 135
-        },
-        "style": "width: 140px;",
-        "type": "network"
-      }
-    ]
-  }
+        }
+      },
+      "id": "network9",
+      "nextPort": {
+        "offset": 0.4214285642857143,
+        "side": "bottom"
+      },
+      "portRefs": {
+        "orphan": {
+          "endpointKey": "to",
+          "linkId": "orphan"
+        }
+      },
+      "position": {
+        "x": 625,
+        "y": 135
+      },
+      "style": "width: 140px;",
+      "type": "network"
+    }
+  ]
 }

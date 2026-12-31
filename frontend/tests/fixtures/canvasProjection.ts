@@ -48,7 +48,6 @@ export function summarizeCanvasProjection(nodes: Node[], edges: Edge[]) {
   return {
     nodes: nodes.map(({ id, type, position, style, data, class: className }) => ({
       id, type, position, style, className,
-      collapse: data.collapse,
       connections: data.portPositionsByInterfaceIndex ?? data.portPositionsByLinkId,
       portRefs: data.portRefsByInterfaceIndex ?? data.portRefsByLinkId,
       nextPort: data.newConnectionPortPosition ?? data.openSlotPosition,

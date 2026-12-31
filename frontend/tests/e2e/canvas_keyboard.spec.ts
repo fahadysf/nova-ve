@@ -81,8 +81,8 @@ async function openLab(page: Page) {
 }
 
 async function selectTwoNodes(page: Page) {
-  await node(page, 1).getByTestId('node-icon-container').click();
-  await node(page, 2).getByTestId('node-icon-container').click({ modifiers: ['ControlOrMeta'] });
+  await node(page, 1).getByTestId('custom-node-card').click();
+  await node(page, 2).getByTestId('custom-node-card').click({ modifiers: ['ControlOrMeta'] });
   await expect(node(page, 1)).toHaveClass(/\bselected\b/);
   await expect(node(page, 2)).toHaveClass(/\bselected\b/);
 }
@@ -169,9 +169,9 @@ test('Backspace confirms deleting the selected link without deleting either endp
 test('Escape dismisses a context menu before clearing the canvas selection', async ({ page }) => {
   await openLab(page);
   const card = node(page, 1);
-  await card.getByTestId('node-icon-container').click();
+  await card.getByTestId('custom-node-card').click();
   await expect(card).toHaveClass(/\bselected\b/);
-  await card.getByTestId('node-icon-container').click({ button: 'right' });
+  await card.getByTestId('custom-node-card').click({ button: 'right' });
   const menu = page.getByRole('menu').filter({ hasText: 'Node actions' });
   await expect(menu).toBeVisible();
 
@@ -187,7 +187,7 @@ test('Escape cancels an active port drag without opening link confirmation', asy
   const first = node(page, 1);
   const source = first.getByTestId('port-new-connection-handle');
   const preview = page.getByTestId('topology-canvas').locator('path[stroke-dasharray="6 4"][stroke-width="2"]');
-  await first.getByTestId('node-icon-container').hover();
+  await first.getByTestId('custom-node-card').hover();
   await expect(preview).toHaveCount(0);
   const box = await source.boundingBox();
   if (!box) throw new Error('The source port is missing');

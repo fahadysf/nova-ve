@@ -13,7 +13,6 @@ function fixtureInput(): CanvasProjectionInput {
   const fixture = makeCanvasProjectionFixture();
   return {
     state: { ...fixture, labId: 'projection', defaults: { link_style: 'orthogonal' } },
-    collapseCols: new Map(),
     requestedFrameId: null,
     activeFrameBox: null,
     showHostBadges: false,
@@ -33,7 +32,7 @@ const actions: CanvasProjectionActions = {
 };
 
 describe('canvas projection', () => {
-  it.each([1, 0])('faces both ends of a hidden explicit pair toward the peer (collapse=%s)', (collapse) => {
+  it('faces both ends of a hidden explicit pair toward the peer', () => {
     const input = fixtureInput();
     const { nodes, networks } = input.state;
     nodes['1'] = {
@@ -48,7 +47,7 @@ describe('canvas projection', () => {
       { id: 'north', from: { node_id: 2, interface_index: 2 }, to: { network_id: 8 } },
     ];
     const projection = createCanvasProjection(actions);
-    const result = projection.projectCanvas({ ...input, collapseCols: new Map([[1, collapse], [2, collapse]]) });
+    const result = projection.projectCanvas(input);
     expect(result.edges).toMatchObject([{
       source: 'node1', sourceHandle: 'iface-4', target: 'node2', targetHandle: 'iface-2',
     }]);
@@ -114,14 +113,9 @@ describe('canvas projection', () => {
     }
   });
 
-  it('matches mounted-canvas geometry at rest, halfway and fully open', () => {
-    const projection = createCanvasProjection(actions);
-    const input = fixtureInput();
-    for (const collapse of [1, 0.5, 0] as const) {
-      const { nodes, edges } = projection.projectCanvas({ ...input, collapseCols: new Map([[1, collapse]]) });
-      const summary = summarizeCanvasProjection(nodes, edges);
-      expect(JSON.parse(JSON.stringify(summary))).toEqual(golden[`${collapse}`]);
-    }
+  it('matches mounted-canvas geometry', () => {
+    const { nodes, edges } = createCanvasProjection(actions).projectCanvas(fixtureInput());
+    expect(JSON.parse(JSON.stringify(summarizeCanvasProjection(nodes, edges)))).toEqual(golden);
   });
 
   it('uses the same frame dimensions for the network, its row handle and routing obstacles', () => {
@@ -137,21 +131,20 @@ describe('canvas projection', () => {
     expect(otherLink?.data?.obstacles).toContainEqual(frame);
   });
 
-  it('retains unchanged entries and replaces geometry that follows a morph', () => {
+  it('retains unchanged entries and keeps device geometry at the resting squircle', () => {
     const projection = createCanvasProjection(actions);
     const input = fixtureInput();
-    const folded = projection.projectCanvas(input);
+    input.state.nodes['1'] = { ...input.state.nodes['1'], name: 'a-very-long-edge-router-hostname' };
+    const first = projection.projectCanvas(input);
     const repeated = projection.projectCanvas(input);
-    folded.nodes.forEach((node, index) => expect(repeated.nodes[index]).toBe(node));
-    folded.edges.forEach((edge, index) => expect(repeated.edges[index]).toBe(edge));
+    first.nodes.forEach((node, index) => expect(repeated.nodes[index]).toBe(node));
+    first.edges.forEach((edge, index) => expect(repeated.edges[index]).toBe(edge));
 
-    const halfway = projection.projectCanvas({ ...input, collapseCols: new Map([[1, 0.5]]) });
-    const findNode = (nodes: typeof folded.nodes, id: string) => nodes.find(node => node.id === id);
-    const findEdge = (edges: typeof folded.edges, id: string) => edges.find(edge => edge.id === id);
-    expect(findNode(halfway.nodes, 'node1')?.data.collapse).toBe(0.5);
-    expect(findNode(halfway.nodes, 'node1')).not.toBe(findNode(folded.nodes, 'node1'));
-    expect(findNode(halfway.nodes, 'node2')).toBe(findNode(folded.nodes, 'node2'));
-    expect(findEdge(halfway.edges, 'pair:net8')).toBe(findEdge(folded.edges, 'pair:net8'));
-    expect(findEdge(halfway.edges, 'link:orphan')).not.toBe(findEdge(folded.edges, 'link:orphan'));
+    // #831: the details card width is presentation only.
+    const device = first.nodes.find(node => node.id === 'node1');
+    expect(device?.style).toBe('width: 72px;');
+    expect(Number(device?.data.cardWidth)).toBeGreaterThan(72);
+    const geometry = { state: input.state, requestedFrameId: null, activeFrameBox: null };
+    expect(projection.nodeBox(geometry, 1)).toMatchObject({ w: 72, h: 72 });
   });
 });

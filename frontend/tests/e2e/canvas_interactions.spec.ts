@@ -82,7 +82,7 @@ test('ports reveal on hover and while a connection is being dragged', async ({ p
   await expect(label).toHaveText('eth0');
   await network.getByTestId('network-node').hover();
   await expect(networkPort).toHaveCSS('opacity', '1');
-  await first.getByTestId('node-icon-container').hover();
+  await first.getByTestId('custom-node-card').hover();
   await expect(source).toHaveCSS('opacity', '1');
   await expect(target).toHaveCSS('opacity', '0');
   await expect(label).toBeVisible();
@@ -101,10 +101,10 @@ test('focus is explicit, preserves neighbors, and can be exited', async ({ page 
   const first = page.locator('.svelte-flow__node[data-id="node1"]');
   const neighbor = page.locator('.svelte-flow__node[data-id="node2"]');
   const unrelated = page.locator('.svelte-flow__node[data-id="node3"]');
-  await first.getByTestId('node-icon-container').click();
+  await first.getByTestId('custom-node-card').click();
   await expect(page.getByTestId('exit-focus')).toHaveCount(0);
   await expect(unrelated).not.toHaveClass(/nv-focus-dimmed/);
-  await first.getByTestId('node-icon-container').click({ button: 'right' });
+  await first.getByTestId('custom-node-card').click({ button: 'right' });
   await page.getByTestId('node-menu-focus').click();
   await expect(page.getByTestId('exit-focus')).toBeVisible();
   await expect(first).not.toHaveClass(/nv-focus-dimmed/);
@@ -137,7 +137,7 @@ test('the in-card start control uses lifecycle handling and blocks duplicate req
 test('node context menu opens its information panel', async ({ page }) => {
   await openLab(page);
   const first = page.locator('.svelte-flow__node[data-id="node1"]');
-  await first.getByTestId('node-icon-container').click({ button: 'right' });
+  await first.getByTestId('custom-node-card').click({ button: 'right' });
   await page.getByTestId('node-menu-info').click();
   await expect(page.getByTestId('info-panel')).toContainText('Node 1');
 });

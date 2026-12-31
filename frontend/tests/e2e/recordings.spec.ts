@@ -84,7 +84,7 @@ test('lab toolbar filters recordings and a stopped topology node opens its own h
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
 
-  await page.locator('.svelte-flow__node[data-id="node3"]').getByTestId('node-icon-container').click({ button: 'right' });
+  await page.locator('.svelte-flow__node[data-id="node3"]').getByTestId('custom-node-card').click({ button: 'right' });
   const filtered = page.waitForRequest((request) => request.url().endsWith(`${recordingApi}?node_id=3`));
   await page.getByTestId('node-menu-recordings').click();
   await filtered;

@@ -8,6 +8,13 @@ import { placeInterfaces, separatePortPositions, type NodeBox } from './portLayo
 
 export const NETWORK_CARD_HEIGHT = 50;
 
+/**
+ * Side of a device node's resting squircle: its whole canvas footprint. Hover
+ * details are layered on top and never enter geometry (#831).
+ */
+export const NODE_SQUIRCLE_SIZE = 72;
+
+/** Width of a device node's hover details card. */
 export function nodeCardWidth(node: NodeData): number {
   const savedWidth = node.width ? Number.parseInt(node.width, 10) : 0;
   const hostnameWidth = Math.min(Math.max(node.name.length * 5.5 + 44, 152), 220);

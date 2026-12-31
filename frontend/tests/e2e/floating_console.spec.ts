@@ -70,7 +70,7 @@ async function openFloatingConsole(page: Page, secondNode = false) {
 }
 
 async function clickNodeConsole(page: Page, nodeId: number, mode: 'primary' | 'second' = 'primary') {
-  const icon = page.locator(`.svelte-flow__node[data-id="node${nodeId}"]`).getByTestId('node-icon-container');
+  const icon = page.locator(`.svelte-flow__node[data-id="node${nodeId}"]`).getByTestId('custom-node-card');
   await expect(icon).toBeVisible();
   await icon.evaluate((element) => {
     const rect = element.getBoundingClientRect();

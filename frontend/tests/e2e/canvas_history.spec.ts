@@ -216,7 +216,7 @@ async function dragCard(page: Page, wrapper: Locator, handle: Locator) {
 
 async function moveNode(page: Page) {
   const target = node(page);
-  await dragCard(page, target, target.getByTestId('node-icon-container'));
+  await dragCard(page, target, target.getByTestId('custom-node-card'));
   await expect(undo(page)).toHaveAccessibleName('Undo move node');
   await expect(undo(page)).toBeEnabled();
 }
@@ -233,7 +233,7 @@ async function renderedPosition(target: Locator): Promise<Position> {
 }
 
 async function openRenameDialog(page: Page) {
-  await node(page).getByTestId('node-icon-container').click({ button: 'right' });
+  await node(page).getByTestId('custom-node-card').click({ button: 'right' });
   await page.getByRole('button', { name: 'Edit Node', exact: true }).click();
   return page.getByRole('dialog', { name: 'Edit node' });
 }
@@ -244,7 +244,7 @@ test('undoes a confirmed drag from the pane menu and redoes it from the canvas k
   await expect(redo(page)).toBeDisabled();
   lab.holdNextLayout('snapshot');
   try {
-    await dragCard(page, node(page), node(page).getByTestId('node-icon-container'));
+    await dragCard(page, node(page), node(page).getByTestId('custom-node-card'));
     await expect(node(page, 2).getByTestId('node-lifecycle-button')).toHaveAccessibleName('Stop Core router');
     await expect(undo(page)).toBeDisabled();
   } finally {
@@ -286,8 +286,8 @@ test('undoes and redoes one selected-group keyboard move without clearing the se
   })));
   const after = before.map(position => ({ ...position, left: position.left + 20 }));
 
-  await targets[0].getByTestId('node-icon-container').click();
-  await targets[1].getByTestId('node-icon-container').click({ modifiers: ['ControlOrMeta'] });
+  await targets[0].getByTestId('custom-node-card').click();
+  await targets[1].getByTestId('custom-node-card').click({ modifiers: ['ControlOrMeta'] });
   for (const target of targets) await expect(target).toHaveClass(/\bselected\b/);
   await canvas(page).focus();
   await page.keyboard.press('ArrowRight');
@@ -325,7 +325,7 @@ test('undoes only the latest of two separate drags saved in one layout write', a
   const lab = await openLab(page);
   const targets = [node(page, 1), node(page, 2)];
   const secondStart = await renderedPosition(targets[1]);
-  const handles = await Promise.all(targets.map(target => target.getByTestId('node-icon-container').boundingBox()));
+  const handles = await Promise.all(targets.map(target => target.getByTestId('custom-node-card').boundingBox()));
 
   // Run two pointer gestures without locator retries in between, so both
   // drops reach the layout debouncer's same quiescence window.
@@ -375,7 +375,7 @@ test('keeps a newer drag visible when an in-flight undo of that node completes',
     expect(lab.nodes['1']).toMatchObject(startingPosition);
     await expectPosition(target, firstMove);
 
-    await dragCard(page, target, target.getByTestId('node-icon-container'));
+    await dragCard(page, target, target.getByTestId('custom-node-card'));
     latest = await renderedPosition(target);
     expect(latest).not.toEqual(firstMove);
     expect(latest).not.toEqual(startingPosition);
@@ -407,7 +407,7 @@ test('refuses a queued rename after the same path is replaced by a different lab
   const target = node(page);
   const replacement = { left: 345, top: 227 };
   try {
-    await dragCard(page, target, target.getByTestId('node-icon-container'));
+    await dragCard(page, target, target.getByTestId('custom-node-card'));
     await expect.poll(() => lab.writes.length).toBe(2);
     const dialog = await openRenameDialog(page);
     await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill('Old lab rename');

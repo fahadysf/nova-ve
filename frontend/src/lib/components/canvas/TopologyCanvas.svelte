@@ -19,12 +19,11 @@
   import '@xyflow/svelte/dist/style.css';
   import { apiGetBlob, apiRequest, ApiError } from '$lib/api';
   import {
-    createCanvasProjection,
+    applyHoverFocus, createCanvasProjection,
     projectNodeIcons,
     type CanvasGeometryInput,
     type CanvasProjectionActions,
   } from '$lib/services/canvasProjection';
-  import { collapseCols, foldNodes, forgetCollapse, isMorphing } from '$lib/stores/nodeCollapse';
   import { appearance, type SavedTheme } from '$lib/stores/appearance';
   import CanvasToolbar, {
     type CanvasAddMenuStep, type CanvasToolbarActions,
@@ -857,7 +856,10 @@
 
   let focusedId: string | null = null;
   let focusLabId = labId;
-  const hoverFocus = createCanvasHoverFocus(publishFlowState);
+  // #831: hover only re-classes the projected nodes; geometry is not rebuilt.
+  const hoverFocus = createCanvasHoverFocus(() => {
+    nodesStore.update((nodes) => applyHoverFocus(nodes, get(edgesStore), hoverFocus.id));
+  });
   $: if (focusLabId !== labId) {
     focusLabId = labId;
     focusedId = null;
@@ -895,7 +897,7 @@
   const canvasProjection = createCanvasProjection(projectionActions);
 
   function projectionGeometry(): CanvasGeometryInput {
-    return { state: $labState, collapseCols: $collapseCols, requestedFrameId, activeFrameBox };
+    return { state: $labState, requestedFrameId, activeFrameBox };
   }
 
   function reconciliationSnapshot() {
@@ -1055,47 +1057,6 @@
     const current = $labState.nodes[String(nodeId)];
     if (!current || !isEligibleForLabAction(current, action)) return;
     void handleNodeAction(action, `node${nodeId}`);
-  }
-
-  $: {
-    // #799: collapse morphs emit once per frame — re-project so node boxes,
-    // port placement and edge obstacles track the animation.
-    void $collapseCols;
-    publishFlowState();
-  }
-
-  // #799: the collapse store is module-scoped but node ids are per-lab small
-  // integers — resync it whenever the lab's node set (or the lab itself)
-  // changes, so a card left expanded in one lab never leaks into the next
-  // and deleted nodes stop holding state.
-  let collapseResyncKey = '';
-  $: {
-    const ids = Object.values($labState.nodes)
-      .map((node) => node.id)
-      .sort((a, b) => a - b);
-    const labKey = String($labState.labId ?? '');
-    const key = `${labKey}:${ids.join(',')}`;
-    if (key !== collapseResyncKey) {
-      const sep = collapseResyncKey.indexOf(':');
-      const previousLab = sep >= 0 ? collapseResyncKey.slice(0, sep) : null;
-      const previousIds = sep >= 0
-        ? collapseResyncKey
-            .slice(sep + 1)
-            .split(',')
-            .filter(Boolean)
-            .map(Number)
-        : [];
-      collapseResyncKey = key;
-      const next = new Set(ids);
-      const added = ids.filter((id) => !previousIds.includes(id));
-      const removed = previousIds.filter((id) => !next.has(id));
-      // A different lab (or the initial bind) rests every card — ids repeat
-      // across labs, so only the lab part changing is signal enough. Within
-      // one lab, new nodes fold in and deleted ones are forgotten.
-      if (previousLab === null || previousLab !== labKey) foldNodes(ids);
-      else if (added.length) foldNodes(added);
-      for (const id of removed) forgetCollapse(id);
-    }
   }
 
   function closeMenu() {
@@ -2666,7 +2627,6 @@
   data-testid="topology-canvas"
   class="canvas-keyboard-surface relative h-full w-full flex-1 focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[color:var(--accent-ring)]"
   class:zen-mode={zenMode}
-  class:canvas-morphing={$isMorphing}
   on:keydown={handleCanvasKeyDown}
   on:copy={handleCanvasCopy}
   on:paste={handleCanvasPaste}
@@ -3053,10 +3013,6 @@
   }
 
 
-  .canvas-morphing :global(.port-pinned-label) {
-    backdrop-filter: none;
-  }
-
   .zen-mode :global([data-port-node-id]),
   .zen-mode :global([data-network-port-id]) {
     pointer-events: none;
@@ -3084,7 +3040,8 @@
     }
   }
 
-  :global(.svelte-flow__node.nv-focus-pulse) :global(.nb-card) {
+  :global(.svelte-flow__node.nv-focus-pulse) :global(.nb-card),
+  :global(.svelte-flow__node.nv-focus-pulse) :global(.nb-details) {
     animation: nv-focus-pulse 2s ease-in-out infinite;
   }
 
@@ -3094,6 +3051,8 @@
     transition: opacity 150ms;
   }
 
+  /* #831: an open details card is opaque even on a dimmed node. */
+  :global(.svelte-flow__node.nv-focus-dimmed:has(.nb-details.open)),
   :global(.svelte-flow__node.nv-focus-dimmed:has(.nb-card[data-node-locate-pulse])) {
     opacity: 1;
   }

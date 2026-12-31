@@ -125,7 +125,7 @@ async function openLab(page: Page, options: FixtureOptions = {}) {
 
 async function selectNodes(page: Page, ids: number[]) {
   for (const [index, id] of ids.entries()) {
-    await node(page, id).getByTestId('node-icon-container').click(
+    await node(page, id).getByTestId('custom-node-card').click(
       index ? { modifiers: ['ControlOrMeta'] } : undefined
     );
   }

@@ -37,8 +37,6 @@
   // glance (US-214: pinned labels on connected ports).
   export let connected = false;
   export let newConnectionSlot = false;
-  /** #799 morph progress: 0 = expanded card, 1 = idle icon squircle. */
-  export let collapse = 1;
 
   const dispatch = createEventDispatcher<{
     'port:mousedown': { event: MouseEvent; nodeId: number; interfaceIndex: number; port: PortPosition };
@@ -107,10 +105,10 @@
   })();
 
   $: labelVertical = position.side === 'top' || position.side === 'bottom';
-  // #799: while folded, the idle-name band hugs the card's lower edge — a
-  // bottom pill would land inside it, so it slides down its own link line
-  // past the band (200ms transition) and its markers ride along beside it.
-  $: pillRelocated = collapse > 0.5 && position.side === 'bottom';
+  // #799: the resting name band hugs the node's lower edge — a bottom pill
+  // would land inside it, so it sits further down its own link line and its
+  // markers ride along beside it.
+  $: pillRelocated = position.side === 'bottom';
   $: pinnedLabelStyle = (() => {
     // North/south ports get a vertical pill (text reads top→bottom), east/
     // west ports a horizontal one (#254) — the pill hugs the link tangent.
@@ -176,11 +174,10 @@
 
   // Edge endpoints anchor at Svelte Flow's MEASURED handle center; re-measure
   // whenever the port moves so paths track relocations exactly (#258).
-  // #801: gate on the port's VALUES, not the prop's identity — the per-frame
-  // morph projection hands every port a fresh object each frame, and the
+  // #801: gate on the port's VALUES, not the prop's identity — a re-projection
+  // hands every port a fresh object each frame, and the
   // identity chase made every port of every node re-measure its handles per
-  // frame (forced layout). Morph movement of the whole card is covered by
-  // CustomNode's own per-frame re-mark of the morphing node.
+  // frame (forced layout).
   let internalsPositionKey = '';
   $: if (insideFlow && updateNodeInternals && flowNodeId) {
     const key = `${position.side}:${position.offset}`;
@@ -557,17 +554,5 @@
     box-shadow:
       0 0 0 2px rgb(var(--emerald-300-rgb) / 0.6),
       0 0 8px rgba(110, 231, 183, 0.55);
-  }
-  /* #799: bottom pills slide past the idle-name band while folded — glide
-     the relocation (and the markers riding beside the pill) instead of
-     snapping. */
-  .port-indicator,
-  :global(.port-pinned-label),
-  :global(.port-mismatch-dot) {
-    transition:
-      top 200ms ease-out,
-      bottom 200ms ease-out,
-      left 200ms ease-out,
-      right 200ms ease-out;
   }
 </style>

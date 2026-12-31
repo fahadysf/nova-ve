@@ -21,7 +21,6 @@ vi.mock('@xyflow/svelte', async () => {
 import CustomNode from '$lib/components/canvas/CustomNode.svelte';
 import { dragLinkStore } from '$lib/stores/dragLink';
 import { nodeIconSources } from '$lib/services/nodeIcons';
-import { collapseCol, flushCollapse } from '$lib/stores/nodeCollapse';
 
 afterEach(() => {
   dragLinkStore.cancel();
@@ -54,10 +53,8 @@ describe('CustomNode', () => {
     const overrideImage = icon.querySelector('img')!;
     expect(overrideImage).toHaveAttribute('src', '/api/list/icons/custom%20node.png');
     await fireEvent.load(overrideImage);
-    // #799: the glyph is sized by the morph (--nv-glyph), not fixed utilities.
     expect(overrideImage).toHaveClass('object-contain');
     expect(overrideImage).not.toHaveClass('hidden');
-    expect(icon.style.getPropertyValue('--nv-glyph')).not.toBe('');
 
     await fireEvent.error(overrideImage);
     const templateImage = icon.querySelector('img')!;
@@ -604,36 +601,111 @@ describe('CustomNode host badge (#436)', () => {
   });
 });
 
-describe('CustomNode collapse interaction guards (#799)', () => {
-  it('refolds an expanded card once a link drag ends with the pointer elsewhere', async () => {
-    render(CustomNode, { props: { data: { label: 'r1', nodeId: 301, collapse: 0 } } });
-    await tick();
-    // The drag ended (store idle) and no mouseleave ever fired on the source
-    // card — the drag-end guard must fold it anyway.
-    flushCollapse();
-    expect(collapseCol(301)).toBe(1);
+describe('CustomNode hover details (#831)', () => {
+  const data = {
+    label: 'edge', nodeId: 1, status: 2, cardWidth: 200, onLifecycleAction: vi.fn(),
+    newConnectionPortPosition: { side: 'top', offset: 0.5 } as const,
+    connectedInterfaceIndexes: [0],
+    interfaces: [{ index: 0, name: 'eth0' }, { index: 1, name: 'eth1' }],
+  };
+  function setup(extra: Record<string, unknown> = {}) {
+    const view = render(CustomNode, { props: { data: { ...data, ...extra } } });
+    const card = screen.getByTestId('custom-node-card');
+    const details = screen.getByTestId('node-details');
+    const connected = view.container.querySelector<HTMLElement>('[data-port-new-connection="false"]')!;
+    const slot = view.container.querySelector<HTMLElement>('[data-port-new-connection="true"]')!;
+    return { card, details, connected, slot, isOpen: () => details.classList.contains('open') };
+  }
+
+  it('layers a card of the product width over an unchanged squircle', async () => {
+    const { card, details, slot, isOpen } = setup();
+    expect(details.style.getPropertyValue('--nb-card-width')).toBe('200px');
+    expect(isOpen()).toBe(false);
+    const resting = slot.getAttribute('style');
+
+    await fireEvent.mouseOver(screen.getByTestId('node-icon-container'));
+    expect(isOpen()).toBe(true);
+    // Only the copy's ring paints while open; the squircle keeps its box.
+    expect(screen.getByTestId('node-icon-container')).toHaveClass('covered');
+    // Nothing on the squircle moves; the open slot is layered above the card.
+    expect(card.getAttribute('style')).toBeNull();
+    expect(slot.getAttribute('style')).toBe(resting);
+    expect(slot.parentElement).toHaveClass('z-[31]');
+    expect(slot.parentElement!.getAttribute('style')).toBeNull();
+    expect(screen.getAllByTestId('port-new-connection-handle')).toHaveLength(1);
+
+    await fireEvent.mouseLeave(card);
+    expect(isOpen()).toBe(false);
+    expect(screen.getByTestId('node-icon-container')).not.toHaveClass('covered');
+    expect(slot.getAttribute('style')).toBe(resting);
   });
 
-  it('keeps a hovered card unfolded when the drag ends over it', async () => {
-    render(CustomNode, { props: { data: { label: 'r2', nodeId: 302, collapse: 0 } } });
-    const card = screen.getByTestId('custom-node-card');
-    await fireEvent.mouseEnter(card);
-    dragLinkStore.start({ source: { kind: 'node-slot', nodeId: 302, port: { side: 'right', offset: 0.5 } } });
+  it('does not open from a port, and keeps a focused port uncovered', async () => {
+    const { connected, slot, isOpen } = setup();
+    await fireEvent.mouseOver(connected);
+    await fireEvent.mouseOver(slot);
+    await fireEvent.focusIn(connected);
+    expect(isOpen()).toBe(false);
+
+    await fireEvent.focusIn(screen.getByTestId('node-lifecycle-button'));
+    expect(isOpen()).toBe(true);
+    await fireEvent.focusIn(slot);
+    expect(isOpen()).toBe(true);
+    await fireEvent.focusIn(connected);
+    expect(isOpen()).toBe(false);
+  });
+
+  it('covers a fixed right-edge slot and uncovers it on keyboard focus', async () => {
+    const { slot, isOpen } = setup({ newConnectionPortPosition: { side: 'right', offset: 0.5 } });
+    const resting = slot.getAttribute('style');
+    await fireEvent.focusIn(screen.getByTestId('node-lifecycle-button'));
+    expect(isOpen()).toBe(true);
+    expect(slot.parentElement).not.toHaveClass('z-[31]');
+    await fireEvent.focusIn(slot);
+    expect(isOpen()).toBe(false);
+    expect(slot.getAttribute('style')).toBe(resting);
+  });
+
+  it('stays open for a hovered card when focus leaves, and closes for the keyboard', async () => {
+    const { card, isOpen } = setup();
+    const button = screen.getByTestId('node-lifecycle-button');
+    await fireEvent.focusIn(button);
+    await fireEvent.focusOut(button);
+    expect(isOpen()).toBe(false);
+
+    await fireEvent.mouseOver(card);
+    await fireEvent.focusOut(button);
+    expect(isOpen()).toBe(true);
+  });
+
+  it('survives a port press and gets out of the way once the wire moves', async () => {
+    const { card, isOpen } = setup();
+    await fireEvent.mouseOver(card);
+    dragLinkStore.start({ source: { kind: 'node-slot', nodeId: 1, port: { side: 'right', offset: 0.5 } } });
+    await fireEvent.mouseLeave(card);
+    expect(isOpen()).toBe(true);
+    dragLinkStore.move({ pointer: { x: 40, y: 40 } });
     await tick();
+    expect(isOpen()).toBe(false);
+    await fireEvent.mouseOver(card);
+    expect(isOpen()).toBe(false);
+  });
+
+  it.each([true, false])('returns after a drag only when the pointer is still there (%s)', async (stillThere) => {
+    const { card, isOpen } = setup();
+    await fireEvent.mouseOver(card);
+    dragLinkStore.start({ source: { kind: 'node-slot', nodeId: 1, port: { side: 'right', offset: 0.5 } } });
+    dragLinkStore.move({ pointer: { x: 40, y: 40 } });
+    await tick();
+    if (!stillThere) await fireEvent.mouseLeave(card);
     dragLinkStore.cancel();
     await tick();
-    flushCollapse();
-    expect(collapseCol(302)).toBe(0);
+    expect(isOpen()).toBe(stillThere);
   });
 
-  it('unfolds from keyboard focus and refolds when focus leaves', async () => {
-    render(CustomNode, { props: { data: { label: 'r3', nodeId: 303, collapse: 1 } } });
-    const card = screen.getByTestId('custom-node-card');
-    await fireEvent.focusIn(card);
-    flushCollapse();
-    expect(collapseCol(303)).toBe(0);
-    await fireEvent.focusOut(card);
-    flushCollapse();
-    expect(collapseCol(303)).toBe(1);
+  it('does not open during a lifecycle transition', async () => {
+    const { card, isOpen } = setup({ transientStatus: 'starting' });
+    await fireEvent.mouseOver(card);
+    expect(isOpen()).toBe(false);
   });
 });

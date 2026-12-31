@@ -3,22 +3,15 @@
 
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
-  import { Handle, Position, useUpdateNodeInternals } from '@xyflow/svelte';
+  import { Handle, Position } from '@xyflow/svelte';
   import { Info, Play, Server, Square } from 'lucide-svelte';
   import { consoleIconFor, consoleLabelFor } from '$lib/services/consoleIcons';
   import PortLayer from './PortLayer.svelte';
-  import NodeGlyphIcon from '$lib/components/NodeGlyphIcon.svelte';
+  import NodeIconArt from './NodeIconArt.svelte';
   import { isNodeGlyph, packGlyph } from '$lib/services/nodeIcons';
   import type { NodeIconColors, NodeIconStyle } from '$lib/icons/library';
   import { infoPanels } from '$lib/stores/infoPanels';
   import { dragLinkStore } from '$lib/stores/dragLink';
-  import {
-    COLLAPSE_REST_RADIUS,
-    COLLAPSE_SIZE,
-    ICON_TILE_SIZE,
-    glyphSize,
-    setCollapseTarget
-  } from '$lib/stores/nodeCollapse';
   import type { NodeInterface, PortPosition } from '$lib/types';
 
   type NodeConnectionPointRef = {
@@ -62,9 +55,7 @@
     newConnectionPortPosition?: PortPosition | null;
     highlightedInterfaceIndex?: number | null;
     highlightedNewConnection?: boolean;
-    /** #799 morph progress: 0 = expanded card, 1 = idle icon squircle. */
-    collapse?: number;
-    /** Expanded card width the canvas geometry uses (nodeCardWidth). */
+    /** Width of the hover details card (nodeCardWidth). */
     cardWidth?: number;
   };
 
@@ -120,16 +111,6 @@
   // #431: the glyph may be a library icon; absent → the classic type glyph.
   $: fallbackGlyph = isNodeGlyph(data.fallbackGlyph) ? data.fallbackGlyph : packGlyph('default', data.type);
 
-  let failedIconSources = new Set<string>();
-  let loadedIconSource: string | undefined;
-  $: iconSource = data.iconSources?.find((source) => !failedIconSources.has(source));
-
-  function onIconError(event: Event) {
-    const image = event.currentTarget as HTMLImageElement;
-    const source = image.getAttribute('src');
-    if (source) failedIconSources = new Set([...failedIconSources, source]);
-  }
-
   $: running = data.status === 2;
   $: transitioning = data.transientStatus === 'starting' || data.transientStatus === 'stopping';
   $: canOpenConsole = running && !transitioning;
@@ -152,127 +133,79 @@
   $: secondConsoleLabel = secondConsoleValue ? consoleLabelFor(secondConsoleValue) : null;
   $: secondConsoleIcon = secondConsoleValue ? consoleIconFor(secondConsoleValue) : null;
 
-  // --- #799 collapsing presentation ----------------------------------------
-  // col: 0 = expanded card, 1 = idle icon squircle. The canvas publishes the
-  // per-node progress (topology tween) and this component writes the
-  // interpolated geometry onto its DOM per frame, re-marking the node so
-  // Svelte Flow re-measures the handles → edges glide with the fold.
-  $: col = typeof data.collapse === 'number' ? Math.min(Math.max(data.collapse, 0), 1) : 1;
+  // --- Hover details (#831) ------------------------------------------------
+  // The resting squircle is the node's only canvas geometry: Flow dimensions,
+  // ports and edge routing never change. Details are a separate card layered
+  // on top, so opening them is local component state and nothing else.
   $: fullWidth = typeof data.cardWidth === 'number' && data.cardWidth > 0 ? data.cardWidth : 168;
-  $: foldW = Math.round(fullWidth + (COLLAPSE_SIZE - fullWidth) * col);
-  $: foldRadius = 8 + (COLLAPSE_REST_RADIUS - 8) * col;
-  $: cellSize = ICON_TILE_SIZE + (COLLAPSE_SIZE - ICON_TILE_SIZE) * col;
-  $: glyphPx = glyphSize(cellSize);
-  $: idleOpacity = Math.min(1, col * 1.8);
-  $: reveal = Math.max(0, Math.min(1, 1 - col * 1.8));
-  $: folded = col > 0.5;
   $: linkDragging = ['port_pressed', 'dragging', 'near_target'].includes($dragLinkStore.state);
 
-  let updateNodeInternals: ((id: string | string[]) => void) | null = null;
-  try {
-    updateNodeInternals = useUpdateNodeInternals();
-  } catch {
-    // Outside a Svelte Flow tree (component tests) the store call throws.
-    updateNodeInternals = null;
-  }
-
   let cardEl: HTMLDivElement | null = null;
-  let iconWrapEl: HTMLDivElement | null = null;
-  let bodyEl: HTMLDivElement | null = null;
-  let buttonsEl: HTMLDivElement | null = null;
-  let infoEl: HTMLButtonElement | null = null;
-  let idleNameEl: HTMLDivElement | null = null;
-
+  let detailsOpen = false;
   let hoverInside = false;
 
-  function unfoldOnHover(): void {
-    hoverInside = true;
+  // A wire in motion must see the ports and nodes underneath. A press alone
+  // keeps the card, so a click does not flash it. The card comes back if the
+  // gesture ends with the pointer still on this node.
+  let closedByDrag = false;
+  $: followLinkDrag($dragLinkStore.state);
+
+  function followLinkDrag(state: string): void {
+    if (state === 'dragging' || state === 'near_target') {
+      closedByDrag ||= detailsOpen;
+      detailsOpen = false;
+    } else if (closedByDrag && (state === 'idle' || state === 'confirming')) {
+      closedByDrag = false;
+      if (hoverInside) openDetails();
+    }
+  }
+
+  function openDetails(): void {
     if (transitioning) return;
     if ($dragLinkStore.state !== 'idle' && $dragLinkStore.state !== 'confirming') return;
-    if (typeof nodeId === 'number' && nodeId > 0) setCollapseTarget(nodeId, 0, 320);
+    detailsOpen = true;
   }
 
-  function foldOnLeave(): void {
+  // Reaching for a port must not cover it, so ports never open the card.
+  function handleMouseOver(event: MouseEvent): void {
+    hoverInside = true;
+    if ((event.target as Element).closest('[data-port-node-id]')) return;
+    openDetails();
+  }
+
+  function handleMouseLeave(): void {
     hoverInside = false;
-    if ($dragLinkStore.state === 'port_pressed' || $dragLinkStore.state === 'dragging' || $dragLinkStore.state === 'near_target') {
-      return;
+    if ($dragLinkStore.state === 'port_pressed') return;
+    detailsOpen = false;
+  }
+
+  // Keyboard path: tabbing into a control opens the card; a focused port stays
+  // uncovered. A right-edge slot is also under the open details card.
+  function handleFocusIn(event: FocusEvent): void {
+    const port = (event.target as Element).closest('[data-port-node-id]');
+    if (!port) openDetails();
+    else if (port.getAttribute('data-port-new-connection') !== 'true' || port.getAttribute('data-port-side') === 'right') {
+      detailsOpen = false;
     }
-    if (typeof nodeId === 'number' && nodeId > 0) setCollapseTarget(nodeId, 1, 280);
   }
 
-  // #799 keyboard path: mouseenter/leave never fire from keyboard focus, and
-  // the folded card hides its controls — tabbing into the card must unfold it
-  // (focusin bubbles from the inner buttons) and leaving it must re-fold.
-  function unfoldOnFocusIn(): void {
-    unfoldOnHover();
-  }
-
-  function foldOnFocusOut(event: FocusEvent): void {
+  function handleFocusOut(event: FocusEvent): void {
     if (cardEl && event.relatedTarget instanceof Node && cardEl.contains(event.relatedTarget)) return;
-    foldOnLeave();
-  }
-
-  // #799: foldOnLeave stays out of the way during a link drag, so when the
-  // drag ends (confirm modal or cancel) the source card would stay expanded
-  // — fold it here unless the pointer is genuinely back over the card.
-  $: if ($dragLinkStore.state === 'idle' || $dragLinkStore.state === 'confirming') {
-    if (!hoverInside && col < 0.5 && typeof nodeId === 'number' && nodeId > 0) {
-      setCollapseTarget(nodeId, 1, 280);
-    }
-  }
-
-  // Per-frame morph application: interpolated geometry + reveal opacities,
-  // then re-mark the node so Flow re-measures handles and edges glide.
-  // The gate tracks every input that changes the output — a rename changes
-  // fullWidth at constant col, and that must still reapply (and re-measure).
-  let appliedCol = -1;
-  let appliedFullWidth = -1;
-  $: if (cardEl && (Math.abs(col - appliedCol) > 0.0001 || fullWidth !== appliedFullWidth)) {
-    appliedCol = col;
-    appliedFullWidth = fullWidth;
-    cardEl.style.width = `${foldW}px`;
-    cardEl.style.height = `${COLLAPSE_SIZE}px`;
-    cardEl.style.borderRadius = `${foldRadius.toFixed(2)}px`;
-    cardEl.classList.toggle('is-folded', folded);
-    if (iconWrapEl) {
-      const inset = (14 * (1 - col)).toFixed(2);
-      iconWrapEl.style.left = `${inset}px`;
-      iconWrapEl.style.top = `${inset}px`;
-      iconWrapEl.style.width = `${cellSize.toFixed(2)}px`;
-      iconWrapEl.style.height = `${cellSize.toFixed(2)}px`;
-      iconWrapEl.style.borderRadius = `${foldRadius.toFixed(2)}px`;
-      iconWrapEl.style.setProperty('--nv-glyph', `${glyphPx.toFixed(2)}px`);
-    }
-    if (bodyEl) {
-      bodyEl.style.opacity = reveal.toFixed(2);
-      bodyEl.style.pointerEvents = reveal > 0.5 ? '' : 'none';
-    }
-    if (buttonsEl) {
-      buttonsEl.style.opacity = reveal.toFixed(2);
-      buttonsEl.style.pointerEvents = reveal > 0.5 ? '' : 'none';
-    }
-    if (infoEl) {
-      infoEl.style.opacity = reveal.toFixed(2);
-      infoEl.style.pointerEvents = reveal > 0.5 ? '' : 'none';
-    }
-    if (idleNameEl) idleNameEl.style.opacity = idleOpacity.toFixed(2);
-    updateNodeInternals?.(`node${nodeId}`);
+    if (!hoverInside) detailsOpen = false;
   }
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions, a11y_mouse_events_have_key_events -->
 <div
   bind:this={cardEl}
-  class="nb-card group relative rounded-lg border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] pt-2 pb-2 pr-3.5 transition-colors hover:border-[var(--card-canvas-border-hover)] hover:bg-[var(--card-canvas-bg-hover)]"
-  class:is-folded={folded}
-  style="height: {COLLAPSE_SIZE}px"
+  class="nb-card group relative border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] transition-colors hover:border-[var(--card-canvas-border-hover)] hover:bg-[var(--card-canvas-bg-hover)]"
   data-testid="custom-node-card"
   data-link-dragging={linkDragging}
   on:dblclick={handleCardDblClick}
-  on:mouseenter={unfoldOnHover}
-  on:mouseleave={foldOnLeave}
-  on:focusin={unfoldOnFocusIn}
-  on:focusout={foldOnFocusOut}
+  on:mouseover={handleMouseOver}
+  on:mouseleave={handleMouseLeave}
+  on:focusin={handleFocusIn}
+  on:focusout={handleFocusOut}
 >
   <Handle
     type="source"
@@ -287,71 +220,23 @@
     class="!h-1 !w-1 !border-0 !bg-transparent !opacity-0 !pointer-events-none"
   />
 
-  <!-- Icon cell: absolute so the morph can grow it into the resting
-       squircle; the glyph scales in proportion with the cell. -->
   <div
-    bind:this={iconWrapEl}
     data-testid="node-icon-container"
-    class={`nb-icon-wrap absolute flex items-center justify-center overflow-hidden bg-[var(--card-canvas-icon-bg)] text-[var(--card-canvas-sub-fg)] transition-colors group-hover:bg-[var(--card-canvas-icon-bg-hover)] group-hover:text-[var(--card-canvas-name-fg)] ${iconStateRing}`}
+    class:covered={detailsOpen}
+    class={`nb-icon-wrap nb-rest-icon bg-[var(--card-canvas-icon-bg)] text-[var(--card-canvas-sub-fg)] transition-colors group-hover:bg-[var(--card-canvas-icon-bg-hover)] group-hover:text-[var(--card-canvas-name-fg)] ${iconStateRing}`}
   >
-    {#if iconSource}
-      {#key iconSource}
-        <img
-          src={iconSource}
-          alt=""
-          draggable="false"
-          class="select-none object-contain"
-          class:hidden={loadedIconSource !== iconSource}
-          on:load={() => (loadedIconSource = iconSource)}
-          on:error={onIconError}
-        />
-      {/key}
-    {/if}
-    {#if !iconSource || loadedIconSource !== iconSource}
-      <NodeGlyphIcon
-        glyph={fallbackGlyph}
-        class="shrink-0"
-        libraryClass="shrink-0"
-        iconStyle={data.iconStyle}
-        iconColors={data.iconColors}
-      />
-    {/if}
-  </div>
-
-  <!-- In-card title block: hidden while folded (the idle name under the
-       squircle takes over). No status dot — the icon ring is the signal. -->
-  <div bind:this={bodyEl} class="nb-body ml-[68px] min-h-[56px] overflow-hidden rounded-lg">
-    <div class="flex min-w-0 flex-col justify-end pt-1.5 pb-[6px] min-h-[56px] leading-tight">
-      <div class="flex items-center" title={data.label}>
-        <span class="truncate text-[13px] font-normal text-[var(--card-canvas-name-fg)]">
-          {data.label}
-        </span>
-      </div>
-      <div class="mt-0.5 overflow-hidden whitespace-nowrap text-[11px] font-normal text-[var(--card-canvas-sub-fg)]">
-        {interfaces.length} NIC{interfaces.length === 1 ? '' : 's'} · {data.console ?? 'telnet'}
-        {#if data.hostLabel}
-          <!-- #436 — opt-in host badge: which compute host runs this device.
-               Text label (not color-only) so it stays readable in every
-               theme and for color-blind users; tooltip carries the full
-               "Compute host" wording. -->
-          <span
-            class="ml-1 inline-flex max-w-[5.5rem] items-center gap-1 truncate rounded border border-[var(--card-canvas-border)] px-1 align-middle text-[10px] text-sky-300"
-            title={`Compute host: ${data.hostLabel}`}
-            data-testid="node-host-badge"
-          >
-            <Server class="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-            <span class="truncate">{data.hostLabel}</span>
-          </span>
-        {/if}
-      </div>
-    </div>
+    <NodeIconArt
+      sources={data.iconSources}
+      glyph={fallbackGlyph}
+      iconStyle={data.iconStyle}
+      iconColors={data.iconColors}
+    />
   </div>
 
   <PortLayer
     {nodeId}
     nodeName={data.label}
     {interfaces}
-    collapse={col}
     connectedInterfaceIndexes={data.connectedInterfaceIndexes ?? []}
     reservedMgmtInterfaceIndex={data.reservedMgmtInterfaceIndex ?? null}
     portPositionsByInterfaceIndex={data.portPositionsByInterfaceIndex ?? {}}
@@ -365,94 +250,144 @@
     on:port:mouseleave={(e) => dispatch('port:mouseleave', e.detail)}
   />
 
-  <!-- Idle-state name: sits just under the squircle with no border; its
-       background is the canvas color — invisible, but opaque so links
-       passing underneath are masked (z-order above the port markers). -->
-  <div bind:this={idleNameEl} class="nv-idle-name" aria-hidden="true">{data.label}</div>
+  <!-- Resting name: just under the squircle, on a canvas-colored band that
+       masks links passing underneath. -->
+  <div class="nv-idle-name" aria-hidden="true">{data.label}</div>
 
-  {#if canOpenConsole || data.onLifecycleAction}
-    <div bind:this={buttonsEl} class="absolute right-1 top-1 flex items-center gap-1">
-      {#if canOpenConsole}
-        <div class="node-console-shortcuts flex items-center gap-1 transition-opacity duration-75">
-          <button
-            type="button"
-            class="nodrag inline-flex h-[17px] w-[17px] items-center justify-center rounded border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] text-[var(--card-canvas-sub-fg)] transition-colors hover:border-[var(--card-canvas-border-hover)] hover:text-[var(--card-canvas-name-fg)]"
-            aria-label={`Open primary ${primaryConsoleLabel} console for ${data.label}`}
-            title={`Open primary ${primaryConsoleLabel} console`}
-            data-testid="node-console-primary-button"
-            on:click={(event) => openConsoleShortcut(event, 'primary')}
-            on:pointerdown|stopPropagation
-            on:mousedown|stopPropagation
-            on:mouseup|stopPropagation
-            on:dblclick|stopPropagation
-          >
-            <svelte:component this={primaryConsoleIcon} class="h-2.5 w-2.5" aria-hidden="true" />
-          </button>
-          {#if secondConsoleLabel && secondConsoleIcon}
+  <!-- Details card: opaque, over the squircle. It stays focusable while closed
+       so the keyboard can open it, and takes no pointer events. -->
+  <div
+    class="nb-details border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] group-hover:border-[var(--card-canvas-border-hover)] group-hover:bg-[var(--card-canvas-bg-hover)]"
+    class:open={detailsOpen}
+    style="--nb-card-width: {fullWidth}px"
+    data-testid="node-details"
+  >
+    <div
+      data-testid="node-details-icon"
+      aria-hidden="true"
+      class={`nb-icon-wrap nb-tile-copy bg-[var(--card-canvas-icon-bg)] text-[var(--card-canvas-sub-fg)] group-hover:bg-[var(--card-canvas-icon-bg-hover)] group-hover:text-[var(--card-canvas-name-fg)] ${iconStateRing}`}
+    >
+      <NodeIconArt
+        sources={data.iconSources}
+        glyph={fallbackGlyph}
+        iconStyle={data.iconStyle}
+        iconColors={data.iconColors}
+      />
+    </div>
+
+    <div class="nb-body">
+      <div class="flex min-w-0 flex-col justify-end pt-1.5 pb-[6px] min-h-[56px] leading-tight">
+        <div class="flex items-center pr-[5px]" title={data.label}>
+          <span class="truncate text-[13px] font-normal text-[var(--card-canvas-name-fg)]">
+            {data.label}
+          </span>
+        </div>
+        <div class="mt-0.5 overflow-hidden whitespace-nowrap text-[11px] font-normal text-[var(--card-canvas-sub-fg)]">
+          {interfaces.length} NIC{interfaces.length === 1 ? '' : 's'} · {data.console ?? 'telnet'}
+          {#if data.hostLabel}
+            <!-- #436 — opt-in host badge: which compute host runs this device.
+                 Text label (not color-only) so it stays readable in every
+                 theme and for color-blind users; tooltip carries the full
+                 "Compute host" wording. -->
+            <span
+              class="ml-1 inline-flex max-w-[5.5rem] items-center gap-1 truncate rounded border border-[var(--card-canvas-border)] px-1 align-middle text-[10px] text-sky-300"
+              title={`Compute host: ${data.hostLabel}`}
+              data-testid="node-host-badge"
+            >
+              <Server class="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+              <span class="truncate">{data.hostLabel}</span>
+            </span>
+          {/if}
+        </div>
+      </div>
+    </div>
+
+    {#if canOpenConsole || data.onLifecycleAction}
+      <div class="nb-controls absolute right-1 top-1 flex items-center gap-1">
+        {#if canOpenConsole}
+          <div class="node-console-shortcuts flex items-center gap-1 transition-opacity duration-75">
             <button
               type="button"
               class="nodrag inline-flex h-[17px] w-[17px] items-center justify-center rounded border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] text-[var(--card-canvas-sub-fg)] transition-colors hover:border-[var(--card-canvas-border-hover)] hover:text-[var(--card-canvas-name-fg)]"
-              aria-label={`Open second ${secondConsoleLabel} console for ${data.label}`}
-              title={`Open second ${secondConsoleLabel} console`}
-              data-testid="node-console-second-button"
-              on:click={(event) => openConsoleShortcut(event, 'second')}
+              aria-label={`Open primary ${primaryConsoleLabel} console for ${data.label}`}
+              title={`Open primary ${primaryConsoleLabel} console`}
+              data-testid="node-console-primary-button"
+              on:click={(event) => openConsoleShortcut(event, 'primary')}
               on:pointerdown|stopPropagation
               on:mousedown|stopPropagation
               on:mouseup|stopPropagation
               on:dblclick|stopPropagation
             >
-              <svelte:component this={secondConsoleIcon} class="h-2.5 w-2.5" aria-hidden="true" />
+              <svelte:component this={primaryConsoleIcon} class="h-2.5 w-2.5" aria-hidden="true" />
             </button>
-          {/if}
-        </div>
-      {/if}
+            {#if secondConsoleLabel && secondConsoleIcon}
+              <button
+                type="button"
+                class="nodrag inline-flex h-[17px] w-[17px] items-center justify-center rounded border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] text-[var(--card-canvas-sub-fg)] transition-colors hover:border-[var(--card-canvas-border-hover)] hover:text-[var(--card-canvas-name-fg)]"
+                aria-label={`Open second ${secondConsoleLabel} console for ${data.label}`}
+                title={`Open second ${secondConsoleLabel} console`}
+                data-testid="node-console-second-button"
+                on:click={(event) => openConsoleShortcut(event, 'second')}
+                on:pointerdown|stopPropagation
+                on:mousedown|stopPropagation
+                on:mouseup|stopPropagation
+                on:dblclick|stopPropagation
+              >
+                <svelte:component this={secondConsoleIcon} class="h-2.5 w-2.5" aria-hidden="true" />
+              </button>
+            {/if}
+          </div>
+        {/if}
 
-      {#if data.onLifecycleAction}
-        <button
-          type="button"
-          class="node-lifecycle nodrag inline-flex h-[17px] w-[17px] items-center justify-center rounded border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] text-[var(--card-canvas-sub-fg)] transition-opacity duration-75 hover:text-[var(--card-canvas-name-fg)] disabled:cursor-wait"
-          class:node-lifecycle-pending={transitioning}
-          disabled={transitioning}
-          aria-label={`${transitioning ? (data.transientStatus === 'starting' ? 'Starting' : 'Stopping') : (running ? 'Stop' : 'Start')} ${data.label}`}
-          title={transitioning ? (data.transientStatus === 'starting' ? 'Starting' : 'Stopping') : (running ? 'Stop node' : 'Start node')}
-          data-testid="node-lifecycle-button"
-          on:click={runLifecycle}
-          on:pointerdown|stopPropagation
-          on:mousedown|stopPropagation
-          on:mouseup|stopPropagation
-          on:dblclick|stopPropagation
-        >
-          {#if transitioning}
-            <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" aria-hidden="true"></span>
-          {:else if running}
-            <Square class="h-[9px] w-[9px]" aria-hidden="true" />
-          {:else}
-            <Play class="h-[9px] w-[9px]" aria-hidden="true" />
-          {/if}
-        </button>
-      {/if}
-    </div>
-  {/if}
+        {#if data.onLifecycleAction}
+          <button
+            type="button"
+            class="node-lifecycle nodrag inline-flex h-[17px] w-[17px] items-center justify-center rounded border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] text-[var(--card-canvas-sub-fg)] transition-opacity duration-75 hover:text-[var(--card-canvas-name-fg)] disabled:cursor-wait"
+            class:node-lifecycle-pending={transitioning}
+            disabled={transitioning}
+            aria-label={`${transitioning ? (data.transientStatus === 'starting' ? 'Starting' : 'Stopping') : (running ? 'Stop' : 'Start')} ${data.label}`}
+            title={transitioning ? (data.transientStatus === 'starting' ? 'Starting' : 'Stopping') : (running ? 'Stop node' : 'Start node')}
+            data-testid="node-lifecycle-button"
+            on:click={runLifecycle}
+            on:pointerdown|stopPropagation
+            on:mousedown|stopPropagation
+            on:mouseup|stopPropagation
+            on:dblclick|stopPropagation
+          >
+            {#if transitioning}
+              <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" aria-hidden="true"></span>
+            {:else if running}
+              <Square class="h-[9px] w-[9px]" aria-hidden="true" />
+            {:else}
+              <Play class="h-[9px] w-[9px]" aria-hidden="true" />
+            {/if}
+          </button>
+        {/if}
+      </div>
+    {/if}
 
-  <button
-    bind:this={infoEl}
-    type="button"
-    class="nodrag absolute bottom-1 right-1 inline-flex h-3 w-3 items-center justify-center rounded-full border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg-hover)] text-[var(--card-canvas-sub-fg)] transition-colors hover:border-[var(--card-canvas-border-hover)] hover:text-[var(--card-canvas-name-fg)]"
-    aria-label="Open node info panel"
-    title="Open info panel"
-    data-testid="node-info-button"
-    on:click={openInfo}
-    on:pointerdown|stopPropagation
-    on:dblclick|stopPropagation
-  >
-    <Info class="h-2 w-2" />
-  </button>
+    <button
+      type="button"
+      class="nb-info nodrag absolute bottom-1 right-1 inline-flex h-3 w-3 items-center justify-center rounded-full border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg-hover)] text-[var(--card-canvas-sub-fg)] transition-colors hover:border-[var(--card-canvas-border-hover)] hover:text-[var(--card-canvas-name-fg)]"
+      aria-label="Open node info panel"
+      title="Open info panel"
+      data-testid="node-info-button"
+      on:click={openInfo}
+      on:pointerdown|stopPropagation
+      on:dblclick|stopPropagation
+    >
+      <Info class="h-2 w-2" />
+    </button>
+  </div>
 </div>
 
 <style>
-  /* Icon cell (#799): absolute so the morph can grow it into the resting
-     squircle; the glyph scales in proportion with the cell (--nv-glyph is
-     written per frame by the morph). */
+  /* The resting squircle is the node's permanent footprint (#831). */
+  .nb-card {
+    width: 72px;
+    height: 72px;
+    border-radius: 16px;
+  }
   .nb-icon-wrap {
     position: absolute;
     display: flex;
@@ -462,21 +397,103 @@
   }
   .nb-icon-wrap :global(svg),
   .nb-icon-wrap :global(img) {
-    width: var(--nv-glyph, 24px);
-    height: var(--nv-glyph, 24px);
+    width: var(--nv-glyph);
+    height: var(--nv-glyph);
     object-fit: contain;
   }
-
-  /* In-card title block: sits at the card's left margin (clearing the icon
-     cell); hidden while folded via the morph's inline reveal opacity. */
-  .nb-body {
-    margin-left: 68px; /* 14px card pad + 44px icon + 10px gap */
-    min-height: 56px;
-    overflow: hidden;
-    border-radius: 8px;
+  /* 24px glyph in the 44px tile, in proportion at the 72px rest size. */
+  .nb-rest-icon {
+    --nv-glyph: 39.27px;
+    left: 0;
+    top: 0;
+    width: 72px;
+    height: 72px;
+    border-radius: 16px;
+    transition: opacity 0s linear 240ms;
+  }
+  /* The copy takes over the moment the card opens, so only its ring shows.
+     The squircle paints again once the card has folded back. */
+  .nb-rest-icon.covered {
+    opacity: 0;
+    transition-delay: 0s;
   }
 
-  /* Idle-state name (#799): no border, canvas-colored band — invisible, but
+  /* Layered over the squircle and its ports; -1px aligns the two borders.
+     Closed, the clip is the squircle's own outline; the 2px outset leaves
+     room for the selection halo. */
+  .nb-details {
+    --nb-ease: cubic-bezier(0.22, 0.7, 0.25, 1);
+    position: absolute;
+    left: -1px;
+    top: -1px;
+    z-index: 30;
+    width: var(--nb-card-width);
+    height: 72px;
+    border-radius: 8px;
+    opacity: 0;
+    pointer-events: none;
+    clip-path: inset(-2px calc(var(--nb-card-width) - 74px) -2px -2px round 18px);
+    transition:
+      clip-path 240ms var(--nb-ease),
+      opacity 0s linear 240ms;
+  }
+  .nb-details.open {
+    opacity: 1;
+    pointer-events: auto;
+    clip-path: inset(-2px -2px -2px -2px round 10px);
+    transition:
+      clip-path 240ms var(--nb-ease),
+      opacity 0s;
+  }
+
+  /* The copy starts on the resting squircle and lands in the icon tile. */
+  .nb-tile-copy {
+    --nv-glyph: 24px;
+    left: 14px;
+    top: 14px;
+    width: 44px;
+    height: 44px;
+    border-radius: 9.78px;
+    transform-origin: top left;
+    transform: translate(-14px, -14px) scale(1.63636);
+    transition:
+      transform 240ms var(--nb-ease),
+      border-radius 240ms var(--nb-ease);
+  }
+  .nb-details.open .nb-tile-copy {
+    border-radius: 8px;
+    transform: none;
+  }
+
+  .nb-body {
+    position: absolute;
+    left: 68px; /* 14px card pad + 44px icon + 10px gap */
+    right: 3px;
+    top: 8px;
+    overflow: hidden;
+    opacity: 0;
+    transform: translateX(-6px);
+    transition:
+      opacity 120ms ease,
+      transform 200ms var(--nb-ease);
+  }
+  .nb-details.open .nb-body {
+    opacity: 1;
+    transform: none;
+    transition-delay: 75ms, 45ms;
+  }
+  .nb-controls,
+  .nb-info {
+    opacity: 0;
+    transition: opacity 75ms ease;
+  }
+  .nb-details.open .nb-controls,
+  .nb-details.open .nb-info {
+    opacity: 1;
+    transition-delay: 75ms;
+  }
+
+  /* Resting name (#799): no border, canvas-colored band — invisible, but
      opaque so links passing underneath are masked. Above the port markers
      so a bottom pill's badge group never fights the text. */
   .nv-idle-name {
@@ -494,30 +511,33 @@
     z-index: 11;
   }
 
-  /* Keep the connection points mounted: Svelte Flow measures these anchors. */
-  @media (hover: hover) and (pointer: fine) {
-    .nb-card:not(:hover):not(:focus-within) .node-lifecycle:not(.node-lifecycle-pending) {
-      opacity: 0;
-    }
-    :global(.svelte-flow__node:not(.selected)) .nb-card:not(:hover):not(:focus-within) .node-console-shortcuts {
-      opacity: 0;
-    }
-    .nb-card:where(:not(:hover):not(:focus-within):not([data-link-dragging='true'])) :global(.port-affordance) {
-      opacity: 0;
-    }
-    :global(.svelte-flow__node:focus-within) .nb-card :global(.port-affordance) {
-      opacity: 1;
-    }
-    /* Folded nodes always show their connection points and markers — the
-       squircle's whole point is ports + status at a glance (#799). The
-       higher-specificity folded rule overrides the hover reveal above. */
-    .nb-card.is-folded :global(.port-affordance) {
-      opacity: 1;
-    }
-  }
   /* Selection halo (#254) — Svelte Flow marks the wrapping element with
      .selected; ring the card itself so the halo hugs the rounded box. */
-  :global(.svelte-flow__node.selected) .nb-card {
+  :global(.svelte-flow__node.selected) .nb-card,
+  :global(.svelte-flow__node.selected) .nb-details {
     box-shadow: 0 0 0 2px var(--card-canvas-halo);
+  }
+
+  /* An open card paints over neighbouring nodes. While it closes it stays
+     above resting ones but below a card that is opening. */
+  :global(.svelte-flow__node-device) {
+    transition: z-index 240ms linear;
+  }
+  :global(.svelte-flow__node-device:has(.nb-details.open)) {
+    z-index: 1001 !important;
+    transition: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :global(.svelte-flow__node-device),
+    .nb-rest-icon,
+    .nb-details,
+    .nb-details.open,
+    .nb-tile-copy,
+    .nb-body,
+    .nb-controls,
+    .nb-info {
+      transition: none;
+    }
   }
 </style>
