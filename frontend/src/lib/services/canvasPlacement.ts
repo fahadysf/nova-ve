@@ -13,6 +13,16 @@ export const NETWORK_CARD_HEIGHT = 50;
  * details are layered on top and never enter geometry (#831).
  */
 export const NODE_SQUIRCLE_SIZE = 72;
+export const NODE_SQUIRCLE_RADIUS = 16;
+export const NODE_STATUS_RING_WIDTH = 2;
+
+/** Signed inset from the square box to the outer edge of its rounded status ring. */
+export function nodePortRingInset(offset: number): number {
+  const sideDistance = Math.min(offset, 1 - offset) * NODE_SQUIRCLE_SIZE;
+  const cornerDistance = Math.max(0, NODE_SQUIRCLE_RADIUS - sideDistance);
+  const outerRadius = NODE_SQUIRCLE_RADIUS + NODE_STATUS_RING_WIDTH;
+  return NODE_SQUIRCLE_RADIUS - Math.sqrt(outerRadius ** 2 - cornerDistance ** 2);
+}
 
 /** Width of a device node's hover details card. */
 export function nodeCardWidth(node: NodeData): number {

@@ -5,6 +5,7 @@
   import { createEventDispatcher, getContext, onDestroy } from 'svelte';
   import type { Readable } from 'svelte/store';
   import { Handle, Position, useNodesData, useStore, useUpdateNodeInternals } from '@xyflow/svelte';
+  import { nodePortRingInset } from '$lib/services/canvasPlacement';
   import { formatInterfaceName } from '$lib/services/interfaceNaming';
   import type { LiveMacState, NodeInterface, PortPosition } from '$lib/types';
   import { dragLinkStore, getDragLinkSnapshot } from '$lib/stores/dragLink';
@@ -77,16 +78,18 @@
 
   $: stylePosition = (() => {
     const offsetPct = `${(position.offset * 100).toFixed(2)}%`;
+    // The visible dot and both measured Flow handles share this center.
+    const inset = connected ? nodePortRingInset(position.offset) : 0;
     switch (position.side) {
       case 'top':
-        return `top: 0; left: ${offsetPct}; transform: translate(-50%, -50%);`;
+        return `top: ${inset}px; left: ${offsetPct}; transform: translate(-50%, -50%);`;
       case 'right':
-        return `right: 0; top: ${offsetPct}; transform: translate(50%, -50%);`;
+        return `right: ${inset}px; top: ${offsetPct}; transform: translate(50%, -50%);`;
       case 'bottom':
-        return `bottom: 0; left: ${offsetPct}; transform: translate(-50%, 50%);`;
+        return `bottom: ${inset}px; left: ${offsetPct}; transform: translate(-50%, 50%);`;
       case 'left':
       default:
-        return `left: 0; top: ${offsetPct}; transform: translate(-50%, -50%);`;
+        return `left: ${inset}px; top: ${offsetPct}; transform: translate(-50%, -50%);`;
     }
   })();
 
@@ -444,24 +447,23 @@
   {#if insideFlow}
     <!--
       Pair source + target handles at the same id/position so peer-to-peer
-      links (where this iface is the target end) also resolve. The inline
-      style centers both handles exactly on the perimeter point — Svelte
-      Flow anchors edge endpoints at the measured handle center, and its
-      default per-side offsets sit ~6px outside the port circle.
+      links (where this iface is the target end) also resolve. Svelte Flow
+      connects to a handle's outward edge, so collapse the invisible handles
+      to points at the center of the visible dot.
     -->
     <Handle
       type="source"
       position={xyPosition}
       id={`iface-${interfaceIndex}`}
       style="left: 50%; top: 50%; transform: translate(-50%, -50%);"
-      class="!h-1 !w-1 !border-0 !bg-transparent !opacity-0 !pointer-events-none"
+      class="!h-0 !w-0 !min-h-0 !min-w-0 !border-0 !bg-transparent !opacity-0 !pointer-events-none"
     />
     <Handle
       type="target"
       position={xyPosition}
       id={`iface-${interfaceIndex}`}
       style="left: 50%; top: 50%; transform: translate(-50%, -50%);"
-      class="!h-1 !w-1 !border-0 !bg-transparent !opacity-0 !pointer-events-none"
+      class="!h-0 !w-0 !min-h-0 !min-w-0 !border-0 !bg-transparent !opacity-0 !pointer-events-none"
     />
   {/if}
   <span

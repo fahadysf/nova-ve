@@ -6,6 +6,7 @@
   import { Handle, Position } from '@xyflow/svelte';
   import { Info, Play, Server, Square } from 'lucide-svelte';
   import { consoleIconFor, consoleLabelFor } from '$lib/services/consoleIcons';
+  import { NODE_SQUIRCLE_RADIUS, NODE_STATUS_RING_WIDTH } from '$lib/services/canvasPlacement';
   import PortLayer from './PortLayer.svelte';
   import NodeIconArt from './NodeIconArt.svelte';
   import { isNodeGlyph, packGlyph } from '$lib/services/nodeIcons';
@@ -121,11 +122,11 @@
   // status signal — the in-card status dot is gone (#799: the squircle's
   // ring carries the state in both presentations). Colors track the
   // palette variables so they follow the active theme.
-  $: iconStateRing = transitioning
-    ? 'shadow-[0_0_0_2px_rgb(var(--amber-300-rgb))]'
+  $: iconStateColor = transitioning
+    ? 'var(--amber-300-rgb)'
     : running
-      ? 'shadow-[0_0_0_2px_rgb(var(--emerald-400-rgb))]'
-      : 'shadow-[0_0_0_2px_rgb(var(--gray-500-rgb))]';
+      ? 'var(--emerald-400-rgb)'
+      : 'var(--gray-500-rgb)';
 
   $: secondConsoleValue = data.secondConsole?.trim() || null;
   $: primaryConsoleLabel = consoleLabelFor(data.console);
@@ -198,7 +199,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions, a11y_mouse_events_have_key_events -->
 <div
   bind:this={cardEl}
-  class="nb-card group relative border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] transition-colors hover:border-[var(--card-canvas-border-hover)] hover:bg-[var(--card-canvas-bg-hover)]"
+  class="nb-card group relative bg-[var(--card-canvas-bg)]"
   data-testid="custom-node-card"
   data-link-dragging={linkDragging}
   on:dblclick={handleCardDblClick}
@@ -223,7 +224,10 @@
   <div
     data-testid="node-icon-container"
     class:covered={detailsOpen}
-    class={`nb-icon-wrap nb-rest-icon bg-[var(--card-canvas-icon-bg)] text-[var(--card-canvas-sub-fg)] transition-colors group-hover:bg-[var(--card-canvas-icon-bg-hover)] group-hover:text-[var(--card-canvas-name-fg)] ${iconStateRing}`}
+    style:--nv-node-state-rgb={iconStateColor}
+    style:--nv-node-ring-width={`${NODE_STATUS_RING_WIDTH}px`}
+    style:border-radius={`${NODE_SQUIRCLE_RADIUS}px`}
+    class={`nb-icon-wrap nb-rest-icon bg-[var(--card-canvas-icon-bg)] text-[var(--card-canvas-sub-fg)] transition-colors group-hover:bg-[var(--card-canvas-icon-bg-hover)] group-hover:text-[var(--card-canvas-name-fg)]`}
   >
     <NodeIconArt
       sources={data.iconSources}
@@ -265,7 +269,8 @@
     <div
       data-testid="node-details-icon"
       aria-hidden="true"
-      class={`nb-icon-wrap nb-tile-copy bg-[var(--card-canvas-icon-bg)] text-[var(--card-canvas-sub-fg)] group-hover:bg-[var(--card-canvas-icon-bg-hover)] group-hover:text-[var(--card-canvas-name-fg)] ${iconStateRing}`}
+      style:--nv-node-state-rgb={iconStateColor}
+      class={`nb-icon-wrap nb-tile-copy bg-[var(--card-canvas-icon-bg)] text-[var(--card-canvas-sub-fg)] group-hover:bg-[var(--card-canvas-icon-bg-hover)] group-hover:text-[var(--card-canvas-name-fg)]`}
     >
       <NodeIconArt
         sources={data.iconSources}
@@ -394,6 +399,7 @@
     align-items: center;
     justify-content: center;
     overflow: hidden;
+    box-shadow: 0 0 0 var(--nv-node-ring-width, 2px) rgb(var(--nv-node-state-rgb));
   }
   .nb-icon-wrap :global(svg),
   .nb-icon-wrap :global(img) {
@@ -408,7 +414,6 @@
     top: 0;
     width: 72px;
     height: 72px;
-    border-radius: 16px;
     transition: opacity 0s linear 240ms;
   }
   /* The copy takes over the moment the card opens, so only its ring shows.
@@ -418,14 +423,14 @@
     transition-delay: 0s;
   }
 
-  /* Layered over the squircle and its ports; -1px aligns the two borders.
+  /* Layered over the squircle and its ports.
      Closed, the clip is the squircle's own outline; the 2px outset leaves
      room for the selection halo. */
   .nb-details {
     --nb-ease: cubic-bezier(0.22, 0.7, 0.25, 1);
     position: absolute;
-    left: -1px;
-    top: -1px;
+    left: 0;
+    top: 0;
     z-index: 30;
     width: var(--nb-card-width);
     height: 72px;
@@ -513,7 +518,9 @@
 
   /* Selection halo (#254) — Svelte Flow marks the wrapping element with
      .selected; ring the card itself so the halo hugs the rounded box. */
-  :global(.svelte-flow__node.selected) .nb-card,
+  :global(.svelte-flow__node.selected) .nb-card:not(:has(.nb-details.open)) {
+    box-shadow: 0 0 0 4px var(--card-canvas-halo);
+  }
   :global(.svelte-flow__node.selected) .nb-details {
     box-shadow: 0 0 0 2px var(--card-canvas-halo);
   }
