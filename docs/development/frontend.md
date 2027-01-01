@@ -121,7 +121,9 @@ npm run check    # svelte-kit sync + svelte-check (what CI runs)
 npm test         # vitest suite
 ```
 
-Vitest tests render components with `@testing-library/svelte` against the JSDOM environment. `npm test` also runs the routing benchmarks in `tests/e2e/bench/` (Vitest-only; Playwright ignores `bench/`): the 200-node fixture must route with a p95 of at most 150 ms over 10 runs and at most 0.5 crossings per edge, and the 500-node fixture with a p95 of at most 300 ms. The `router-tripwires` workflow (`.github/workflows/router-tripwires.yml`) reruns them on pull requests that touch the orthogonal router and guards its size (1,500 lines).
+Vitest tests render components with `@testing-library/svelte` against JSDOM. Local `npm test` includes the Vitest routing benchmarks in `tests/e2e/bench/`. The frontend CI job runs each benchmark separately from the unit tests: the 200-node fixture must route with a p95 of at most 150 ms over 10 runs and at most 0.5 crossings per edge, and the 500-node fixture with a p95 of at most 300 ms. The same job checks the orthogonal router's 1,500-line limit. On pull requests from the same repository that touch router code or fixtures, a measured tripwire violation can promote the open tracker issue.
+
+On pull requests and pushes to main, CI runs only the affected suite when every changed file belongs to one component. The suites share the backend's bundled templates and the frontend's Vite proxy configuration, so changes to either run both. Deployment changes, other shared inputs, uncertain diffs, and manually triggered CI also run both suites.
 
 End-to-end tests under `tests/e2e/*.spec.ts` run with Playwright (`npm run test:e2e`, from `frontend/`, against a dev server you started yourself). `canvas_interactions`, `floating_console`, `recordings` and `live_topology_refresh` mock every API and WebSocket call and need only the frontend. `drag_to_connect`, `layout_debounce`, `port_drag`, `ws_reconnect_resync` and `lab_v1_rejection` need a live backend and skip themselves when `BACKEND_URL` (default `http://127.0.0.1:8000`) or `FRONTEND_URL` (default `http://127.0.0.1:5173`) is unreachable.
 

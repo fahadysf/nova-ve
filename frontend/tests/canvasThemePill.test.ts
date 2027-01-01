@@ -3,11 +3,11 @@
 
 // Lab canvas theme toggle (#515): a vertically stacked light/dark control
 // mounted in the bottom-left canvas rail directly above the zoom/autocenter/
-// lock controls, flipping the theme exactly like the shell's horizontal slider.
+// lock controls. Theme activation is covered in ThemeToggle.test.ts.
 
-import { render, screen, fireEvent } from '@testing-library/svelte';
+import { render, screen } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { get, writable } from 'svelte/store';
+import { writable } from 'svelte/store';
 import type { NodeCatalog } from '$lib/types';
 
 vi.mock('@xyflow/svelte', async () => {
@@ -94,7 +94,7 @@ afterEach(() => {
 });
 
 describe('canvas theme pill (#515)', () => {
-  it('mounts the vertical canvas toggle right above the zoom controls and flips the theme', async () => {
+  it('mounts the vertical canvas toggle right above the zoom controls', async () => {
     render(TopologyCanvas, { props: { labId: 'sample.json' } });
 
     const pill = await screen.findByTestId('canvas-theme-toggle');
@@ -111,10 +111,5 @@ describe('canvas theme pill (#515)', () => {
     expect(zoomGroup).not.toBeNull();
     expect(pill.parentElement).toBe(zoomGroup!.parentElement);
     expect(pill.nextElementSibling).toBe(zoomGroup);
-
-    await fireEvent.click(toggle);
-
-    expect(get(appearance).activeThemeId).toBe('light');
-    expect(toggle).toHaveAttribute('aria-checked', 'true');
   });
 });
