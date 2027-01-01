@@ -13,7 +13,29 @@ permissions:
   contents: read
 
 jobs:
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      backend: ${{ steps.classify.outputs.backend }}
+      frontend: ${{ steps.classify.outputs.frontend }}
+      router: ${{ steps.classify.outputs.router }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect affected test suites
+        id: classify
+        shell: bash
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: python3 scripts/ci_scope.py | tee -a "$GITHUB_OUTPUT"
+
+  # Keep these check names on every PR. Only an explicit false skips a suite.
   backend:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.backend != 'false') }}
     runs-on: ubuntu-latest
     env:
       PYTHONPATH: ${{ github.workspace }}/backend
@@ -51,7 +73,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-utils e2fsprogs fdisk
 
       - name: Run backend tests
-        run: python -m pytest
+        run: python -m pytest --durations=20
 
       - name: Import app
         run: python -c "from app.main import app; print(app.title)"
@@ -60,7 +82,11 @@ jobs:
         run: python -m compileall app tests
 
   frontend:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.frontend != 'false') }}
     runs-on: ubuntu-latest
+    outputs:
+      router_exceeded: ${{ steps.router-perf.outputs.exceeded == 'true' || steps.router-quality.outputs.exceeded == 'true' || steps.router-size.outputs.exceeded == 'true' }}
     defaults:
       run:
         working-directory: frontend
@@ -72,17 +98,40 @@ jobs:
           node-version: "24"
 
       - name: Install frontend dependencies
+        id: install
         run: npm install
 
       - name: Run frontend checks
         run: npm run check
 
-      # #246: the vitest suite (components, stores, services, router
-      # benches) previously never gated main — only svelte-check and the
-      # production build did. Run it between the fast type check and the
-      # slow build so regressions surface first.
+      # Run time-sensitive router benchmarks separately from the parallel suite.
       - name: Run frontend unit tests
-        run: npm test
+        run: >-
+          npm test --
+          --exclude tests/e2e/bench/router_perf.spec.ts
+          --exclude tests/e2e/bench/router_quality.spec.ts
+
+      - name: Router performance benchmark
+        id: router-perf
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: ROUTER_TRIPWIRE_OUTPUT="$GITHUB_OUTPUT" npm test -- tests/e2e/bench/router_perf.spec.ts
+
+      - name: Router quality benchmark
+        id: router-quality
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: ROUTER_TRIPWIRE_OUTPUT="$GITHUB_OUTPUT" npm test -- tests/e2e/bench/router_quality.spec.ts
+
+      - name: Check orthogonal router line count
+        id: router-size
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: |
+          loc=$(wc -l < src/lib/services/router/orthogonal.ts)
+          echo "orthogonal.ts LOC: $loc"
+          if (( loc > 1500 )); then
+            echo 'exceeded=true' >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
 
       # #729: the floating-console Playwright spec previously never
       # gated main — it needs a browser and a dev server. The config's
@@ -97,6 +146,26 @@ jobs:
 
       - name: Build frontend
         run: npm run build
+
+  promote-on-measurement:
+    needs: [scope, frontend]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          needs.scope.outputs.router == 'true' && needs.frontend.outputs.router_exceeded == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Promote open tracker issue #74
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          eligible=$(gh issue view 74 --json state,labels --jq '.state == "OPEN" and any(.labels[]; .name == "blocked-on-measurement")')
+          if [[ "$eligible" == true ]]; then
+            gh issue edit 74 --remove-label blocked-on-measurement --add-label active
+          fi
 
   # #458: documentation drift checks. They read the repository rather than
   # a build, and a moved script breaks a documented path exactly as an

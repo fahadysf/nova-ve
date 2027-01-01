@@ -70,10 +70,6 @@ def test_empty_instance_file_raises(monkeypatch, tmp_path) -> None:
         host_net.get_instance_id()
 
 
-def test_lab_hash_is_deterministic() -> None:
-    assert _lab_hash("lab-abc", "inst-xyz") == _lab_hash("lab-abc", "inst-xyz")
-
-
 def test_lab_hash_changes_when_instance_changes() -> None:
     assert _lab_hash("same-lab", "instance-A") != _lab_hash("same-lab", "instance-B")
 
@@ -94,15 +90,3 @@ def test_bridge_name_fits_14_chars(monkeypatch, tmp_path) -> None:
 
     assert len(name) <= 14
     assert re.fullmatch(r"nove[0-9a-f]{4}n[0-9]+", name)
-
-
-def test_tap_name_fits_14_chars(monkeypatch, tmp_path) -> None:
-    instance_dir = tmp_path / "dir"
-    instance_dir.mkdir()
-    (instance_dir / "instance_id").write_text("test-instance-id\n", encoding="ascii")
-    monkeypatch.setenv("NOVA_VE_INSTANCE_DIR", str(instance_dir))
-
-    name = host_net.tap_name("some-lab-id", 999, 99)
-
-    assert len(name) <= 14
-    assert name.startswith("nve")

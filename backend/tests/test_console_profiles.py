@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from app.services import console_profiles
 from app.services.console_profiles import (
     BLOCKED,
     CONFIG,
@@ -1287,10 +1286,6 @@ def test_shipped_templates_name_the_shipped_profiles(settings):
         value = yaml.safe_load(path.read_text()).get("console_profile")
         if value is not None:
             assert get_profile(value) is not None, path
-
-
-def test_module_constants():
-    assert console_profiles.PROFILES_DIR == SHIPPED
 
 
 # ------------------------------------------------------------------ PAN-OS

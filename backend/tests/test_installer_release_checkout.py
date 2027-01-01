@@ -21,8 +21,9 @@ def git(cwd, *args):
 def commit(repo, content):
     (repo / "release.txt").write_text(content)
     git(repo, "add", "release.txt")
+    # Fixture commits do not need the developer's signing agent.
     git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-        "commit", "-m", "Release fixture")
+        "commit", "--no-gpg-sign", "-m", "Release fixture")
     return git(repo, "rev-parse", "HEAD")
 
 
@@ -73,7 +74,7 @@ def upstream(tmp_path):
 def test_fresh_application_matches_trusted_release(tmp_path, upstream, ref):
     revision = commit(upstream, "first release")
     if ref == "release-tag":
-        git(upstream, "tag", ref)
+        git(upstream, "tag", "--no-sign", ref)
         commit(upstream, "later branch revision")
     if ref == "commit-sha":
         ref = revision

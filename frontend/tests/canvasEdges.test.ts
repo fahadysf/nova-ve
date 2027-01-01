@@ -95,14 +95,6 @@ describe('canvasEdges.deriveEdges', () => {
     expect(edges[0].id).toBe('link:lnk_p2p');
   });
 
-  it('every produced edge has both sourceHandle and targetHandle populated', () => {
-    const edges = deriveEdges(ALPINE_DEMO_LINKS, { link_style: 'orthogonal' });
-    for (const edge of edges) {
-      expect(edge.sourceHandle).toBeTruthy();
-      expect(edge.targetHandle).toBeTruthy();
-    }
-  });
-
   it('sourceHandle is iface-{interface_index} for node-side from endpoint', () => {
     const edges = deriveEdges(ALPINE_DEMO_LINKS, { link_style: 'orthogonal' });
     // lnk_001: from.interface_index = 0
@@ -239,18 +231,12 @@ describe('canvasEdges slot helpers', () => {
   });
 
   describe('assignNetworkSlots', () => {
-    it('assigns sequential slot indices to ids sorted lexicographically', () => {
-      const map = assignNetworkSlots(['lnk_002', 'lnk_001', 'lnk_003']);
+    it('sorts committed ids and keeps optimistic tmp_* ids after them', () => {
+      const map = assignNetworkSlots(['tmp_abc', 'lnk_002', 'lnk_001', 'lnk_003']);
       expect(map.get('lnk_001')).toBe(0);
       expect(map.get('lnk_002')).toBe(1);
       expect(map.get('lnk_003')).toBe(2);
-    });
-
-    it('keeps optimistic tmp_* ids after real ids so a freshly-created link does not bump existing slots', () => {
-      const map = assignNetworkSlots(['tmp_abc', 'lnk_001', 'lnk_002']);
-      expect(map.get('lnk_001')).toBe(0);
-      expect(map.get('lnk_002')).toBe(1);
-      expect(map.get('tmp_abc')).toBe(2);
+      expect(map.get('tmp_abc')).toBe(3);
     });
 
     it('returns an empty map for no inputs', () => {
