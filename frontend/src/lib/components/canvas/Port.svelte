@@ -163,7 +163,16 @@
     && $captureSession.target.interfaceIndex === interfaceIndex;
   $: portBadges = portIndicators(portLink?.control, portCapturing);
   $: portBadgeText = portBadges.map((entry) => entry.text).join('. ');
-  $: badgeLinkId = connected && portBadges.length ? portLink?.id : undefined;
+  $: attachImpairmentToPill = connected && portBadges[0]?.kind === 'impaired';
+  const pillBadgePosition = {
+    top: 'bottom: 100%; left: 50%; transform: translateX(-50%);',
+    bottom: 'top: 100%; left: 50%; transform: translateX(-50%);',
+    left: 'right: 100%; top: 50%; transform: translateY(-50%);',
+    right: 'left: 100%; top: 50%; transform: translateY(-50%);',
+  };
+  $: badgeLinkId = connected && portBadges.length && !attachImpairmentToPill
+    ? portLink?.id
+    : undefined;
 
   function watchEndpointPath(linkId: string | undefined) {
     unsubscribeEndpointPath?.();
@@ -478,6 +487,23 @@
   }
 </script>
 
+{#snippet statusBadge(placement: string, placementStyle: string)}
+  <span
+    class={`port-affordance port-indicator pointer-events-none absolute flex h-3 w-3 items-center justify-center rounded-full border bg-gray-950 font-mono text-[8px] font-bold leading-none ${placement} ${
+      portBadges[0].kind === 'down'
+        ? 'border-red-400 text-red-400'
+        : portBadges[0].kind === 'capturing'
+          ? 'border-sky-400 text-sky-400'
+          : 'border-amber-300 text-amber-300'
+    }`}
+    style={placementStyle}
+    data-testid="port-indicator"
+    data-indicators={portBadges.map((entry) => entry.kind).join(' ')}
+    title={portBadgeText}
+    aria-hidden="true"
+  >{portBadges[0].glyph}</span>
+{/snippet}
+
 <div
   class="pointer-events-auto absolute z-10"
   style={stylePosition}
@@ -556,23 +582,8 @@
       aria-hidden="true"
     ></span>
   {/if}
-  {#if portBadges.length > 0}
-    <span
-      class={`port-affordance port-indicator pointer-events-none absolute flex h-3 w-3 items-center justify-center rounded-full border bg-gray-950 font-mono text-[8px] font-bold leading-none ${
-        badgeOffset ? '' : '-bottom-2 -left-2'
-      } ${
-        portBadges[0].kind === 'down'
-          ? 'border-red-400 text-red-400'
-          : portBadges[0].kind === 'capturing'
-            ? 'border-sky-400 text-sky-400'
-            : 'border-amber-300 text-amber-300'
-      }`}
-      style={badgeStyle}
-      data-testid="port-indicator"
-      data-indicators={portBadges.map((entry) => entry.kind).join(' ')}
-      title={portBadgeText}
-      aria-hidden="true"
-    >{portBadges[0].glyph}</span>
+  {#if portBadges.length > 0 && !attachImpairmentToPill}
+    {@render statusBadge(badgeOffset ? '' : '-bottom-2 -left-2', badgeStyle)}
   {/if}
   {#if connected && !newConnectionSlot}
     <!-- Vertical pills swap the padding utilities: writing-mode vertical-rl
@@ -587,7 +598,12 @@
       use:measureBadgePill={!!indicatorGeometry && !!badgeLinkId}
       data-testid="port-pinned-label"
       aria-hidden="true"
-    >{renderedInterfaceName}</span>
+    >
+      {renderedInterfaceName}
+      {#if attachImpairmentToPill}
+        {@render statusBadge('', `${pillBadgePosition[position.side]} writing-mode: horizontal-tb;`)}
+      {/if}
+    </span>
   {/if}
   {#if showTooltip}
     <PortTooltip

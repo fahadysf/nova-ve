@@ -263,8 +263,26 @@ describe('Port badge', () => {
       .toBe('Port eth1. Carrier down. Impaired: 50 ms delay');
   });
 
-  it('aligns the connected badge and keeps its port fallback when the route cannot fit it', async () => {
+  it.each([
+    { side: 'left', inset: 'right', center: 'top' },
+    { side: 'right', inset: 'left', center: 'top' },
+    { side: 'bottom', inset: 'top', center: 'left' },
+    { side: 'top', inset: 'bottom', center: 'left' },
+  ] as const)('attaches an impairment badge to the outer edge of a $side pill', ({ side, inset, center }) => {
     labState.setLinks(PAIR);
+    const { getByTestId } = render(Port, {
+      props: { ...portProps, connected: true, position: { side, offset: 0.5 } },
+    });
+    const badge = getByTestId('port-indicator');
+    expect(badge.textContent).toBe('≈');
+    expect(badge.parentElement).toBe(getByTestId('port-pinned-label'));
+    expect(badge.style[inset]).toBe('100%');
+    expect(badge.style[center]).toBe('50%');
+    expect(badge.style.writingMode).toBe('horizontal-tb');
+  });
+
+  it('aligns a carrier badge and keeps its port fallback when the route cannot fit it', async () => {
+    labState.setLinks([{ ...PAIR[0], control: { ...PAIR[0].control!, up: false } }, PAIR[1]]);
     vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(38);
     vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(10);
 
@@ -272,7 +290,7 @@ describe('Port badge', () => {
     const context = new Map([[LINK_INDICATOR_GEOMETRY_CONTEXT, geometry]]);
     const view = render(Port, { context, props: { ...portProps, connected: true } });
     const badge = () => view.container.querySelector<HTMLElement>('[data-testid="port-indicator"]')!;
-    expect(badge().textContent).toBe('≈');
+    expect(badge().textContent).toBe('⊘');
     expect(badge().style.left).toBe('');
 
     const path: IndicatorPath = { length: 180, pointAt: (x) => ({ x, y: 0 }) };
@@ -284,10 +302,10 @@ describe('Port badge', () => {
       path, atEnd: false, port, limit: 42, centerPoints: [{ x: 42, y: 0 }],
     });
     await waitFor(() => expect(badge().style.left).toBe(''));
-    expect(badge().textContent).toBe('≈');
+    expect(badge().textContent).toBe('⊘');
 
     clear();
-    expect(badge().textContent).toBe('≈');
+    expect(badge().textContent).toBe('⊘');
   });
 
   it('has no badge without saved control', () => {
