@@ -9,6 +9,7 @@ from app.main import app
 from app.database import get_db
 from app.dependencies import get_current_user
 from app.routers.labs import _validate_node_update_request, delete_node, update_node
+from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 from app.schemas.node import NodeUpdate
 
 
@@ -189,6 +190,57 @@ cpulimit: 1
         assert payload["message"] == "Node deleted successfully."
 
     app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_delete_local_qemu_node_preserves_membership_when_stop_is_unconfirmed(
+    monkeypatch, patched_route_settings
+):
+    lab_path = patched_route_settings.LABS_DIR / "unconfirmed-qemu-delete.json"
+    lab = {
+        "schema": 2,
+        "id": "unconfirmed-qemu-delete",
+        "meta": {"name": "unconfirmed-qemu-delete"},
+        "viewport": {"x": 0, "y": 0, "zoom": 1.0},
+        "nodes": {
+            "1": {
+                "id": 1,
+                "name": "router-1",
+                "type": "qemu",
+                "image": "router-image",
+                "console": "telnet",
+                "cpu": 1,
+                "ram": 512,
+                "ethernet": 0,
+            }
+        },
+        "networks": {},
+        "links": [],
+        "defaults": {"link_style": "orthogonal"},
+    }
+    lab_path.write_text(json.dumps(lab))
+
+    def refuse_stop(_self, *_args, **_kwargs):
+        raise NodeRuntimeError("QEMU process identity could not be verified")
+
+    monkeypatch.setattr(NodeRuntimeService, "wipe_node", refuse_stop)
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        username="admin", role="admin", html5=True, folder="/"
+    )
+    app.dependency_overrides[get_db] = _stub_db
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await client.delete(
+                "/api/labs/unconfirmed-qemu-delete.json/nodes/1"
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.json()["code"] == 409
+    assert response.json()["reason"] == "runtime_cleanup_failed"
+    assert json.loads(lab_path.read_text())["nodes"]["1"]["type"] == "qemu"
 
 
 @pytest.mark.asyncio

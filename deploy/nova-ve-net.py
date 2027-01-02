@@ -458,9 +458,15 @@ def _qemu_cmdline_matches_registry_entry(pid: int, entry: Mapping[str, object]) 
     qmp_path = _qemu_qmp_path_for_entry(entry)
     if not qmp_path:
         return False
-    qmp_prefix = f"unix:{qmp_path},"
+    qmp_paths = {qmp_path, str(Path(qmp_path).with_name("qmp-control.sock"))}
     for idx, arg in enumerate(argv[:-1]):
-        if arg == "-qmp" and argv[idx + 1].startswith(qmp_prefix):
+        if arg in ("-qmp", "--qmp") and any(
+            argv[idx + 1].startswith(f"unix:{path},") for path in qmp_paths
+        ):
+            return True
+        if arg.startswith(("-qmp=", "--qmp=")) and any(
+            arg.split("=", 1)[1].startswith(f"unix:{path},") for path in qmp_paths
+        ):
             return True
     return False
 
@@ -4051,6 +4057,14 @@ def cmd_qemu_process_signal(args: argparse.Namespace) -> int:
     pid, entry = authorize_pid_entry(args.pid)
     if entry.get("kind") != "qemu":
         raise _ValidationError("pid_not_qemu")
+    if args.lab_id is not None or args.node_id is not None:
+        if (
+            args.lab_id is None
+            or args.node_id is None
+            or entry.get("lab_id") != args.lab_id
+            or str(entry.get("node_id")) != args.node_id
+        ):
+            raise _ValidationError("pid_owner_mismatch")
     if not _qemu_cmdline_matches_registry_entry(pid, entry):
         _emit_qemu_signal_diagnostic(pid, entry)
         raise _ValidationError("qemu_cmdline_mismatch")
@@ -4060,6 +4074,34 @@ def cmd_qemu_process_signal(args: argparse.Namespace) -> int:
         sig = signal.SIGKILL
     else:
         raise _ValidationError("signal")
+    if args.lab_id is not None:
+        pidfd_open = getattr(os, "pidfd_open", None)
+        pidfd_send_signal = getattr(signal, "pidfd_send_signal", None)
+        if not callable(pidfd_open) or not callable(pidfd_send_signal):
+            raise _ValidationError("pidfd_unsupported")
+        try:
+            pidfd = pidfd_open(pid, 0)
+        except ProcessLookupError:
+            return 0
+        except OSError as exc:
+            raise _ValidationError("pidfd_open_failed") from exc
+        try:
+            current_pid, current_entry = authorize_pid_entry(args.pid)
+            if (
+                current_pid != pid
+                or current_entry.get("kind") != "qemu"
+                or current_entry.get("lab_id") != args.lab_id
+                or str(current_entry.get("node_id")) != args.node_id
+                or not _qemu_cmdline_matches_registry_entry(current_pid, current_entry)
+            ):
+                raise _ValidationError("pid_owner_changed")
+            try:
+                pidfd_send_signal(pidfd, sig)
+            except ProcessLookupError:
+                return 0
+            return 0
+        finally:
+            os.close(pidfd)
     try:
         os.killpg(pid, sig)
     except ProcessLookupError:
@@ -4327,6 +4369,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("pid")
     p.add_argument("signal", choices=("term", "kill"))
+    p.add_argument("lab_id", nargs="?")
+    p.add_argument("node_id", nargs="?")
 
     sub.add_parser("overlay-version", help="report the supported overlay layout")
 

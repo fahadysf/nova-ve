@@ -98,11 +98,15 @@ def host(monkeypatch):
         return SimpleNamespace(pid=next(host.pids), poll=lambda: None)
 
     def process(pid):
+        def wait(timeout=5):
+            host.killed.add(pid)
+            return None
+
         return SimpleNamespace(
             create_time=lambda: 100.0 + pid,
             cpu_percent=lambda interval=0.0: 0,
             memory_info=lambda: SimpleNamespace(rss=0),
-            wait=lambda timeout=5: None,
+            wait=wait,
             is_running=lambda: pid not in host.killed,
             status=lambda: "sleeping",
         )

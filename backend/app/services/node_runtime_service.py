@@ -37,11 +37,14 @@ import shlex
 import shutil
 import signal
 import socket
+import struct
+import sys
 import stat
 import subprocess
 import sys
 import threading
 import time
+import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -95,6 +98,51 @@ _DOCKER_RESTART_POLICIES = {"no", "on-failure", "unless-stopped", "always"}
 # ``mgmt0`` host octets handed to nodes start at 2 (``.1`` is the gateway).
 _MGMT_FIRST_OCTET = 2
 _MGMT_OCTET_COUNT = 250
+
+QEMU_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 300
+QEMU_GUEST_AGENT_TIMEOUT_SECONDS = 0.5
+_QGA_LOCKS: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
+_QGA_LOCKS_GUARD = threading.Lock()
+
+
+def _qga_command_lock(socket_path: str) -> threading.Lock:
+    with _QGA_LOCKS_GUARD:
+        return _QGA_LOCKS.setdefault(socket_path, threading.Lock())
+
+
+def _verify_unix_process_peer(
+    client: socket.socket,
+    expected_pid: int | None,
+    expected_create_time: float | None,
+    endpoint: str,
+    socket_path: str,
+) -> None:
+    if expected_pid is None or expected_create_time is None:
+        return
+    if not hasattr(socket, "SO_PEERCRED") and sys.platform == "darwin":
+        try:
+            credentials = client.getsockopt(0, 2, struct.calcsize("i"))  # SOL_LOCAL / LOCAL_PEERPID
+            peer_pid = struct.unpack("i", credentials)[0]
+            if peer_pid != expected_pid:
+                raise OSError(f"{endpoint} belongs to another process")
+            if psutil.Process(peer_pid).create_time() != expected_create_time:
+                raise OSError(f"{endpoint} process identity changed")
+            return
+        except psutil.Error as exc:
+            raise OSError(f"Could not verify {endpoint} peer") from exc
+    if not hasattr(socket, "SO_PEERCRED"):
+        raise OSError(f"Could not verify {endpoint} peer credentials")
+    try:
+        credentials = client.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+        )
+        peer_pid, _peer_uid, _peer_gid = struct.unpack("3i", credentials)
+        if peer_pid != expected_pid:
+            raise OSError(f"{endpoint} belongs to another process")
+        if psutil.Process(peer_pid).create_time() != expected_create_time:
+            raise OSError(f"{endpoint} process identity changed")
+    except psutil.Error as exc:
+        raise OSError(f"Could not verify {endpoint} peer") from exc
 
 # Serialises every change of a lab's management-bridge DHCP server, and names
 # the QEMU nodes whose management NIC is wired but not yet in the registry:
@@ -1159,17 +1207,37 @@ class NodeRuntimeQMPTimeout(NodeRuntimeError):
     pass
 
 
-def _default_qmp_client(socket_path: str, command: str) -> dict:
+def _default_qmp_client(
+    socket_path: str,
+    command: str,
+    *,
+    timeout: float = 2.0,
+    expected_pid: int | None = None,
+    expected_create_time: float | None = None,
+) -> dict:
     """Connect to a QEMU QMP socket, send `command`, and return the parsed response.
 
     Performs a minimal QMP handshake (read greeting, send qmp_capabilities, send command).
     Raises FileNotFoundError or OSError when the socket is missing/unreachable.
     """
-    return _qmp_send_with_args(socket_path, command, None)
+    return _qmp_send_with_args(
+        socket_path,
+        command,
+        None,
+        timeout=timeout,
+        expected_pid=expected_pid,
+        expected_create_time=expected_create_time,
+    )
 
 
 def _qmp_send_with_args(
-    socket_path: str, command: str, arguments: dict[str, Any] | None
+    socket_path: str,
+    command: str,
+    arguments: dict[str, Any] | None,
+    *,
+    timeout: float = 2.0,
+    expected_pid: int | None = None,
+    expected_create_time: float | None = None,
 ) -> dict:
     """Connect to a QEMU QMP socket, send `command` with optional `arguments`,
     return the parsed response.
@@ -1183,14 +1251,26 @@ def _qmp_send_with_args(
         raise FileNotFoundError(f"qmp socket not found: {socket_path}")
 
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(2.0)
+    deadline = time.monotonic() + max(0.001, timeout)
+
+    def _set_timeout() -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("QMP response timed out")
+        sock.settimeout(remaining)
+
     try:
+        _set_timeout()
         sock.connect(socket_path)
+        _verify_unix_process_peer(
+            sock, expected_pid, expected_create_time, "QMP socket", socket_path
+        )
         buffer = b""
 
         def _read_line() -> dict:
             nonlocal buffer
             while b"\n" not in buffer:
+                _set_timeout()
                 chunk = sock.recv(4096)
                 if not chunk:
                     raise OSError("qmp socket closed during read")
@@ -1200,11 +1280,13 @@ def _qmp_send_with_args(
 
         # Greeting (QMP banner)
         _read_line()
+        _set_timeout()
         sock.sendall(json.dumps({"execute": "qmp_capabilities"}).encode("utf-8") + b"\n")
         _read_line()
         payload: dict[str, Any] = {"execute": command}
         if arguments:
             payload["arguments"] = arguments
+        _set_timeout()
         sock.sendall(json.dumps(payload).encode("utf-8") + b"\n")
         response = _read_line()
         return response if isinstance(response, dict) else {}
@@ -2167,12 +2249,37 @@ class NodeRuntimeService:
             self._stop_node(lab_data, lab_id, node_id, confirm_stopped=confirm_stopped)
         self._note_local_change(lab_id, node_id, wiped=False)
 
+    def prestop_node(self, lab_data: dict[str, Any], node_id: int) -> None:
+        """Stop a node for a delete preflight while preserving all node data."""
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            self._cluster().run_operation("prestop", lab_data, entry)
+            return
+        with self._node_lifecycle_lock(lab_id, node_id):
+            self._stop_node(lab_data, lab_id, node_id, confirm_stopped=False, allow_cleanup_pending=True)
+        self._note_local_change(lab_id, node_id, wiped=False)
+
     def _stop_node(
         self, lab_data: dict[str, Any], lab_id: str, node_id: int, *, confirm_stopped: bool,
+        allow_cleanup_pending: bool = False,
     ) -> None:
         runtime = self._runtime_record(lab_id, node_id, include_stopped=True, require_valid=True)
-        if runtime and not confirm_stopped and runtime.get("lab_cleanup_pending"):
+        if runtime and not confirm_stopped and runtime.get("lab_cleanup_pending") and not allow_cleanup_pending:
             raise NodeRuntimeError("Retry the pending lab deletion to finish node cleanup.")
+        if (confirm_stopped or allow_cleanup_pending) and runtime and runtime.get("kind") == "qemu":
+            nodes = lab_data.get("nodes") if isinstance(lab_data.get("nodes"), dict) else {}
+            node = nodes.get(str(node_id)) if isinstance(nodes.get(str(node_id)), dict) else {}
+            observed = self._find_orphan_qemu_runtime(
+                lab_id, node_id, node, recorded_runtime=runtime
+            )
+            if observed and (
+                observed.get("pid") != runtime.get("pid")
+                or observed.get("pid_create_time") != runtime.get("pid_create_time")
+            ):
+                # The registry record describes an earlier process generation.
+                # Stop the live owner before any destructive cleanup can touch disks.
+                runtime = {**runtime, **observed}
         if runtime and runtime.get("iol_start_incomplete"):
             from app.services.runtime.iol import IolLauncher
 
@@ -2184,28 +2291,40 @@ class NodeRuntimeService:
             if runtime_work.parent == work_dir:
                 IolLauncher._remove_saved_work(runtime_work)
             return
-        if runtime and not confirm_stopped:
+        if runtime and not confirm_stopped and not allow_cleanup_pending:
             runtime = self._runtime_record(lab_id, node_id, require_valid=True)
         if not runtime:
-            if confirm_stopped:
+            if confirm_stopped and str(node_id) not in (lab_data.get("nodes") or {}):
                 if (self._work_dir(lab_id, node_id) / "dynamips.json").exists():
                     raise NodeRuntimeError("The Dynamips node has no verified runtime record. Resolve its hypervisor state before retrying.")
-                if str(node_id) not in (lab_data.get("nodes") or {}):
-                    return
+                return
             node = self._node_data(lab_data, node_id)
-            if confirm_stopped and node.get("type") == "dynamips":
-                self._delete_dynamips_vm_artifacts(lab_id, node_id, self._dynamips_cleanup_anchor(lab_id, node_id))
-            if node.get("type") == "docker":
+            if node.get("type") == "qemu":
+                # Startup reconciliation depends on the lab catalog and persisting
+                # an adopted record. Destructive cleanup needs a direct, scoped
+                # process observation because the catalog may already be staged.
+                runtime = self._find_orphan_qemu_runtime(lab_id, node_id, node)
+            if runtime:
+                pass
+            else:
                 if confirm_stopped:
-                    if not host_net.sandbox_mode():
-                        docker = self._resolve_binary("docker")
-                        if not docker or not self._docker_container_absent(docker, self._container_name(lab_id, node_id)):
-                            raise NodeRuntimeError("A Docker node could not be verified without its runtime record.")
-                    return
-                state = self.docker_network_state(lab_id, node_id)
-                if state and state["network_mode"] != "none":
-                    raise NodeRuntimeError(self.legacy_docker_message(node, state))
-            return
+                    if (self._work_dir(lab_id, node_id) / "dynamips.json").exists():
+                        raise NodeRuntimeError("The Dynamips node has no verified runtime record. Resolve its hypervisor state before retrying.")
+                    if str(node_id) not in (lab_data.get("nodes") or {}):
+                        return
+                if confirm_stopped and node.get("type") == "dynamips":
+                    self._delete_dynamips_vm_artifacts(lab_id, node_id, self._dynamips_cleanup_anchor(lab_id, node_id))
+                if node.get("type") == "docker":
+                    if confirm_stopped:
+                        if not host_net.sandbox_mode():
+                            docker = self._resolve_binary("docker")
+                            if not docker or not self._docker_container_absent(docker, self._container_name(lab_id, node_id)):
+                                raise NodeRuntimeError("A Docker node could not be verified without its runtime record.")
+                        return
+                    state = self.docker_network_state(lab_id, node_id)
+                    if state and state["network_mode"] != "none":
+                        raise NodeRuntimeError(self.legacy_docker_message(node, state))
+                return
 
         if confirm_stopped and not runtime.get("lab_cleanup_pending"):
             runtime = {**runtime, "lab_cleanup_pending": True}
@@ -2227,6 +2346,16 @@ class NodeRuntimeService:
                 self._delete_dynamips_vm_artifacts(lab_id, node_id, runtime)
         elif confirm_stopped:
             raise NodeRuntimeError("The node runtime cannot be identified for cleanup.")
+
+        if (confirm_stopped or allow_cleanup_pending) and kind == "qemu":
+            nodes = lab_data.get("nodes") if isinstance(lab_data.get("nodes"), dict) else {}
+            node = nodes.get(str(node_id)) if isinstance(nodes.get(str(node_id)), dict) else {}
+            if self._find_orphan_qemu_runtime(
+                lab_id, node_id, node, recorded_runtime=runtime
+            ) is not None:
+                raise NodeRuntimeError(
+                    "A QEMU process still matches this node after shutdown; node data was preserved."
+                )
 
         if kind == "iol" and runtime.get("work_dir") is not None:
             self._reconcile_iol_runtime_source(self._work_dir(lab_id, node_id), runtime)
@@ -3173,8 +3302,9 @@ class NodeRuntimeService:
         with self._node_lifecycle_lock(lab_id, node_id):
             node = (lab_data.get("nodes") or {}).get(str(node_id))
             is_dynamips = isinstance(node, dict) and node.get("type") == "dynamips"
+            is_qemu = isinstance(node, dict) and node.get("type") == "qemu"
             anchor = self._dynamips_cleanup_anchor(lab_id, node_id) if is_dynamips else {}
-            self.stop_node(lab_data, node_id)
+            self.stop_node(lab_data, node_id, confirm_stopped=is_qemu)
             if is_dynamips:
                 self._delete_dynamips_vm_artifacts(lab_id, node_id, anchor)
 
@@ -3807,6 +3937,99 @@ class NodeRuntimeService:
     # ------------------------------------------------------------------
     # Issue #225 — orphan-process reconciliation
     # ------------------------------------------------------------------
+    def _find_orphan_qemu_runtime(
+        self, lab_id: str, node_id: int, node: dict[str, Any],
+        recorded_runtime: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Find this node's live QEMU directly, without relying on adoption.
+
+        The catalog may be in a folder-delete staging directory and runtime
+        persistence may fail. Match the launch UUID and canonical managed QMP
+        socket so cleanup can either stop the exact process or fail closed.
+        """
+        work_dir = self._work_dir(lab_id, node_id)
+        qmp_paths = {str(work_dir / "qmp.sock"), str(work_dir / "qmp-control.sock")}
+        extras = node.get("extras") if isinstance(node.get("extras"), dict) else {}
+        # Only the generated lab/node UUID is unique enough to identify a
+        # process by itself. Custom UUIDs can be copied between nodes.
+        expected_uuid = node.get("uuid") or extras.get("uuid") or f"{lab_id}-{node_id}"
+        if recorded_runtime and recorded_runtime.get("command"):
+            command = recorded_runtime["command"]
+            for index, arg in enumerate(command[:-1]):
+                if arg in ("-uuid", "--uuid"):
+                    expected_uuid = command[index + 1]
+                    break
+        expected_uuids = {str(expected_uuid)}
+        qemu_names = {Path(self.settings.QEMU_BINARY).name}
+        if recorded_runtime and (recorded_runtime.get("command") or []):
+            qemu_names.add(Path(recorded_runtime["command"][0]).name)
+        matches: list[dict[str, Any]] = []
+        try:
+            processes = psutil.process_iter(["pid", "name", "cmdline", "create_time", "status"])
+            for proc in processes:
+                try:
+                    info = proc.info
+                    if info.get("status") == psutil.STATUS_ZOMBIE:
+                        continue
+                    cmdline = info.get("cmdline") or []
+                    process_name = os.path.basename(cmdline[0]) if cmdline else str(info.get("name") or "")
+                    is_qemu = process_name.startswith("qemu-system") or process_name in qemu_names
+                    if not is_qemu:
+                        continue
+                    if not cmdline:
+                        raise NodeRuntimeError("A QEMU process could not be inspected; node cleanup is blocked.")
+                    qmp_match = False
+                    for index, arg in enumerate(cmdline[:-1]):
+                        if arg in ("-qmp", "--qmp"):
+                            endpoint = cmdline[index + 1]
+                            qmp_match = any(endpoint.startswith(f"unix:{path},") or endpoint == f"unix:{path}" for path in qmp_paths)
+                            if qmp_match:
+                                break
+                    uuid_match = False
+                    for index, arg in enumerate(cmdline[:-1]):
+                        if arg in ("-uuid", "--uuid") and cmdline[index + 1] in expected_uuids:
+                            uuid_match = True
+                            break
+                    if not (qmp_match or uuid_match):
+                        continue
+                    recorded_identity = bool(
+                        recorded_runtime
+                        and int(info.get("pid", -1)) == int(recorded_runtime.get("pid", -2))
+                        and float(info.get("create_time", -1))
+                        == float(recorded_runtime.get("pid_create_time", -2))
+                    )
+                    try:
+                        cwd_match = Path(proc.cwd()).resolve() == work_dir.resolve()
+                    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                        continue
+                    except (psutil.Error, OSError) as exc:
+                        if recorded_identity:
+                            cwd_match = True
+                        else:
+                            raise NodeRuntimeError(
+                                "A candidate QEMU process could not be verified; node cleanup is blocked."
+                            ) from exc
+                    if recorded_identity:
+                        cwd_match = True
+                    if not cwd_match:
+                        continue
+                    matches.append(self._runtime_from_qemu_cmdline(
+                        lab_id=lab_id, node_id=node_id, node=node, cmdline=cmdline,
+                        pid=int(info["pid"]), create_time=float(info["create_time"]),
+                        work_dir=work_dir,
+                    ))
+                except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                    continue
+                except psutil.AccessDenied as exc:
+                    raise NodeRuntimeError("A QEMU process could not be inspected; node cleanup is blocked.") from exc
+        except NodeRuntimeError:
+            raise
+        except (psutil.Error, OSError) as exc:
+            raise NodeRuntimeError("QEMU process state could not be verified; node cleanup is blocked.") from exc
+        if len(matches) > 1:
+            raise NodeRuntimeError("Multiple QEMU processes match this node; resolve its hypervisor state before cleanup.")
+        return matches[0] if matches else None
+
     @classmethod
     def reconcile_orphan_qemu(cls) -> dict[str, int]:
         """Adopt running QEMU processes that the registry does not know about.
@@ -3872,6 +4095,8 @@ class NodeRuntimeService:
                 info = proc.info
                 cmdline = info.get("cmdline") or []
                 if not cmdline:
+                    if str(info.get("name") or "").startswith("qemu-system"):
+                        stats["unverifiable"] = stats.get("unverifiable", 0) + 1
                     continue
                 # First argv must be qemu-system-* (full path or basename).
                 exe_basename = os.path.basename(cmdline[0])
@@ -3906,6 +4131,7 @@ class NodeRuntimeService:
                     cmdline=cmdline,
                     pid=int(info["pid"]),
                     create_time=float(info["create_time"]),
+                    work_dir=instance._work_dir(candidate_lab, candidate_node_id),
                 )
 
                 state_dir = settings.TMP_DIR / "node-runtime"
@@ -3942,7 +4168,14 @@ class NodeRuntimeService:
                     "reconcile: adopted orphan QEMU lab=%s node=%s pid=%d",
                     candidate_lab, candidate_node_id, runtime["pid"],
                 )
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            except psutil.AccessDenied:
+                try:
+                    if proc.name().startswith("qemu-system"):
+                        stats["unverifiable"] = stats.get("unverifiable", 0) + 1
+                except psutil.Error:
+                    pass
+                continue
+            except (psutil.NoSuchProcess, psutil.ZombieProcess):
                 continue
             except Exception:  # noqa: BLE001
                 _logger.exception("reconcile: unexpected error inspecting pid")
@@ -3959,6 +4192,7 @@ class NodeRuntimeService:
         cmdline: list[str],
         pid: int,
         create_time: float,
+        work_dir: Path | None = None,
     ) -> dict[str, Any]:
         """Best-effort rebuild of a runtime record from a live QEMU's argv.
 
@@ -4050,10 +4284,9 @@ class NodeRuntimeService:
         elif serial_args:
             console_port = _serial_port(serial_args[0])
 
-        qmp_socket = ""
-        qmp_arg = _arg_after("-qmp")
-        if qmp_arg and qmp_arg.startswith("unix:"):
-            qmp_socket = qmp_arg.split("unix:", 1)[1].split(",", 1)[0]
+        qmp_socket = NodeRuntimeService._qmp_socket_from_command(
+            list(cmdline), work_dir or Path.cwd()
+        ) or ""
 
         overlay_paths: list[str] = []
         cdrom_path: str | None = None
@@ -4114,7 +4347,11 @@ class NodeRuntimeService:
             "overlay_paths": overlay_paths,
             "cdrom_path": cdrom_path,
             "qmp_socket": qmp_socket,
+            "qga_socket": NodeRuntimeService._qga_socket_from_command(
+                list(cmdline), work_dir or (Path(qmp_socket).parent if qmp_socket else None)
+            ),
             "command": list(cmdline),
+            "work_dir": str(work_dir) if work_dir is not None else None,
             "machine": machine,
             "boot_ethernet": int(node.get("ethernet", 0)),
             "adopted": True,
@@ -5207,6 +5444,297 @@ class NodeRuntimeService:
         return cmd
 
     @staticmethod
+    def _qemu_machine_from_command(command: list[str], fallback: str) -> str:
+        machine = fallback
+        index = 0
+        while index < len(command):
+            token = command[index]
+            value = None
+            if token in ("-machine", "--machine", "-M", "--M") and index + 1 < len(command):
+                value = command[index + 1]
+                index += 1
+            elif token.startswith(("--machine=", "-machine=", "-M=", "--M=")):
+                value = token.split("=", 1)[1]
+            elif token.startswith("-M") and len(token) > 2:
+                value = token[2:]
+            if value is not None:
+                parts = value.split(",")
+                explicit_type = next(
+                    (part.split("=", 1)[1] for part in parts if part.startswith("type=")),
+                    None,
+                )
+                if explicit_type:
+                    machine = explicit_type
+                elif "=" not in parts[0]:
+                    machine = parts[0]
+            index += 1
+        return machine
+
+    @staticmethod
+    def _keyval_options(value: str) -> tuple[str, dict[str, str]]:
+        parts = value.split(",")
+        options: dict[str, str] = {}
+        for part in parts[1:]:
+            if "=" in part:
+                key, option = part.split("=", 1)
+                options[key] = option
+            else:
+                options[part] = "on"
+        driver = parts[0]
+        if driver.startswith("driver="):
+            driver = driver.split("=", 1)[1]
+        return driver, options
+
+    @staticmethod
+    def _drive_options(value: str) -> dict[str, str]:
+        options: dict[str, str] = {}
+        for part in value.split(","):
+            if "=" in part:
+                key, option = part.split("=", 1)
+                options[key] = option
+        return options
+
+    @classmethod
+    def _qga_guest_port(cls, command: list[str]) -> tuple[bool, str | None]:
+        chardev_id: str | None = None
+        for index, token in enumerate(command[:-1]):
+            if token not in ("-device", "--device"):
+                continue
+            driver, options = cls._keyval_options(command[index + 1])
+            if driver != "virtserialport" or options.get("name") != "org.qemu.guest_agent.0":
+                continue
+            chardev_id = options.get("chardev")
+            break
+        if chardev_id is None:
+            return False, None
+        for index, token in enumerate(command[:-1]):
+            if token not in ("-chardev", "--chardev"):
+                continue
+            driver, options = cls._keyval_options(command[index + 1])
+            if driver != "socket" or options.get("server", "off").lower() not in ("on", "yes", "1", "true"):
+                continue
+            if options.get("id") == chardev_id:
+                return True, options.get("path")
+        return True, None
+
+    @classmethod
+    def _qga_socket_from_command(
+        cls, command: list[str], work_dir: Path | None = None
+    ) -> str | None:
+        _configured, path = cls._qga_guest_port(command)
+        if path and not Path(path).is_absolute() and work_dir is not None:
+            path = str(work_dir / path)
+        return path
+
+    @staticmethod
+    def _qemu_machine_bus(machine: str) -> tuple[str, int] | None:
+        if machine == "pc" or (
+            machine.startswith("pc-") and not machine.startswith("pc-q35-")
+        ):
+            return "pci.0", 31
+        if machine == "q35" or machine.startswith("pc-q35-"):
+            return "pcie.0", 30
+        if machine == "virt" or machine.startswith("virt-"):
+            return "pcie.0", 30
+        return None
+
+    @classmethod
+    def _qemu_guest_agent_args(cls, qga_path: str, machine: str, base_cmd: list[str]) -> list[str]:
+        """Append a managed QGA channel only when its PCI slot is provably free."""
+        configured, _path = cls._qga_guest_port(base_cmd)
+        if configured:
+            return []
+        if any(flag in base_cmd for flag in (
+            "-readconfig", "--readconfig", "-net", "--net", "-audio", "--audio",
+            "-soundhw", "--soundhw", "-usb", "--usb",
+        )):
+            return []
+        explicit_nic = False
+        for index, token in enumerate(base_cmd[:-1]):
+            if token in ("-nic", "--nic"):
+                if base_cmd[index + 1] != "none":
+                    return []
+                explicit_nic = True
+        machine = cls._qemu_machine_from_command(base_cmd, machine)
+        topology = cls._qemu_machine_bus(machine)
+        if topology is None:
+            # Keep operator-selected machines without a known PCI topology bootable.
+            return []
+        bus, top_slot = topology
+        machine_values: list[str] = []
+        for index, token in enumerate(base_cmd):
+            if token in ("-machine", "--machine", "-M", "--M") and index + 1 < len(base_cmd):
+                machine_values.append(base_cmd[index + 1])
+            elif token.startswith(("--machine=", "-machine=", "-M=", "--M=")):
+                machine_values.append(token.split("=", 1)[1])
+            elif token.startswith("-M") and len(token) > 2:
+                machine_values.append(token[2:])
+        if bus == "pcie.0" and (
+            "-usbdevice" in base_cmd
+            or "--usbdevice" in base_cmd
+            or any(
+                part.lower() in ("usb=on", "usb=1", "usb=yes", "usb=true")
+                for value in machine_values for part in value.split(",")
+            )
+        ):
+            # Q35's implicit ICH9 USB controller layout varies with machine
+            # properties; do not guess root-port occupancy.
+            return []
+        first_auto_slot = 3 if bus == "pci.0" else 1
+        used_slots: set[int] = set()
+        chardev_ids: set[str] = set()
+        chardev_paths: set[str] = set()
+        auto_count = 0
+        implicit_virtio_drives = 0
+        for index, token in enumerate(base_cmd[:-1]):
+            if token in ("-device", "--device"):
+                if base_cmd[index + 1].lstrip().startswith(("{", "json:")):
+                    return []
+                driver, options = cls._keyval_options(base_cmd[index + 1])
+                device_bus = options.get("bus")
+                if device_bus is not None and device_bus != bus:
+                    continue
+                address = options.get("addr")
+                if address:
+                    slot = address.split(".", 1)[0].removeprefix("0x")
+                    try:
+                        used_slots.add(int(slot, 16))
+                    except ValueError:
+                        return []
+                elif driver != "virtserialport":
+                    auto_count += 1
+            elif token in ("-chardev", "--chardev"):
+                driver, options = cls._keyval_options(base_cmd[index + 1])
+                if options.get("id"):
+                    chardev_ids.add(options["id"])
+                if driver == "socket" and options.get("path"):
+                    path = Path(options["path"])
+                    if not path.is_absolute():
+                        path = Path(qga_path).parent / path
+                    chardev_paths.add(os.path.normpath(str(path)))
+            elif token in ("-drive", "--drive"):
+                options = cls._drive_options(base_cmd[index + 1])
+                if options.get("if") == "virtio":
+                    implicit_virtio_drives += 1
+            elif token in ("-vga", "--vga"):
+                if base_cmd[index + 1].lower() != "none":
+                    auto_count += 1
+            elif token in ("-usbdevice", "--usbdevice"):
+                if base_cmd[index + 1].lower() != "tablet":
+                    return []
+                # Legacy USB input creates an implicit USB controller on PC.
+                auto_count += 1
+            elif token in ("-virtfs", "--virtfs"):
+                # QEMU creates an implicit virtio-9p-pci device for each share.
+                auto_count += 1
+
+        if (
+            not any(flag in base_cmd for flag in ("-netdev", "--netdev"))
+            and not explicit_nic
+            and not any(flag in base_cmd for flag in ("-nodefaults", "--nodefaults"))
+        ):
+            # QEMU creates a default NIC when no network options were supplied.
+            auto_count += 1
+
+        occupied = set(used_slots)
+        if bus == "pcie.0":
+            occupied.update((1, 31))  # Q35 VGA and ICH9-LPC reserve root slots.
+        for _ in range(auto_count + implicit_virtio_drives):
+            slot = next(
+                (
+                    candidate
+                    for candidate in range(first_auto_slot, top_slot + 1)
+                    if candidate not in occupied
+                ),
+                None,
+            )
+            if slot is None:
+                return []
+            occupied.add(slot)
+        qga_slot = next(
+            (slot for slot in range(top_slot, first_auto_slot - 1, -1) if slot not in occupied),
+            None,
+        )
+        if qga_slot is None:
+            # QGA is optional; preserve a valid existing topology and use ACPI on stop.
+            return []
+        chardev_id = "nova_ve_qga"
+        suffix = 0
+        while chardev_id in chardev_ids:
+            suffix += 1
+            chardev_id = f"nova_ve_qga_{suffix}"
+        managed_qga_path = Path(qga_path)
+        base_qga_name = managed_qga_path.name
+        qga_path_candidate = os.path.normpath(str(managed_qga_path))
+        suffix = 0
+        while qga_path_candidate in chardev_paths:
+            suffix += 1
+            qga_path_candidate = os.path.normpath(
+                str(managed_qga_path.with_name(f"{Path(base_qga_name).stem}-{suffix}.sock"))
+            )
+        return [
+            "-chardev", f"socket,id={chardev_id},path={qga_path_candidate},server=on,wait=off",
+            "-device", f"virtio-serial-pci,bus={bus},addr=0x{qga_slot:x}",
+            "-device", f"virtserialport,chardev={chardev_id},name=org.qemu.guest_agent.0",
+        ]
+
+    @staticmethod
+    def _qmp_socket_from_command(command: list[str], work_dir: Path) -> str | None:
+        qmp_args: list[str] = []
+        for index, token in enumerate(command):
+            if token in ("-qmp", "--qmp") and index + 1 < len(command):
+                qmp_args.append(command[index + 1])
+            elif token.startswith(("-qmp=", "--qmp=")):
+                qmp_args.append(token.split("=", 1)[1])
+        listeners = []
+        for qmp_arg in qmp_args:
+            if not qmp_arg.startswith("unix:"):
+                continue
+            address, *options = qmp_arg.split(",")
+            flags = set(options)
+            if not ({"server", "server=on", "server=yes", "server=1", "server=true"} & {flag.lower() for flag in flags}):
+                continue
+            path = Path(address.split("unix:", 1)[1])
+            listeners.append(str(path if path.is_absolute() else work_dir / path))
+        for preferred in (work_dir / "qmp.sock", work_dir / "qmp-control.sock"):
+            if str(preferred) in listeners:
+                return str(preferred)
+        return listeners[-1] if listeners else None
+
+    @staticmethod
+    def _managed_qmp_args(command: list[str], work_dir: Path) -> list[str]:
+        default_path = work_dir / "qmp.sock"
+        control_path = work_dir / "qmp-control.sock"
+        default_client_mode = False
+        control_server = False
+        for index, token in enumerate(command):
+            if token in ("-qmp", "--qmp") and index + 1 < len(command):
+                value = command[index + 1]
+            elif token.startswith(("-qmp=", "--qmp=")):
+                value = token.split("=", 1)[1]
+            else:
+                continue
+            if not value.startswith("unix:"):
+                continue
+            address, *options = value.split(",")
+            path = Path(address.split("unix:", 1)[1])
+            path = path if path.is_absolute() else work_dir / path
+            server = bool(
+                {"server", "server=on", "server=yes", "server=1", "server=true"}
+                & {option.lower() for option in options}
+            )
+            if path == default_path and server:
+                return []
+            if path == default_path and not server:
+                default_client_mode = True
+            if path == control_path and server:
+                control_server = True
+        if control_server:
+            return []
+        managed_path = control_path if default_client_mode else default_path
+        return ["-qmp", f"unix:{managed_path},server,nowait"]
+
+    @staticmethod
     def _qemu_mgmt_nic_args(
         mgmt: dict[str, Any], nic_model: str, machine: str, max_nics: int
     ) -> list[str]:
@@ -5466,6 +5994,15 @@ class NodeRuntimeService:
             extra_args = _without_boot_option(extra_args)
         try:
             cmd = _merge_qemu_args(cmd, extra_args)
+            cmd.extend(self._managed_qmp_args(cmd, work_dir))
+            cmd.extend(
+                self._qemu_guest_agent_args(str(work_dir / "qga.sock"), machine, cmd)
+            )
+            qmp_socket_path = self._qmp_socket_from_command(cmd, work_dir)
+        except NodeRuntimeError:
+            for tap in provisioned_taps:
+                host_net.try_link_del(tap)
+            raise
         except ValueError as exc:
             # Sweep TAPs we already created so the lab does not leak
             # kernel objects when arg parsing rejects the launch.
@@ -5503,7 +6040,7 @@ class NodeRuntimeService:
         # not be bound the very first ms after spawn, so we retry each
         # call once on transport failure. Best-effort: if QMP still
         # rejects, the next ``ensure_lab_bridges`` reconcile catches it.
-        if unconnected_nic_indices:
+        if unconnected_nic_indices and qmp_socket_path:
             qmp_path = str(qmp_socket_path)
             for unconnected_index in unconnected_nic_indices:
                 args = {"name": f"net{unconnected_index}", "up": False}
@@ -5561,7 +6098,8 @@ class NodeRuntimeService:
             "work_dir": str(work_dir),
             "stdout_log": str(stdout_log),
             "stderr_log": str(stderr_log),
-            "qmp_socket": str(qmp_socket_path),
+            "qmp_socket": qmp_socket_path,
+            "qga_socket": self._qga_socket_from_command(cmd, work_dir),
             "command": cmd,
             "machine": machine,
             # #278: what actually launched, for introspection/debugging.
@@ -5706,6 +6244,11 @@ class NodeRuntimeService:
             extra_args = _without_boot_option(extra_args)
         try:
             merged_cmd = _merge_qemu_args(cmd, extra_args)
+            merged_cmd.extend(self._managed_qmp_args(merged_cmd, Path("<work-dir>")))
+            machine = self._resolve_qemu_machine(node)[0]
+            merged_cmd.extend(
+                self._qemu_guest_agent_args("<work-dir>/qga.sock", machine, merged_cmd)
+            )
         except ValueError as exc:
             raise NodeRuntimeError(
                 f"Invalid qemu_options (template {node.get('template') or 'unknown'}): {exc}"
@@ -8613,8 +9156,250 @@ class NodeRuntimeService:
 
         self._schedule_runtime_task(publish)
 
+    @staticmethod
+    def _qga_read_response(
+        client: socket.socket,
+        deadline: float,
+        *,
+        expected_id: int | None = None,
+        strict: bool = False,
+    ) -> dict[str, Any]:
+        """Read a response, discarding stale data until the sync token matches."""
+        response = bytearray()
+        in_frame = expected_id is None
+        while True:
+            if expected_id is not None:
+                while (sentinel := response.find(b"\xff")) >= 0:
+                    del response[:sentinel + 1]
+                    in_frame = True
+                if not in_frame:
+                    response.clear()
+            newline = response.find(b"\n")
+            if newline >= 0 and in_frame:
+                line = bytes(response[:newline]).strip()
+                del response[:newline + 1]
+                if not line:
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+                    if strict:
+                        raise ValueError("QEMU guest-agent returned malformed JSON")
+                    continue
+                if not isinstance(parsed, dict):
+                    if strict:
+                        raise ValueError("QEMU guest-agent returned a non-object response")
+                    continue
+                if expected_id is None or parsed.get("return") == expected_id:
+                    return parsed
+                in_frame = False
+                continue
+            if len(response) > 65536:
+                raise OSError("QEMU guest-agent response is too large")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if strict and response:
+                    raise ValueError("QEMU guest-agent returned a truncated response")
+                raise socket.timeout("QEMU guest-agent response timed out")
+            client.settimeout(remaining)
+            try:
+                chunk = client.recv(4096)
+            except socket.timeout as exc:
+                if strict and response:
+                    raise ValueError("QEMU guest-agent returned a truncated response") from exc
+                raise
+            if not chunk:
+                raise EOFError("QEMU guest-agent closed before replying")
+            response.extend(chunk)
+
+    @staticmethod
+    def _verify_qga_peer(
+        client: socket.socket,
+        expected_pid: int | None,
+        expected_create_time: float | None,
+        socket_path: str = "",
+    ) -> None:
+        _verify_unix_process_peer(
+            client, expected_pid, expected_create_time, "QEMU guest-agent socket", socket_path
+        )
+
+    def _qga_command(
+        self,
+        socket_path: str,
+        command: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        expect_reply: bool = True,
+        no_reply_is_success: bool = False,
+        expected_pid: int | None = None,
+        expected_create_time: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Synchronize a QGA stream, then send one guest-agent command."""
+        if not socket_path:
+            raise OSError("QEMU guest-agent socket is unavailable")
+        deadline = time.monotonic() + QEMU_GUEST_AGENT_TIMEOUT_SECONDS
+        sync_id = int.from_bytes(os.urandom(8), "big") & ((1 << 63) - 1)
+        command_lock = _qga_command_lock(socket_path)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not command_lock.acquire(timeout=remaining):
+            raise socket.timeout("QEMU guest-agent command lock timed out")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(max(0.001, deadline - time.monotonic()))
+                client.connect(socket_path)
+                self._verify_qga_peer(
+                    client, expected_pid, expected_create_time, socket_path
+                )
+                sync = {
+                    "execute": "guest-sync-delimited",
+                    "arguments": {"id": sync_id},
+                }
+                client.sendall(b"\xff" + json.dumps(sync).encode("utf-8") + b"\r\n")
+                self._qga_read_response(client, deadline, expected_id=sync_id)
+                request: dict[str, Any] = {"execute": command}
+                if arguments is not None:
+                    request["arguments"] = arguments
+                client.sendall(json.dumps(request).encode("utf-8") + b"\r\n")
+                if not expect_reply:
+                    return None
+                reply_deadline = (
+                    time.monotonic() + QEMU_GUEST_AGENT_TIMEOUT_SECONDS
+                    if no_reply_is_success
+                    else deadline
+                )
+                try:
+                    return self._qga_read_response(client, reply_deadline, strict=True)
+                except socket.timeout:
+                    if no_reply_is_success:
+                        return None
+                    raise
+        finally:
+            command_lock.release()
+
+    def _qga_socket_path(self, runtime: dict[str, Any]) -> str:
+        path = runtime.get("qga_socket")
+        command = runtime.get("command") or []
+        configured, command_path = self._qga_guest_port(command) if command else (False, None)
+        work_dir = runtime.get("work_dir")
+        if not work_dir and runtime.get("qmp_socket"):
+            work_dir = str(Path(runtime["qmp_socket"]).parent)
+        if not path:
+            path = command_path
+        if path and not Path(path).is_absolute() and work_dir:
+            path = str(Path(work_dir) / path)
+        if not path and command:
+            return ""
+        if not path and work_dir:
+            path = str(Path(work_dir) / "qga.sock")
+        if not path and runtime.get("lab_id") and runtime.get("node_id") is not None:
+            path = str(self._work_dir(runtime["lab_id"], int(runtime["node_id"])) / "qga.sock")
+        return str(path or "")
+
+    def _qga_agent_responding(self, runtime: dict[str, Any]) -> bool:
+        if runtime.get("pid") is None or runtime.get("pid_create_time") is None:
+            return False
+        try:
+            response = self._qga_command(
+                self._qga_socket_path(runtime),
+                "guest-ping",
+                expected_pid=int(runtime["pid"]),
+                expected_create_time=float(runtime["pid_create_time"]),
+            )
+        except (OSError, EOFError, ValueError, json.JSONDecodeError):
+            return False
+        return bool(response and "return" in response and "error" not in response)
+
+    def qemu_guest_agent_running(self, lab_id: str, node_id: int) -> bool:
+        """Probe the guest agent for a node owned by this compute host."""
+        runtime = self._runtime_record(lab_id, node_id)
+        return bool(runtime and runtime.get("kind") == "qemu" and self._qga_agent_responding(runtime))
+
+    def qemu_guest_agent_status_for_node(
+        self, lab_data: dict[str, Any], node_id: int
+    ) -> bool:
+        """Probe a local or remotely placed QEMU node for extended node info."""
+        lab_id = self._lab_id(lab_data)
+        node = (lab_data.get("nodes") or {}).get(str(node_id))
+        if not lab_id or not isinstance(node, dict) or node.get("type") != "qemu":
+            return False
+        cluster = self._cluster()
+        entry = cluster.get(lab_id, node_id) if cluster else None
+        if entry is not None and cluster.target(entry) not in (None, cluster.local_id):
+            if entry["state"] != "running":
+                return False
+            try:
+                status = cluster.query("qemu_guest_agent_status", entry)
+            except Exception:  # noqa: BLE001 — an unavailable host means unavailable status
+                _logger.debug("Could not read remote QEMU guest-agent status", exc_info=True)
+                return False
+            return isinstance(status, dict) and status.get("running") is True
+        return self.qemu_guest_agent_running(lab_id, node_id)
+
+    @classmethod
+    def _effective_qmp_socket(cls, runtime: dict[str, Any]) -> str:
+        command = runtime.get("command") or []
+        work_dir_value = runtime.get("work_dir")
+        if command and work_dir_value:
+            effective = cls._qmp_socket_from_command(command, Path(work_dir_value))
+            if effective:
+                return effective
+        return str(runtime.get("qmp_socket") or "")
+
+    def _request_qemu_graceful_shutdown(
+        self, runtime: dict[str, Any], *, deadline: float | None = None
+    ) -> bool:
+        """Request guest-agent shutdown when healthy, otherwise ACPI powerdown."""
+        qga_path = self._qga_socket_path(runtime)
+        try:
+            if self._qga_agent_responding(runtime):
+                response = self._qga_command(
+                    qga_path,
+                    "guest-shutdown",
+                    no_reply_is_success=True,
+                    expected_pid=int(runtime["pid"]) if runtime.get("pid") is not None else None,
+                    expected_create_time=(
+                        float(runtime["pid_create_time"])
+                        if runtime.get("pid_create_time") is not None
+                        else None
+                    ),
+                )
+                if response is None or ("return" in response and "error" not in response):
+                    return True
+        except (OSError, EOFError, ValueError, json.JSONDecodeError):
+            pass
+        qmp_path = self._effective_qmp_socket(runtime)
+        if qmp_path:
+            try:
+                timeout = None if deadline is None else deadline - time.monotonic()
+                if timeout is None or timeout > 0:
+                    if timeout is None:
+                        self._qmp_command(
+                            qmp_path,
+                            "system_powerdown",
+                            expected_pid=runtime.get("pid"),
+                            expected_create_time=runtime.get("pid_create_time"),
+                        )
+                    else:
+                        self._qmp_command(
+                            qmp_path,
+                            "system_powerdown",
+                            timeout=timeout,
+                            expected_pid=runtime.get("pid"),
+                            expected_create_time=runtime.get("pid_create_time"),
+                        )
+            except Exception:  # noqa: BLE001 — forced shutdown remains the fallback
+                _logger.debug("QMP ACPI shutdown request failed", exc_info=True)
+        return False
+
     def _qmp_command(
-        self, socket_path: str, command: str, arguments: dict[str, Any] | None = None
+        self,
+        socket_path: str,
+        command: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+        expected_pid: int | None = None,
+        expected_create_time: float | None = None,
     ) -> dict[str, Any]:
         """Send a QMP command with optional arguments and return the parsed
         response dict. Wraps :func:`_default_qmp_client` so tests can
@@ -8636,6 +9421,17 @@ class NodeRuntimeService:
         # ``(socket_path, command, arguments)`` to capture both pieces.
         client = self._qmp_client
         try:
+            if client is _default_qmp_client and (
+                timeout is not None or expected_pid is not None
+            ):
+                return _qmp_send_with_args(
+                    socket_path,
+                    command,
+                    arguments,
+                    timeout=2.0 if timeout is None else timeout,
+                    expected_pid=expected_pid,
+                    expected_create_time=expected_create_time,
+                )
             try:
                 # Test-injected client may accept a 3rd positional arg.
                 return client(socket_path, command, arguments) if arguments else client(socket_path, command)  # type: ignore[call-arg]
@@ -9846,77 +10642,140 @@ class NodeRuntimeService:
             return
         except psutil.Error as exc:
             raise NodeRuntimeError("Could not confirm that the node process stopped.") from exc
+        if self._cleanup_process(pid, expected_create_time) is not None:
+            raise NodeRuntimeError("The node process is still running after termination.")
 
     def _stop_qemu_runtime(self, runtime: dict[str, Any], *, confirm_stopped: bool = False) -> None:
-        try:
-            self._terminate_qemu_runtime(runtime, confirm_stopped=confirm_stopped)
-        finally:
-            mgmt = runtime.get("mgmt")
-            if isinstance(mgmt, dict) and runtime.get("lab_id") and runtime.get("node_id") is not None:
-                lab_id, node_id = runtime["lab_id"], int(runtime["node_id"])
-                if mgmt.get("mode") == "dhcp_client":
-                    self._sync_mgmt_dnsmasq(lab_id, mgmt["bridge"], mgmt["gateway_cidr"])
-                else:
-                    host_net.sweep_node_host_ifaces(lab_id, node_id)
+        self._terminate_qemu_runtime(runtime, confirm_stopped=confirm_stopped)
+        mgmt = runtime.get("mgmt")
+        if isinstance(mgmt, dict) and runtime.get("lab_id") and runtime.get("node_id") is not None:
+            lab_id, node_id = runtime["lab_id"], int(runtime["node_id"])
+            if mgmt.get("mode") == "dhcp_client":
+                self._sync_mgmt_dnsmasq(lab_id, mgmt["bridge"], mgmt["gateway_cidr"])
 
     def _terminate_qemu_runtime(self, runtime: dict[str, Any], *, confirm_stopped: bool = False) -> None:
         pid = runtime.get("pid")
-        self._stop_port_forward_proxies(runtime, console_pids=set())
         if not pid:
             if confirm_stopped:
                 raise NodeRuntimeError("QEMU runtime has no process identity to verify.")
-            self._sweep_qemu_taps(runtime)
+            self._cleanup_qemu_resources(runtime)
             return
-        if confirm_stopped:
-            expected = runtime.get("pid_create_time")
-            if self._cleanup_process(pid, expected) is None:
-                self._sweep_qemu_taps(runtime)
+        expected = runtime.get("pid_create_time")
+        if expected is None:
+            raise NodeRuntimeError("QEMU runtime has no recorded process start time.")
+        process = self._cleanup_process(pid, expected)
+        if process is None:
+            self._cleanup_qemu_resources(runtime)
+            return
+
+        deadline = time.monotonic() + QEMU_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
+        self._request_qemu_graceful_shutdown(runtime, deadline=deadline)
+        self._wait_for_qemu_shutdown(runtime, pid, expected, deadline)
+
+        self._cleanup_qemu_resources(runtime)
+
+    def _cleanup_qemu_resources(self, runtime: dict[str, Any]) -> None:
+        lab_id = runtime.get("lab_id")
+        node_id = runtime.get("node_id")
+        if not lab_id or node_id is None:
+            raise NodeRuntimeError("QEMU runtime has no lab/node ownership for cleanup.")
+        self._stop_port_forward_proxies(runtime, console_pids=set())
+        self._sweep_qemu_taps(runtime)
+        host_net.sweep_node_host_ifaces(lab_id, int(node_id))
+        self._unregister_pid(runtime.get("pid"), lab_id, node_id)
+
+    def _wait_for_qemu_shutdown(
+        self,
+        runtime: dict[str, Any],
+        pid: int,
+        expected_create_time: float,
+        deadline: float,
+    ) -> None:
+        qmp_path = self._effective_qmp_socket(runtime)
+        command = runtime.get("command") or []
+        no_shutdown = "-no-shutdown" in command or "--no-shutdown" in command
+        for index, token in enumerate(command):
+            if token in ("-action", "--action") and index + 1 < len(command):
+                action = command[index + 1]
+            elif token.startswith(("-action=", "--action=")):
+                action = token.split("=", 1)[1]
+            else:
+                continue
+            if "shutdown=pause" in action.split(","):
+                no_shutdown = True
+        next_qmp_check = 0.0
+
+        while True:
+            process = self._cleanup_process(pid, expected_create_time)
+            if process is None:
                 return
-            if expected is None:
-                raise NodeRuntimeError("QEMU runtime has no recorded process start time.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                process.wait(timeout=min(1.0, remaining))
+                return
+            except psutil.NoSuchProcess:
+                return
+            except psutil.TimeoutExpired:
+                pass
+            except psutil.Error as exc:
+                raise NodeRuntimeError("Could not wait for the QEMU process to stop.") from exc
 
-        try:
-            os.killpg(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            if confirm_stopped:
-                self._confirm_process_exit(pid, expected)
-            self._sweep_qemu_taps(runtime)
-            self._unregister_pid(pid)
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if no_shutdown and qmp_path and now >= next_qmp_check:
+                try:
+                    qmp_timeout = min(0.5, max(0.001, deadline - now))
+                    status = self._qmp_command(
+                        qmp_path,
+                        "query-status",
+                        timeout=qmp_timeout,
+                        expected_pid=pid,
+                        expected_create_time=expected_create_time,
+                    ).get("return", {}).get("status")
+                    if status == "shutdown":
+                        # QEMU launched with -no-shutdown stays alive after the guest halts.
+                        remaining = deadline - time.monotonic()
+                        if remaining > 0:
+                            self._qmp_command(
+                                qmp_path,
+                                "quit",
+                                timeout=min(0.5, remaining),
+                                expected_pid=pid,
+                                expected_create_time=expected_create_time,
+                            )
+                except Exception:  # noqa: BLE001 — continue waiting, then verify before forcing
+                    _logger.debug("QMP shutdown status check failed", exc_info=True)
+                next_qmp_check = now + 1
+
+        _logger.warning(
+            "QEMU process %s did not stop after %s seconds; forcing it off",
+            pid,
+            QEMU_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+        )
+        self._force_qemu_process(pid, expected_create_time, runtime)
+
+    def _force_qemu_process(
+        self, pid: int, expected_create_time: float, runtime: dict[str, Any]
+    ) -> None:
+        # Never signal a recycled PID; retain the runtime record if identity cannot be proven.
+        process = self._cleanup_process(pid, expected_create_time)
+        if process is None:
             return
-        except PermissionError:
-            host_net.qemu_process_signal(pid, "term")
-
         try:
-            psutil.Process(pid).wait(timeout=5)
+            process.kill()
         except psutil.NoSuchProcess:
             pass
-        except (psutil.Error, psutil.TimeoutExpired):
-            if not confirm_stopped or self._cleanup_process(pid, expected) is not None:
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    host_net.qemu_process_signal(pid, "kill")
-
-        if confirm_stopped:
-            self._confirm_process_exit(int(pid), runtime.get("pid_create_time"))
-
-        # US-302: sweep the per-NIC TAPs owned by this VM. Best-effort
-        # via ``try_link_del`` so already-removed TAPs (cleanup sweeper
-        # from US-206 ran first) do not raise.
-        self._sweep_qemu_taps(runtime)
-
-        # US-201/US-203: drop the QEMU pid from the registry synchronously
-        # so a recycled pid cannot inherit this entry's authorization.
-        self._unregister_pid(pid)
-
-        # US-206: sweep per-node TAP/veth host-ends left behind by this QEMU node.
-        # Best-effort — failures are logged inside sweep_node_host_ifaces.
-        lab_id = runtime.get("lab_id", "")
-        node_id = runtime.get("node_id")
-        if lab_id and node_id is not None:
-            host_net.sweep_node_host_ifaces(lab_id, int(node_id))
+        except psutil.AccessDenied:
+            host_net.qemu_process_signal(
+                pid,
+                "kill",
+                lab_id=str(runtime.get("lab_id") or ""),
+                node_id=int(runtime["node_id"]) if runtime.get("node_id") is not None else None,
+            )
+        self._confirm_process_exit(pid, expected_create_time)
 
     @staticmethod
     def _sweep_qemu_taps(runtime: dict[str, Any]) -> None:
@@ -9924,11 +10783,16 @@ class NodeRuntimeService:
             host_net.try_link_del(tap)
 
     @staticmethod
-    def _unregister_pid(pid: int | None) -> None:
+    def _unregister_pid(
+        pid: int | None, lab_id: str | None = None, node_id: int | None = None
+    ) -> None:
         if not pid:
             return
         try:
-            runtime_pids.unregister(int(pid))
+            if lab_id is not None and node_id is not None:
+                runtime_pids.unregister(int(pid), lab_id=lab_id, node_id=node_id)
+            else:
+                runtime_pids.unregister(int(pid))
         except Exception:  # noqa: BLE001 — best-effort cleanup
             pass
 

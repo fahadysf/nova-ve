@@ -32,7 +32,7 @@ from app.services.folder_service import (
 )
 from app.services.guacamole_db_service import forget_passwords_later
 from app.services.lab_relocation import follow_moved_labs, relocation_lab_id, require_labs_stopped
-from app.services.node_runtime_service import NodeRuntimeError
+from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 from app.services import audit_service
 from app.services.lab_service import LabService, cleanup_folder_lab_runtime, read_folder_labs
 
@@ -657,7 +657,7 @@ async def delete_folder_guarded(
     and nothing is changed. ``SharedCloudReferenceError`` is left to the caller,
     which decides how much of it the requester may read.
     """
-    async def delete_and_commit(folder_prefix: str) -> tuple[dict | None, list[tuple[str, dict | None]]]:
+    async def snapshot(folder_prefix: str):
         descendants = [
             lab for lab in await LabService(db).list_labs()
             if lab.filename == folder_prefix or lab.filename.startswith(f"{folder_prefix}/")
@@ -677,47 +677,120 @@ async def delete_folder_guarded(
                     "A lab file cannot be read, and compute hosts still hold its nodes. Repair "
                     "the file before deleting the folder.",
                 )
+
+        return descendants, folder_labs
+
+    def same_snapshot(left_descendants, left_labs, right_descendants, right_labs) -> bool:
+        left_rows = {
+            (lab.filename, str(getattr(lab, "id", "")), str(getattr(lab, "owner", "")))
+            for lab in left_descendants
+        }
+        right_rows = {
+            (lab.filename, str(getattr(lab, "id", "")), str(getattr(lab, "owner", "")))
+            for lab in right_descendants
+        }
+        return left_rows == right_rows and left_labs == right_labs
+
+    async def delete_locked(folder_prefix: str, descendants, folder_labs) -> None:
+        async with FolderService.delete_folder(folder_prefix):
+            # QEMU graceful waits happen before this host-wide lock is acquired.
+            # Cleanup here confirms stopped nodes, drops host state, then unlinks.
+            await asyncio.to_thread(cleanup_folder_lab_runtime, folder_labs)
+            try:
+                for lab in descendants:
+                    await db.delete(lab)
+                await db.commit()
+            except BaseException:
+                await db.rollback()
+                raise
+
+    async def delete_all(folder_prefix: str) -> tuple[dict | None, list[tuple[str, dict | None]]]:
+        async with folder_mutation_lock():
+            descendants, folder_labs = await snapshot(folder_prefix)
+
+        runtime = NodeRuntimeService()
+        lock_plan: dict[str, set[int]] = {}
+        qemu_plan: list[tuple[str, dict, int]] = []
+        for filename, data in folder_labs:
+            row = next((lab for lab in descendants if lab.filename == filename), None)
+            lab_id = str((data or {}).get("id") or getattr(row, "id", "") or "")
+            if not lab_id:
+                continue
+            nodes = (data or {}).get("nodes") or {}
+            if not isinstance(nodes, dict):
+                nodes = {}
+            node_ids = {int(i) for i in nodes if str(i).isdecimal()}
+            node_ids |= cluster_registry.remote_node_ids(lab_id)
+            node_ids |= runtime.lab_runtime_node_ids(lab_id)
+            lock_plan[lab_id] = node_ids
+            for node_id in node_ids:
+                node = nodes.get(str(node_id))
+                local_runtime = runtime._runtime_record(
+                    lab_id, node_id, include_stopped=True
+                )
+                if (
+                    (isinstance(node, dict) and node.get("type") == "qemu")
+                    or (local_runtime and local_runtime.get("kind") == "qemu")
+                ):
+                    qemu_plan.append((lab_id, data or {"id": lab_id, "nodes": {}}, node_id))
+
         try:
             async with AsyncExitStack() as exclusives:
-                for _, data in folder_labs:
-                    lab_id = str((data or {}).get("id") or "")
-                    if not lab_id:
-                        continue
-                    nodes = data.get("nodes") or {}
-                    if not isinstance(nodes, dict):
-                        # The cleanup below refuses the lab the way deleting
-                        # it alone would; don't guess its node ids here.
-                        nodes = {}
-                    node_ids = {int(i) for i in nodes if str(i).isdecimal()}
-                    node_ids |= cluster_registry.remote_node_ids(lab_id)
-                    await exclusives.enter_async_context(cluster_service.exclusive(lab_id, node_ids))
-                if precondition is not None:
-                    refusal = await precondition(folder_prefix, descendants, folder_labs)
-                    if refusal is not None:
-                        return refusal, []
-                async with FolderService.delete_folder(folder_prefix):
-                    # #556: stop each lab's nodes and drop its host state
-                    # before the files go, the way deleting that lab does.
-                    # A failure restores the folder with every file in place.
-                    await asyncio.to_thread(cleanup_folder_lab_runtime, folder_labs)
-                    try:
-                        for lab in descendants:
-                            await db.delete(lab)
-                        await db.commit()
-                    except BaseException:
-                        await db.rollback()
-                        raise
+                for lab_id, node_ids in lock_plan.items():
+                    await exclusives.enter_async_context(
+                        cluster_service.exclusive(lab_id, node_ids)
+                    )
+
+                if qemu_plan:
+                    # Permission, shared-network and approval refusals precede
+                    # VM shutdown. This short preflight releases IPAM before waits.
+                    async with folder_mutation_lock():
+                        current_descendants, current_labs = await snapshot(folder_prefix)
+                        if not same_snapshot(
+                            descendants, folder_labs, current_descendants, current_labs
+                        ):
+                            return {
+                                "code": 409,
+                                "status": "fail",
+                                "message": "The folder changed while deletion was being prepared; retry.",
+                            }, []
+                        if precondition is not None:
+                            refusal = await precondition(
+                                folder_prefix, current_descendants, current_labs
+                            )
+                            if refusal is not None:
+                                return refusal, []
+
+                    for lab_id, data, node_id in qemu_plan:
+                        await run_mutation(runtime.prestop_node, data, node_id)
+
+                async with folder_mutation_lock():
+                    current_descendants, current_labs = await snapshot(folder_prefix)
+                    if not same_snapshot(
+                        descendants, folder_labs, current_descendants, current_labs
+                    ):
+                        return {
+                            "code": 409,
+                            "status": "fail",
+                            "message": "The folder changed while nodes were stopping; retry.",
+                        }, []
+                    if precondition is not None:
+                        refusal = await precondition(
+                            folder_prefix, current_descendants, current_labs
+                        )
+                        if refusal is not None:
+                            return refusal, []
+                    await delete_locked(folder_prefix, current_descendants, current_labs)
+                    return None, current_labs
         finally:
             if cluster_registry.dirty:
                 await cluster_service.flush(db)
-        return None, folder_labs
 
     try:
         folder_prefix = _normalize_folder_path(_scoped_folder_path(current_user, folder_path, treat_as_absolute=True))
-        async with folder_mutation_lock():
-            (refusal, deleted_labs), cancelled = await wait_for_mutation(
-                asyncio.create_task(delete_and_commit(folder_prefix))
-            )
+        (refusal, deleted_labs), cancelled = await wait_for_mutation(
+            asyncio.create_task(delete_all(folder_prefix))
+        )
     except ClusterError as e:
         return e.envelope()
     except NodeRuntimeError as e:

@@ -192,11 +192,11 @@ class ClusterRegistry:
                 status=503,
             ) from exc
         changes: dict[str, Any] = {"operation_id": operation_id, "error": result.get("error")}
-        if result.get("running") is False and action in ("start", "stop", "wipe"):
+        if result.get("running") is False and action in ("start", "prestop", "stop", "wipe"):
             changes.update(state="stopped", generation=None, networks=[])
             console_relay.close(key)
         succeeded = result.get("state") == "succeeded"
-        if action in ("stop", "wipe") and result.get("running") is not False:
+        if action in ("prestop", "stop", "wipe") and result.get("running") is not False:
             # Teardown without proof is a failure, whatever the host called it.
             succeeded = False
             if entry["state"] in ACTIVE_STATES:

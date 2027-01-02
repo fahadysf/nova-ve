@@ -153,12 +153,17 @@ def register(
         _atomic_write(entries)
 
 
-def unregister(pid: int) -> None:
-    """Drop the entry for ``pid`` from the registry. Idempotent."""
+def unregister(pid: int, *, lab_id: str | None = None, node_id: int | None = None) -> None:
+    """Drop a PID entry, optionally scoped to its original lab/node owner."""
     if not isinstance(pid, int) or pid <= 0:
         return
     with _registry_lock():
-        entries = [e for e in _read_registry() if e.get("pid") != pid]
+        entries = [
+            entry for entry in _read_registry()
+            if entry.get("pid") != pid
+            or (lab_id is not None and entry.get("lab_id") != lab_id)
+            or (node_id is not None and entry.get("node_id") != node_id)
+        ]
         _atomic_write(entries)
 
 

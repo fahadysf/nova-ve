@@ -139,6 +139,15 @@ def test_qemu_process_signal_rejects_unknown_signal() -> None:
         host_net.qemu_process_signal(4242, "hup")
 
 
+def test_qemu_process_signal_binds_privileged_fallback_to_node_owner(monkeypatch) -> None:
+    seen = []
+    monkeypatch.setattr(host_net, "_invoke_helper", lambda *args: seen.append(args))
+
+    host_net.qemu_process_signal(4242, "kill", lab_id="lab-1", node_id=7)
+
+    assert seen == [("qemu-process-signal", "4242", "kill", "lab-1", "7")]
+
+
 def test_name_helpers_stay_within_linux_interface_ceiling(monkeypatch) -> None:
     monkeypatch.setattr(host_net, "get_instance_id", lambda: "instance-for-hf7")
 

@@ -985,6 +985,8 @@ export interface NodeData {
   url?: string;
   cpu_usage?: number;
   ram_usage?: number;
+  /** The QEMU guest agent responded to a runtime probe. */
+  qemu_guest_agent_running?: boolean;
   /** #477 — whole-node footprint in bytes, from the poller's disk scan. */
   disk_usage?: number;
   extras?: Record<string, unknown>;
