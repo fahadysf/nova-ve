@@ -8,6 +8,7 @@
   import NetworkInfoContent from './NetworkInfoContent.svelte';
   import NodeConsoleList from './NodeConsoleList.svelte';
   import NodeForwardList from './NodeForwardList.svelte';
+  import QemuGuestAgentBadge from './QemuGuestAgentBadge.svelte';
   import { infoPanels, type InfoPanelEntry } from '$lib/stores/infoPanels';
   import { describePlacement, hostNamesStore, primeHostNames } from '$lib/services/cluster';
   import { describeMgmtNic } from '$lib/services/mgmtNic';
@@ -124,6 +125,11 @@
           {@const node = nodesById[String(entry.refId)]}
           {#if node}
             {@const fields = nodeFields(node, hostNames)}
+            {#if labId && node.type === 'qemu' && node.status === 2 && statusValue(node) === 'running'}
+              {#key labId}
+                <QemuGuestAgentBadge {labId} nodeId={node.id} active={!concealed} />
+              {/key}
+            {/if}
             <InfoFields fields={fields.slice(0, 3)} />
             <NodeConsoleList {labId} {node} />
             <InfoFields fields={fields.slice(3)} />

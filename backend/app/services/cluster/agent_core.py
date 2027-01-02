@@ -42,7 +42,7 @@ _logger = logging.getLogger("nova-ve.cluster.agent")
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _ACTIONS = (
-    "start", "stop", "wipe", "reconcile_links",
+    "start", "prestop", "stop", "wipe", "reconcile_links",
     "iol_snapshot", "nvram_snapshot", "config_backup", "config_purge", "config_restore",
 )
 _NVRAM_REQUIRED = {
@@ -223,10 +223,12 @@ class AgentCore:
             # A stop needs no definition on disk, and a reconciliation fence
             # carries a one-node stub: neither may replace the mirrored lab
             # that other running nodes depend on.
-            if action != "stop":
+            if action not in ("stop", "prestop"):
                 self.save_lab(lab)
             if action == "start":
                 runtime.start_node(lab, node_id)
+            elif action == "prestop":
+                runtime.prestop_node(lab, node_id)
             elif action == "stop":
                 runtime.stop_node(lab, node_id, confirm_stopped=bool(request.get("confirm_stopped")))
             elif action == "wipe":
@@ -275,16 +277,19 @@ class AgentCore:
                 outcome["reason"] = exc.reason
                 outcome["status"] = exc.status
         # The observed result, not the requested one.
-        outcome["running"] = self._liveness(runtime, lab_id, node_id)
+        outcome["running"] = self._liveness(runtime, lab, lab_id, node_id)
         outcome["has_data"] = runtime._work_dir(lab_id, node_id).exists()
         return outcome
 
     @staticmethod
-    def _liveness(runtime: NodeRuntimeService, lab_id: str, node_id: int) -> bool | None:
+    def _liveness(runtime: NodeRuntimeService, lab: dict[str, Any], lab_id: str, node_id: int) -> bool | None:
         """``False`` only when the runtime is proven gone; ``None`` when unsure."""
         try:
             if runtime.is_node_running(lab_id, node_id):
                 return True
+            node = (lab.get("nodes") or {}).get(str(node_id))
+            if isinstance(node, dict) and node.get("type") == "qemu":
+                return True if runtime._find_orphan_qemu_runtime(lab_id, node_id, node) else False
             record = runtime._runtime_record(
                 lab_id, node_id, include_stopped=True, require_valid=True
             )
@@ -431,7 +436,11 @@ class AgentCore:
                     if (lab_id, node_id) not in journaled and _SAFE_ID.fullmatch(lab_id):
                         self._journal_node(lab_id, node_id, 0)
                 else:
-                    entry["running"] = self._liveness(runtime, lab_id, node_id)
+                    try:
+                        lab = self.load_lab(lab_id)
+                    except (FileNotFoundError, ValueError):
+                        lab = {"id": lab_id, "nodes": {}}
+                    entry["running"] = self._liveness(runtime, lab, lab_id, node_id)
             except Exception:  # noqa: BLE001 - one bad record must not hide the rest
                 _logger.warning("could not probe runtime %s/%s", lab_id, node_id, exc_info=True)
                 entry["running"] = None
@@ -526,6 +535,8 @@ class AgentCore:
                 return runtime.read_live_mac(
                     lab_id, node_id, int(args.get("interface_index") or 0), lab_data=lab
                 )
+            if name == "qemu_guest_agent_status":
+                return {"running": runtime.qemu_guest_agent_running(lab_id, node_id)}
             if name == "qemu_preview":
                 return runtime.qemu_command_preview(lab, node_id)
             if name == "config_backups":

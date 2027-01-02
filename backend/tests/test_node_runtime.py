@@ -7,7 +7,10 @@ import hmac
 import json
 import os
 import secrets
+import socket
+import struct
 import subprocess
+import threading
 import time
 from unittest.mock import AsyncMock
 from pathlib import Path
@@ -488,7 +491,13 @@ async def test_start_stop_and_wipe_qemu_node(monkeypatch, patched_settings, samp
         is_running=lambda: True,
         status=lambda: "sleeping",
     ))
+    monkeypatch.setattr("app.services.node_runtime_service.psutil.process_iter", lambda *_args, **_kwargs: iter(()))
     monkeypatch.setattr("app.services.node_runtime_service.os.killpg", lambda pid, sig: killed.append((pid, sig)))
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "reconcile_orphan_qemu",
+        classmethod(lambda _cls: {"adopted": 0, "scanned": 0}),
+    )
     async def fake_console_url(*_args, **_kwargs):
         return "/html5/#/client/test-client?token=test-token"
 
@@ -546,11 +555,38 @@ async def test_start_stop_and_wipe_qemu_node(monkeypatch, patched_settings, samp
 
     stop_response = await labs.stop_node("sample.json", 1, current_user=SimpleNamespace(username="admin"))
     assert stop_response["code"] == 200
-    assert killed
+    assert killed == []  # A running QEMU that exits gracefully needs no signal.
 
     wipe_response = await labs.wipe_node("sample.json", 1, current_user=SimpleNamespace(username="admin"))
     assert wipe_response["code"] == 200
     assert not overlay_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_single_node_details_probe_guest_agent(monkeypatch, patched_settings, sample_lab):
+    calls = []
+    probes = []
+
+    def enrich(self, lab_id, node_id, node):
+        calls.append((lab_id, node_id))
+        return {**node, "qemu_guest_agent_running": False}
+
+    monkeypatch.setattr(NodeRuntimeService, "enrich_node", enrich)
+
+    def probe(self, lab_data, node_id):
+        probes.append((lab_data["id"], node_id))
+        return True
+
+    monkeypatch.setattr(NodeRuntimeService, "qemu_guest_agent_status_for_node", probe)
+
+    response = await labs.get_node(
+        "sample.json", 1, current_user=SimpleNamespace(username="admin")
+    )
+
+    assert response["code"] == 200
+    assert response["data"]["qemu_guest_agent_running"] is True
+    assert calls == [("lab-123", 1)]
+    assert probes == [("lab-123", 1)]
 
 
 @pytest.mark.asyncio
@@ -4068,12 +4104,14 @@ def test_us302_qemu_argv_contains_netdev_tap_not_user(
     recorded_popen = _setup_us302_qemu_runtime(monkeypatch, patched_settings)
 
     service = NodeRuntimeService()
-    service.start_node(_us302_lab_data(), 1)
+    runtime = service.start_node(_us302_lab_data(), 1)
 
     flat = " ".join(recorded_popen[0]["cmd"])
     assert "-netdev tap," in flat
     assert ",ifname=nve" in flat
     assert "-netdev user," not in flat
+    assert "virtserialport,chardev=nova_ve_qga,name=org.qemu.guest_agent.0" in flat
+    assert runtime["qga_socket"].endswith("/qga.sock")
 
 
 def test_us302_rollback_symmetry_with_docker_start(
@@ -4138,7 +4176,452 @@ def test_us302_qemu_stop_sweeps_tap_names(
     assert set(helper["try_link_del"]) == expected_taps
 
 
-def test_qemu_stop_falls_back_to_helper_when_process_owner_changed(
+def test_qemu_stop_requests_graceful_shutdown_and_waits_300_seconds(
+    monkeypatch, patched_settings
+):
+    service = NodeRuntimeService()
+    runtime = {
+        "kind": "qemu", "pid": 9001, "pid_create_time": 1.0,
+        "qmp_socket": "/tmp/qmp.sock",
+        "lab_id": "lab-1", "node_id": 1,
+    }
+    graceful: list[dict] = []
+    waited: list[float] = []
+    swept: list[dict] = []
+    unregistered: list[int] = []
+    killed: list[tuple[int, int]] = []
+    service._request_qemu_graceful_shutdown = lambda value, **_kwargs: graceful.append(value)
+    service._stop_port_forward_proxies = lambda *_a, **_kw: None
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.psutil.Process",
+        lambda _pid: SimpleNamespace(
+            create_time=lambda: 1.0,
+            status=lambda: "sleeping",
+            wait=lambda timeout: waited.append(timeout),
+        ),
+    )
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.os.killpg",
+        lambda pid, sig: killed.append((pid, sig)),
+    )
+    monkeypatch.setattr(service, "_sweep_qemu_taps", lambda value: swept.append(value))
+    monkeypatch.setattr(
+        service, "_unregister_pid", lambda pid, *_args: unregistered.append(pid)
+    )
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.host_net.sweep_node_host_ifaces",
+        lambda *_args: None,
+    )
+
+    service._terminate_qemu_runtime(runtime)
+
+    assert graceful == [runtime]
+    assert node_runtime_module.QEMU_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS == 300
+    assert waited == [1.0]
+    assert killed == []
+    assert swept == [runtime]
+    assert unregistered == [9001]
+
+
+def test_qemu_stop_forces_off_after_graceful_timeout(monkeypatch, patched_settings):
+    service = NodeRuntimeService()
+    runtime = {
+        "kind": "qemu", "pid": 9002, "pid_create_time": 1.0,
+        "qmp_socket": "/tmp/qmp.sock",
+        "lab_id": "lab-1", "node_id": 1,
+    }
+    graceful: list[dict] = []
+    helper_signals: list[tuple[int, str]] = []
+    killed_process = False
+    service._request_qemu_graceful_shutdown = lambda value, **_kwargs: graceful.append(value)
+    service._stop_port_forward_proxies = lambda *_a, **_kw: None
+    monkeypatch.setattr(node_runtime_module, "QEMU_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS", 0.0)
+
+    def wait(timeout):
+        raise psutil.TimeoutExpired(timeout, pid=9002)
+
+    def fake_process(_pid):
+        def kill():
+            raise psutil.AccessDenied(pid=9002)
+
+        return SimpleNamespace(
+            create_time=lambda: 1.0,
+            status=lambda: psutil.STATUS_ZOMBIE if killed_process else "sleeping",
+            wait=wait,
+            kill=kill,
+        )
+
+    monkeypatch.setattr("app.services.node_runtime_service.psutil.Process", fake_process)
+
+    def helper_signal(pid, signal_name, **_kwargs):
+        nonlocal killed_process
+        killed_process = True
+        helper_signals.append((pid, signal_name))
+
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.host_net.qemu_process_signal",
+        helper_signal,
+    )
+    monkeypatch.setattr(service, "_sweep_qemu_taps", lambda _runtime: None)
+    monkeypatch.setattr(service, "_unregister_pid", lambda *_args: None)
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.host_net.sweep_node_host_ifaces",
+        lambda *_args: None,
+    )
+
+    service._terminate_qemu_runtime(runtime)
+
+    assert graceful == [runtime]
+    assert helper_signals == [(9002, "kill")]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["-no-shutdown"],
+        ["--no-shutdown"],
+        ["-action", "shutdown=pause"],
+        ["--action=shutdown=pause"],
+    ],
+)
+def test_qemu_no_shutdown_guest_state_quits_qemu_without_forcing(
+    monkeypatch, patched_settings, command
+):
+    service = NodeRuntimeService()
+    commands: list[str] = []
+    waits = 0
+
+    def wait(timeout):
+        nonlocal waits
+        waits += 1
+        if waits == 1:
+            raise psutil.TimeoutExpired(timeout, pid=9003)
+        return 0
+
+    process = SimpleNamespace(wait=wait)
+    monkeypatch.setattr(service, "_cleanup_process", lambda _pid, _created: process)
+    monkeypatch.setattr(
+        service,
+        "_qmp_command",
+        lambda _path, command, **_kwargs: commands.append(command)
+        or {"return": {"status": "shutdown"} if command == "query-status" else {}},
+    )
+
+    service._wait_for_qemu_shutdown(
+        {"qmp_socket": "/tmp/qmp.sock", "command": command},
+        9003,
+        1.0,
+        time.monotonic() + 2,
+    )
+
+    assert commands[:2] == ["query-status", "quit"]
+    assert waits == 2
+
+
+def test_qemu_force_stop_does_not_signal_a_recycled_pid(monkeypatch, patched_settings):
+    service = NodeRuntimeService()
+    helper_signals: list[tuple[int, str]] = []
+    monkeypatch.setattr(service, "_cleanup_process", lambda _pid, _created: None)
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.host_net.qemu_process_signal",
+        lambda pid, kind, **_kwargs: helper_signals.append((pid, kind)),
+    )
+
+    service._force_qemu_process(9004, 1.0, {"lab_id": "lab-1", "node_id": 1})
+
+    assert helper_signals == []
+
+
+def test_qemu_stop_refuses_a_runtime_without_recorded_process_identity(
+    monkeypatch, patched_settings
+):
+    service = NodeRuntimeService()
+    proxy_stops: list[dict] = []
+    service._stop_port_forward_proxies = lambda runtime, **_kwargs: proxy_stops.append(runtime)
+
+    with pytest.raises(NodeRuntimeError, match="recorded process start time"):
+        service._terminate_qemu_runtime(
+            {"kind": "qemu", "pid": 9005, "lab_id": "lab-1", "node_id": 1}
+        )
+
+    assert proxy_stops == []
+
+
+def test_qemu_wipe_preserves_disk_when_runtime_identity_is_unverified(
+    patched_settings,
+):
+    service = NodeRuntimeService()
+    work_dir = patched_settings.TMP_DIR / "lab-live-qemu" / "1"
+    work_dir.mkdir(parents=True)
+    disk = work_dir / "virtioa.qcow2"
+    disk.write_text("keep-until-stop-is-confirmed")
+    service._registry[service._key("lab-live-qemu", 1)] = {
+        "lab_id": "lab-live-qemu",
+        "node_id": 1,
+        "kind": "qemu",
+        "pid": 9999,
+        "work_dir": str(work_dir),
+        "qmp_socket": str(work_dir / "qmp.sock"),
+    }
+
+    with pytest.raises(NodeRuntimeError, match="recorded process start time"):
+        service.wipe_node(_QEMU_LAB_DATA, 1, purge=True)
+
+    assert disk.read_text() == "keep-until-stop-is-confirmed"
+
+
+def test_qemu_graceful_shutdown_uses_acpi_when_guest_agent_is_unavailable(
+    monkeypatch, patched_settings
+):
+    service = NodeRuntimeService()
+    requests: list[tuple[str, str]] = []
+    monkeypatch.setattr(service, "_qga_agent_responding", lambda _runtime: False)
+    monkeypatch.setattr(
+        service,
+        "_qmp_command",
+        lambda path, command, **_kwargs: requests.append((path, command)) or {"return": {}}
+    )
+
+    service._request_qemu_graceful_shutdown({"qmp_socket": "/tmp/qmp.sock"})
+
+    assert requests == [("/tmp/qmp.sock", "system_powerdown")]
+
+
+def test_guest_agent_disconnect_falls_back_to_acpi(monkeypatch, patched_settings):
+    service = NodeRuntimeService()
+    requests: list[str] = []
+    commands: list[str] = []
+
+    def disconnected(_path, command, **_kwargs):
+        commands.append(command)
+        if command == "guest-ping":
+            return {"return": {}}
+        raise EOFError("guest agent disconnected during synchronization")
+
+    monkeypatch.setattr(service, "_qga_command", disconnected)
+    monkeypatch.setattr(
+        service,
+        "_qmp_command",
+        lambda _path, command, **_kwargs: requests.append(command) or {"return": {}},
+    )
+
+    service._request_qemu_graceful_shutdown(
+        {
+            "pid": 9008,
+            "pid_create_time": 1.0,
+            "qga_socket": "/tmp/qga.sock",
+            "qmp_socket": "/tmp/qmp.sock",
+        }
+    )
+
+    assert commands == ["guest-ping", "guest-shutdown"]
+    assert requests == ["system_powerdown"]
+
+
+def test_qemu_guest_agent_channel_supports_stock_vga_and_usb_tablet_layouts():
+    command = ["qemu-system-x86_64", "-machine", "type=pc,accel=kvm", "-vga", "virtio", "-usbdevice", "tablet"]
+    for index in range(8):
+        command += ["-device", f"virtio-net-pci,netdev=net{index}"]
+    args = NodeRuntimeService._qemu_guest_agent_args("/tmp/qga.sock", "pc", command)
+    assert any("org.qemu.guest_agent.0" in arg for arg in args)
+
+    q35_usb = [
+        "qemu-system-x86_64", "-machine", "q35,usb=true",
+        "-device", "pcie-root-port,chassis=30,bus=pcie.0,addr=0x1e",
+    ]
+    assert NodeRuntimeService._qemu_guest_agent_args("/tmp/qga.sock", "q35", q35_usb) == []
+
+    near_full = ["qemu-system-x86_64", "-M", "pc", "-nic", "none"]
+    for index in range(28):
+        near_full += ["-device", f"virtio-net-pci,id=net{index}"]
+    near_full += ["-virtfs", "local,path=/tmp/share,mount_tag=hostshare"]
+    assert NodeRuntimeService._qemu_guest_agent_args("/tmp/qga.sock", "pc", near_full) == []
+
+
+def test_existing_qga_channel_accepts_long_options_and_true_boolean():
+    command = [
+        "qemu-system-x86_64", "--chardev",
+        "socket,id=qga,path=/tmp/qga.sock,server=true,wait=false",
+        "--device", "virtserialport,chardev=qga,name=org.qemu.guest_agent.0",
+    ]
+    assert NodeRuntimeService._qga_guest_port(command) == (True, "/tmp/qga.sock")
+
+
+def test_orphan_qemu_match_requires_its_canonical_working_directory(monkeypatch, patched_settings):
+    service = NodeRuntimeService()
+    service.settings.QEMU_BINARY = "/usr/bin/kvm"
+    work_dir = service._work_dir("lab-owner", 3)
+    node = {"uuid": "copied-custom-uuid", "type": "qemu"}
+
+    class Process:
+        info = {
+            "pid": 8765, "name": "kvm",
+            "cmdline": ["/usr/bin/kvm", "-uuid", "copied-custom-uuid",
+                        "-qmp", f"unix:{work_dir / 'qmp.sock'},server,nowait"],
+            "create_time": 42.0,
+        }
+
+        def cwd(self):
+            return str(work_dir)
+
+    monkeypatch.setattr("app.services.node_runtime_service.psutil.process_iter", lambda *_a, **_kw: iter([Process()]))
+    found = service._find_orphan_qemu_runtime("lab-owner", 3, node)
+    assert found and found["pid"] == 8765
+
+    Process.cwd = lambda self: str(work_dir.parent / "another-node")
+    assert service._find_orphan_qemu_runtime("lab-owner", 3, node) is None
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux Unix peer credentials required")
+def test_qga_peer_credentials_must_match_the_recorded_qemu_process():
+    class PeerSocket:
+        def getsockopt(self, *_args):
+            return struct.pack("3i", os.getpid(), os.geteuid(), os.getegid())
+
+    create_time = psutil.Process(os.getpid()).create_time()
+    NodeRuntimeService._verify_qga_peer(PeerSocket(), os.getpid(), create_time)
+
+    with pytest.raises(OSError, match="another process"):
+        NodeRuntimeService._verify_qga_peer(PeerSocket(), os.getpid() + 1, create_time)
+
+
+def test_qemu_graceful_shutdown_uses_guest_agent_when_it_responds(
+    monkeypatch, patched_settings
+):
+    service = NodeRuntimeService()
+    commands: list[str] = []
+    qmp_requests: list[str] = []
+    monkeypatch.setattr(service, "_qga_agent_responding", lambda _runtime: True)
+    monkeypatch.setattr(
+        service,
+        "_qga_command",
+        lambda _path, command, **_kwargs: commands.append(command) or None,
+    )
+    monkeypatch.setattr(
+        service,
+        "_qmp_command",
+        lambda _path, command, **_kwargs: qmp_requests.append(command) or {"return": {}},
+    )
+
+    service._request_qemu_graceful_shutdown(
+        {"qga_socket": "/tmp/qga.sock", "qmp_socket": "/tmp/qmp.sock"}
+    )
+
+    assert commands == ["guest-shutdown"]
+    assert qmp_requests == []
+
+
+def test_qemu_guest_agent_rejection_falls_back_to_acpi(monkeypatch, patched_settings):
+    service = NodeRuntimeService()
+    requests: list[str] = []
+    monkeypatch.setattr(service, "_qga_agent_responding", lambda _runtime: True)
+    monkeypatch.setattr(
+        service,
+        "_qga_command",
+        lambda *_a, **_kw: {"error": {"class": "CommandNotFound", "desc": "rejected"}},
+    )
+    monkeypatch.setattr(
+        service,
+        "_qmp_command",
+        lambda _path, command, **_kwargs: requests.append(command) or {"return": {}},
+    )
+
+    assert service._request_qemu_graceful_shutdown(
+        {"qga_socket": "/tmp/qga.sock", "qmp_socket": "/tmp/qmp.sock"}
+    ) is False
+    assert requests == ["system_powerdown"]
+
+
+def test_qemu_malformed_guest_agent_reply_falls_back_to_acpi(monkeypatch, patched_settings):
+    service = NodeRuntimeService()
+    requests: list[str] = []
+    monkeypatch.setattr(service, "_qga_agent_responding", lambda _runtime: True)
+    monkeypatch.setattr(
+        service,
+        "_qga_command",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            ValueError("malformed guest-agent response")
+        ),
+    )
+    monkeypatch.setattr(
+        service,
+        "_qmp_command",
+        lambda _path, command, **_kwargs: requests.append(command) or {"return": {}},
+    )
+
+    service._request_qemu_graceful_shutdown(
+        {"pid": 9009, "pid_create_time": 1.0, "qga_socket": "/tmp/qga.sock", "qmp_socket": "/tmp/qmp.sock"}
+    )
+
+    assert requests == ["system_powerdown"]
+
+
+def test_qemu_guest_agent_probe_synchronizes_and_ignores_stale_reply(tmp_path, patched_settings):
+    socket_path = Path("/tmp") / f"nve-qga-{os.getpid()}-{id(tmp_path)}.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(socket_path))
+    listener.listen(1)
+    listener.settimeout(2)
+    server_errors: list[Exception] = []
+
+    def read_line(client):
+        data = bytearray()
+        while b"\n" not in data:
+            chunk = client.recv(4096)
+            if not chunk:
+                raise OSError("guest-agent client disconnected")
+            data.extend(chunk)
+        return bytes(data).split(b"\n", 1)[0].lstrip(b"\xff")
+
+    def serve():
+        try:
+            client, _ = listener.accept()
+            with client:
+                sync = json.loads(read_line(client))
+                sync_id = sync["arguments"]["id"]
+                client.sendall(
+                    b'\xff{"return":{"stale":true}}\r\n\xff{"retur\xff'
+                    + json.dumps({"return": sync_id}).encode()
+                    + b"\r\n"
+                )
+                ping = json.loads(read_line(client))
+                assert ping["execute"] == "guest-ping"
+                client.sendall(b'{"return":{}}\r\n')
+        except Exception as exc:  # pragma: no cover - assertion relay for the test thread
+            server_errors.append(exc)
+        finally:
+            listener.close()
+            socket_path.unlink(missing_ok=True)
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    peer_identity = (
+        {"expected_pid": os.getpid(), "expected_create_time": psutil.Process(os.getpid()).create_time()}
+        if hasattr(socket, "SO_PEERCRED")
+        else {}
+    )
+    response = NodeRuntimeService()._qga_command(
+        str(socket_path), "guest-ping", **peer_identity
+    )
+    thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert server_errors == []
+    assert response == {"return": {}}
+
+
+def test_qemu_extended_info_marks_guest_agent_only_when_probe_succeeds(
+    monkeypatch, patched_settings
+):
+    service = NodeRuntimeService()
+    _seed_qemu_runtime(service)
+    monkeypatch.setattr(service, "_is_runtime_alive", lambda _runtime: True)
+    monkeypatch.setattr(service, "_qga_agent_responding", lambda _runtime: True)
+
+    assert service.qemu_guest_agent_status_for_node(_QEMU_LAB_DATA, 1) is True
+
+
+def test_qemu_graceful_stop_does_not_signal_process_when_it_exits(
     monkeypatch, patched_settings, _us203_instance_id
 ):
     """Migrated installs may re-adopt QEMU pids still owned by the old service user."""
@@ -4146,14 +4629,7 @@ def test_qemu_stop_falls_back_to_helper_when_process_owner_changed(
     _us302_helper_mock(monkeypatch, present_bridges={names["bridge1"], names["bridge2"]})
     _setup_us302_qemu_runtime(monkeypatch, patched_settings)
 
-    def deny_direct_signal(_pid, _sig):
-        raise PermissionError("owned by previous service account")
-
     helper_signals: list[tuple[int, str]] = []
-    monkeypatch.setattr(
-        "app.services.node_runtime_service.os.killpg",
-        deny_direct_signal,
-    )
     monkeypatch.setattr(
         "app.services.node_runtime_service.host_net.qemu_process_signal",
         lambda pid, signal_name: helper_signals.append((pid, signal_name)),
@@ -4164,7 +4640,7 @@ def test_qemu_stop_falls_back_to_helper_when_process_owner_changed(
     service.start_node(lab_data, 1)
     service.stop_node(lab_data, 1)
 
-    assert helper_signals == [(7777, "term")]
+    assert helper_signals == []
 
 
 # ---------------------------------------------------------------------------

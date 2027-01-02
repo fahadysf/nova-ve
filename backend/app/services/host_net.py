@@ -994,11 +994,22 @@ def console_proxy_stop(proxy_pid: int) -> None:
     _invoke_helper("console-proxy-stop", str(int(proxy_pid)))
 
 
-def qemu_process_signal(pid: int, signal_name: str) -> None:
+def qemu_process_signal(
+    pid: int,
+    signal_name: str,
+    *,
+    lab_id: str | None = None,
+    node_id: int | None = None,
+) -> None:
     """Signal a registry-authorized QEMU process group via the privileged helper."""
     if signal_name not in {"term", "kill"}:
         raise ValueError(f"invalid qemu signal: {signal_name!r}")
-    _invoke_helper("qemu-process-signal", str(int(pid)), signal_name)
+    args = [str(int(pid)), signal_name]
+    if lab_id is not None or node_id is not None:
+        if not lab_id or node_id is None:
+            raise ValueError("lab_id and node_id must be provided together")
+        args.extend((lab_id, str(int(node_id))))
+    _invoke_helper("qemu-process-signal", *args)
 
 
 def console_proxy_alive(proxy_pid: int) -> bool:

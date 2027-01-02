@@ -1948,17 +1948,52 @@ def test_pid_taking_verb_rejects_unregistered_pid(helper, capsys):
 def test_qemu_process_signal_authorizes_registry_qemu_pid(helper, monkeypatch):
     _seed_pid(helper, 5555, kind="qemu")
     calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(helper.os, "pidfd_open", lambda _pid, _flags: 99, raising=False)
+    monkeypatch.setattr(
+        helper.signal,
+        "pidfd_send_signal",
+        lambda fd, sig: calls.append((fd, sig)),
+        raising=False,
+    )
+    monkeypatch.setattr(helper.os, "close", lambda _fd: None)
 
-    def fake_killpg(pid: int, sig: int) -> None:
-        calls.append((pid, sig))
-
-    monkeypatch.setattr(helper.os, "killpg", fake_killpg)
-
-    rc = helper.main(["qemu-process-signal", "5555", "term"])
+    rc = helper.main(["qemu-process-signal", "5555", "term", "lab-test", "1"])
 
     assert rc == 0
-    assert calls == [(5555, helper.signal.SIGTERM)]
+    assert calls == [(99, helper.signal.SIGTERM)]
     assert not helper._test_calls
+
+
+def test_qemu_process_signal_accepts_the_managed_alternate_qmp_socket(helper, monkeypatch):
+    _seed_pid(helper, 5555, kind="qemu")
+    qmp_path = helper._qemu_qmp_path_for_entry({"lab_id": "lab-test", "node_id": 1})
+    alternate = Path(qmp_path).with_name("qmp-control.sock")
+    (helper._test_proc_root / "5555" / "cmdline").write_bytes(
+        f"/usr/bin/qemu-system-x86_64\0-qmp\0unix:{alternate},server,nowait\0".encode()
+    )
+    calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(helper.os, "pidfd_open", lambda _pid, _flags: 99, raising=False)
+    monkeypatch.setattr(
+        helper.signal,
+        "pidfd_send_signal",
+        lambda fd, sig: calls.append((fd, sig)),
+        raising=False,
+    )
+    monkeypatch.setattr(helper.os, "close", lambda _fd: None)
+
+    rc = helper.main(["qemu-process-signal", "5555", "term", "lab-test", "1"])
+
+    assert rc == 0
+    assert calls == [(99, helper.signal.SIGTERM)]
+
+
+def test_qemu_process_signal_refuses_a_pid_reassigned_to_another_node(helper, monkeypatch):
+    _seed_pid(helper, 5555, kind="qemu")
+    monkeypatch.setattr(helper.os, "killpg", lambda *_args: pytest.fail("no kill"))
+
+    rc = helper.main(["qemu-process-signal", "5555", "kill", "another-lab", "2"])
+
+    assert rc == 2
 
 
 def test_qemu_process_signal_rejects_non_qemu_registry_pid(helper, monkeypatch):

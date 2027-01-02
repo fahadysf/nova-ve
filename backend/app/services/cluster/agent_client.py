@@ -139,14 +139,23 @@ class RemoteAgent:
         return self._request("GET", f"/operations/{operation_id}").json()
 
     def execute(self, request: dict[str, Any]) -> dict[str, Any]:
-        timeout = 900 if request.get("action") in (
-            "start", "iol_snapshot", "config_backup", "config_restore"
-        ) else 180
+        action = request.get("action")
+        if action in ("start", "iol_snapshot", "config_backup", "config_restore"):
+            timeout = 900
+        elif action in ("prestop", "stop", "wipe"):
+            lab = request.get("lab") or {}
+            nodes = lab.get("nodes") or {}
+            node = nodes.get(str(request.get("node_id"))) if isinstance(nodes, dict) else None
+            node_type = node.get("type") if isinstance(node, dict) else None
+            timeout = 900 if node_type in (None, "", "qemu") else 180
+        else:
+            timeout = 180
         return self._request("POST", "/operations", json=request, timeout=timeout).json()
 
     def query(self, name: str, lab_id: str, node_id: int, args: dict[str, Any]) -> Any:
         body = {"name": name, "lab_id": lab_id, "node_id": node_id, "args": args}
-        return self._request("POST", "/query", json=body).json()["result"]
+        timeout = 2 if name == "qemu_guest_agent_status" else 15
+        return self._request("POST", "/query", json=body, timeout=timeout).json()["result"]
 
     def open_iol_snapshot(self, lab: dict[str, Any], node_id: int) -> BinaryIO:
         return self._stream_binary("/snapshot", {"lab": lab, "node_id": node_id})

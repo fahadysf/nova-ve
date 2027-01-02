@@ -2,6 +2,7 @@
 """The agent's execution contract and its mutually authenticated transport (#436)."""
 
 import asyncio
+from contextlib import nullcontext
 import re
 import hashlib
 import io
@@ -19,7 +20,7 @@ import pytest
 
 from app import cluster_agent
 from app.services.cluster import artifacts, pki
-from app.services.cluster.agent_client import RemoteAgent
+from app.services.cluster.agent_client import LocalAgent, RemoteAgent
 from app.services.cluster.agent_core import AgentCore
 from app.services.cluster.protocol import ClusterError, HostUnreachable
 from app.services.cluster.registry import cluster_registry
@@ -254,9 +255,86 @@ def test_config_restore_uses_the_long_execute_timeout(monkeypatch):
 
     agent.execute({"action": "config_restore"})
     agent.execute({"action": "config_backup"})
-    agent.execute({"action": "stop"})
+    agent.execute({"action": "stop", "lab": {"nodes": {"1": {"type": "qemu"}}}, "node_id": 1})
+    agent.execute({"action": "wipe", "lab": {"nodes": {"1": {"type": "qemu"}}}, "node_id": 1})
+    agent.execute({"action": "stop", "lab": {"nodes": {"1": {"type": "docker"}}}, "node_id": 1})
+    agent.execute({"action": "wipe", "lab": {"nodes": {"1": {"type": "docker"}}}, "node_id": 1})
+    agent.execute({"action": "stop"})  # Unknown identity stays on the conservative long timeout.
 
-    assert seen == [900, 900, 180]
+    assert seen == [900, 900, 900, 900, 180, 180, 900]
+
+
+def test_remote_guest_agent_query_uses_its_short_timeout(monkeypatch):
+    seen = []
+
+    def fake_request(self, method, path, *, timeout=15, **kwargs):
+        seen.append((timeout, kwargs.get("json")))
+        return SimpleNamespace(json=lambda: {"result": {"running": True}})
+
+    monkeypatch.setattr(RemoteAgent, "_request", fake_request)
+    agent = RemoteAgent(HOST_ID, "127.0.0.1", 443, None)
+
+    result = agent.query("qemu_guest_agent_status", "lab-id", 7, {})
+
+    assert result == {"running": True}
+    assert seen == [
+        (
+            2,
+            {"name": "qemu_guest_agent_status", "lab_id": "lab-id", "node_id": 7, "args": {}},
+        )
+    ]
+
+
+def test_local_agent_keeps_the_query_contract():
+    core = SimpleNamespace(
+        status=lambda: {},
+        inventory=lambda: [],
+        operation=lambda _operation_id: {},
+        execute=lambda _request: {},
+        query=lambda name, lab_id, node_id, args: (name, lab_id, node_id, args),
+        open_iol_snapshot=lambda *_args: None,
+        open_config_snapshot=lambda *_args: None,
+        resolve_image=lambda _node: {},
+        capture=lambda *_args: {},
+    )
+    local = LocalAgent(HOST_ID, core)
+
+    assert local.query("logs", LAB_ID, 4, {"tail": 10}) == (
+        "logs", LAB_ID, 4, {"tail": 10}
+    )
+
+
+def test_pid_unregister_can_preserve_a_reused_pid_owned_by_another_node(monkeypatch):
+    from app.services import runtime_pids
+
+    old = {"pid": 123, "lab_id": "old-lab", "node_id": 1, "kind": "qemu"}
+    reused = {"pid": 123, "lab_id": "new-lab", "node_id": 2, "kind": "qemu"}
+    writes = []
+    monkeypatch.setattr(runtime_pids, "_registry_lock", lambda: nullcontext())
+    monkeypatch.setattr(runtime_pids, "_read_registry", lambda: [old, reused])
+    monkeypatch.setattr(runtime_pids, "_atomic_write", writes.append)
+
+    runtime_pids.unregister(123, lab_id="old-lab", node_id=1)
+
+    assert writes == [[reused]]
+
+
+def test_guest_agent_status_query_runs_on_the_compute_host(monkeypatch, cluster_env):
+    core = AgentCore(mirror_labs=True)
+    calls = []
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "qemu_guest_agent_running",
+        lambda self, lab_id, node_id: calls.append((lab_id, node_id)) or True,
+    )
+
+    result = core.query(
+        "qemu_guest_agent_status", LAB_ID, 7,
+        {"lab": {"id": LAB_ID, "nodes": {"7": node(7)}}},
+    )
+
+    assert result == {"running": True}
+    assert calls == [(LAB_ID, 7)]
 
 
 def test_operation_ids_are_idempotent_and_revisions_fence_delayed_requests(cluster_env, runtime):

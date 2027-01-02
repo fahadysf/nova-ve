@@ -85,7 +85,7 @@ def labs_dir(tmp_path, monkeypatch):
 @pytest.fixture
 def host(monkeypatch):
     """The host teardown: what it was asked for, and a failure to raise."""
-    state = SimpleNamespace(torn_down=[], failure=None)
+    state = SimpleNamespace(torn_down=[], pre_stopped=[], failure=None)
 
     def stop_nodes(_data, filename):
         state.torn_down.append(filename)
@@ -94,6 +94,13 @@ def host(monkeypatch):
 
     monkeypatch.setattr(lab_service, "_cleanup_lab_node_runtime", stop_nodes)
     monkeypatch.setattr(lab_service, "_cleanup_lab_network_runtime", lambda *_: None)
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "prestop_node",
+        lambda _self, data, node_id: state.pre_stopped.append(
+            (str(data.get("id") or ""), node_id)
+        ),
+    )
     return state
 
 

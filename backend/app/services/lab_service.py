@@ -1021,6 +1021,7 @@ class LabService:
         normalized_filename = _normalize_relative_lab_path(filename)
         result = await self.db.execute(
             select(LabMeta).where(LabMeta.filename == normalized_filename)
+            .execution_options(populate_existing=True)
         )
         lab = result.scalar_one_or_none()
         if lab is not None:
@@ -1028,7 +1029,9 @@ class LabService:
         return lab
 
     async def list_labs(self) -> list[LabMeta]:
-        result = await self.db.execute(select(LabMeta))
+        result = await self.db.execute(
+            select(LabMeta).execution_options(populate_existing=True)
+        )
         return list(result.scalars().all())
 
     @staticmethod

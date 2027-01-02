@@ -425,7 +425,7 @@ async def _delete(record: Any, principal: Any, db: AsyncSession) -> JSONResponse
     async def precondition(folder: str, descendants: list, folder_labs: list) -> dict | None:
         nonlocal started, problem, expired
         refused = {"code": 409, "status": "fail"}
-        if time.time() >= record.expires_at:
+        if not started and time.time() >= record.expires_at:
             expired = True
             return refused
         try:
@@ -451,7 +451,7 @@ async def _delete(record: Any, principal: Any, db: AsyncSession) -> JSONResponse
             problem = found
             return refused
         # Last, so that as little as possible separates it from the deletion.
-        if time.time() >= record.expires_at:
+        if not started and time.time() >= record.expires_at:
             expired = True
             return refused
         started = True

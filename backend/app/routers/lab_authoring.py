@@ -667,7 +667,7 @@ async def _delete(record: _Record, principal: Any, db: AsyncSession) -> JSONResp
     async def precondition(scoped_path: str, reserved_id: str, row: Any) -> dict | None:
         nonlocal started, problem, expired
         refused = {"code": 409, "status": "fail"}
-        if time.time() >= record.expires_at:
+        if not started and time.time() >= record.expires_at:
             expired = True
             return refused
         if not _may_delete(principal.user, row):
@@ -687,7 +687,7 @@ async def _delete(record: _Record, principal: Any, db: AsyncSession) -> JSONResp
         refusal = await _authority_refusal(record, principal.id, db, row)
         if refusal is not None:
             return refusal
-        if time.time() >= record.expires_at:
+        if not started and time.time() >= record.expires_at:
             expired = True
             return refused
         started = True

@@ -740,6 +740,23 @@ def test_runtime_from_qemu_cmdline_recovers_cdrom_arbitrary_key_order() -> None:
     assert non_drive["overlay_paths"] == ["/tmp/real.qcow2"]
     assert non_drive["cdrom_path"] is None
 
+
+def test_adopted_qemu_runtime_recovers_the_guest_agent_socket() -> None:
+    runtime = NodeRuntimeService._runtime_from_qemu_cmdline(
+        lab_id="lab-qga",
+        node_id=1,
+        node={"name": "R1", "console": "telnet", "ethernet": 0},
+        cmdline=[
+            "qemu-system-x86_64",
+            "-chardev", "socket,id=nova_ve_qga,path=/tmp/qga.sock,server=on,wait=off",
+            "-device", "virtserialport,chardev=nova_ve_qga,name=org.qemu.guest_agent.0",
+        ],
+        pid=100,
+        create_time=1.0,
+    )
+
+    assert runtime["qga_socket"] == "/tmp/qga.sock"
+
 def test_virtide_uses_passed_qemu_binary_and_rejects_malformed_version_safely(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -909,7 +926,8 @@ def test_single_disk_sata_drops_the_pc_ahci_pin_from_the_14th_nic_on(
     assert "ahci,id=ahci0,bus=pci.0" in tokens
     assert "ahci,id=ahci0,bus=pci.0,addr=0x10" not in tokens
     assert not any("addr=0x10" in token for token in tokens)
-    assert tokens.count("-device") == 16  # 14 NICs + the AHCI controller + its ide-hd
+    # The QGA controller and guest-agent port add two devices after the existing layout.
+    assert tokens.count("-device") == 18
     assert "ide-hd,bus=ahci0.0,drive=drive-sata-disk0,id=drive-sata-disk0,bootindex=1" in tokens
 
 
@@ -1014,6 +1032,188 @@ def test_pc_multi_disk_sata_with_16_nics_auto_places_the_ahci0_controller(
     assert sum(1 for token in tokens if token.startswith("e1000,netdev=net")) == 16
     last_nic = max(index for index, token in enumerate(tokens) if token.startswith("e1000,netdev=net"))
     assert tokens.index("ahci,id=ahci0,bus=pci.0") > last_nic
+
+
+def test_guest_agent_controller_does_not_shift_pc_13_nic_sata_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = _service(tmp_path)
+    img_dir = tmp_path / "images" / "qemu" / "sata13"
+    _touch_qcow2(img_dir / "sataa.qcow2")
+    node = {
+        "name": "SW1", "image": "sata13", "console": "telnet", "ethernet": 13,
+        "firstmac": "00:50:00:00:00:00", "machine_override": "pc",
+        "extras": {"disk_bus": "sata"},
+    }
+
+    tokens = _preview_tokens(svc, node, monkeypatch)
+
+    nic_indices = [
+        index for index, token in enumerate(tokens)
+        if token.startswith("e1000,netdev=net")
+    ]
+    ahci_index = next(
+        index for index, token in enumerate(tokens) if token.startswith("ahci,id=ahci0")
+    )
+    guest_agent_controller_index = tokens.index("virtio-serial-pci,bus=pci.0,addr=0x1f")
+    assert len(nic_indices) == 13
+    assert max(nic_indices) < ahci_index < guest_agent_controller_index
+
+
+def test_guest_agent_controller_uses_reserved_q35_root_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = _service(tmp_path)
+    node = {
+        "name": "R1", "image": "missing", "console": "telnet", "ethernet": 1,
+        "firstmac": "00:50:00:00:00:00", "machine_override": "q35",
+    }
+
+    tokens = _preview_tokens(svc, node, monkeypatch)
+
+    assert "virtio-serial-pci,bus=pcie.0,addr=0x1e" in tokens
+
+
+def test_custom_chardev_options_do_not_remove_the_managed_guest_agent_channel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = _service(tmp_path)
+    node = {
+        "name": "R1", "image": "missing", "console": "telnet", "ethernet": 1,
+        "machine_override": "pc", "extras": {"qemu_options": "-chardev null,id=aux"},
+    }
+
+    tokens = _preview_tokens(svc, node, monkeypatch)
+
+    assert "null,id=aux" in tokens
+    assert any(
+        token.startswith("socket,id=nova_ve_qga,path=<work-dir>/qga.sock") for token in tokens
+    )
+    assert "virtserialport,chardev=nova_ve_qga,name=org.qemu.guest_agent.0" in tokens
+
+
+@pytest.mark.parametrize(
+    ("machine", "device", "expected"),
+    [
+        ("type=q35,accel=kvm", "e1000,addr=0x1f.0", "virtio-serial-pci,bus=pcie.0,addr=0x1e"),
+        ("pc", "e1000,addr=1f", "virtio-serial-pci,bus=pci.0,addr=0x1e"),
+        ("pc-1.0", "e1000,addr=1f", "virtio-serial-pci,bus=pci.0,addr=0x1e"),
+    ],
+)
+def test_guest_agent_uses_effective_machine_and_parses_pci_address_forms(
+    machine: str, device: str, expected: str
+) -> None:
+    base = ["-machine", machine, "-device", device]
+
+    args = NodeRuntimeService._qemu_guest_agent_args("/tmp/qmp.sock", "pc", base)
+
+    assert expected in args
+
+
+def test_existing_guest_agent_chardev_is_reused_without_adding_a_duplicate() -> None:
+    command = [
+        "-chardev", "socket,id=manual,path=manual-qga.sock,server,nowait",
+        "-device", "driver=virtserialport,chardev=manual,name=org.qemu.guest_agent.0",
+    ]
+
+    assert NodeRuntimeService._qemu_guest_agent_args("/tmp/qmp.sock", "pc", command) == []
+    assert NodeRuntimeService._qga_socket_from_command(command, Path("/work/node")) == (
+        "/work/node/manual-qga.sock"
+    )
+
+
+def test_qga_chardev_id_avoids_operator_defined_id() -> None:
+    args = NodeRuntimeService._qemu_guest_agent_args(
+        "/tmp/qga.sock", "pc", ["-chardev", "null,id=nova_ve_qga"]
+    )
+
+    assert "socket,id=nova_ve_qga_1,path=/tmp/qga.sock,server=on,wait=off" in args
+
+
+def test_qga_socket_path_avoids_operator_defined_socket_path() -> None:
+    args = NodeRuntimeService._qemu_guest_agent_args(
+        "/tmp/qga.sock",
+        "pc",
+        ["-chardev", "socket,id=aux,path=/tmp/qga.sock,server=on,wait=off"],
+    )
+
+    assert "socket,id=nova_ve_qga,path=/tmp/qga-1.sock,server=on,wait=off" in args
+
+
+def test_qmp_listener_path_tracks_custom_unix_listener() -> None:
+    path = NodeRuntimeService._qmp_socket_from_command(
+        ["-qmp", "unix:custom/qmp.sock,server,nowait"], Path("/work/node")
+    )
+
+    assert path == "/work/node/custom/qmp.sock"
+
+
+def test_managed_qmp_listener_is_kept_alongside_a_custom_tcp_monitor() -> None:
+    args = NodeRuntimeService._managed_qmp_args(
+        ["-qmp", "tcp:127.0.0.1:4444,server,nowait"], Path("/work/node")
+    )
+
+    assert args == ["-qmp", "unix:/work/node/qmp.sock,server,nowait"]
+
+
+def test_managed_qmp_listener_uses_alternate_path_when_default_is_a_client() -> None:
+    args = NodeRuntimeService._managed_qmp_args(
+        ["-qmp", "unix:/work/node/qmp.sock,client,nowait"], Path("/work/node")
+    )
+
+    assert args == ["-qmp", "unix:/work/node/qmp-control.sock,server,nowait"]
+
+
+def test_guest_agent_slot_is_omitted_when_pc_root_bus_is_full() -> None:
+    command = ["-machine", "pc", "-netdev", "user,id=net0"]
+    for index in range(29):
+        command += ["-device", f"e1000,id=nic{index}"]
+
+    assert NodeRuntimeService._qemu_guest_agent_args("/tmp/qmp.sock", "pc", command) == []
+
+
+def test_guest_agent_slot_is_omitted_when_implicit_virtio_drive_fills_pc_bus() -> None:
+    command = ["-machine", "pc", "-netdev", "user,id=net0"]
+    for index in range(28):
+        command += ["-device", f"e1000,id=nic{index}"]
+    command += ["-drive", "if=virtio,file=null-co://,format=raw"]
+
+    assert NodeRuntimeService._qemu_guest_agent_args("/tmp/qmp.sock", "pc", command) == []
+
+
+def test_guest_agent_slot_is_omitted_at_q35_root_port_and_disk_limit() -> None:
+    command = ["-machine", "q35", "-netdev", "user,id=net0"]
+    for index in range(25):
+        command += [
+            "-device",
+            f"pcie-root-port,id=rp{index},chassis={index + 1},slot={index + 1}",
+        ]
+    command += ["-device", "e1000,netdev=net0,bus=rp0"]
+    for index in range(4):
+        command += ["-device", f"virtio-blk-pci,id=disk{index}"]
+
+    assert NodeRuntimeService._qemu_guest_agent_args("/tmp/qmp.sock", "q35", command) == []
+
+
+def test_guest_agent_slot_ignores_addresses_on_a_child_pci_bus() -> None:
+    command = ["-machine", "pc", "-device", "pci-bridge,id=bridge0,chassis_nr=1"]
+    for index, slot in enumerate(range(17, 32)):
+        command += ["-device", f"virtio-rng-pci,id=rng{index},bus=bridge0,addr={slot:x}"]
+
+    args = NodeRuntimeService._qemu_guest_agent_args("/tmp/qmp.sock", "pc", command)
+
+    assert "virtio-serial-pci,bus=pci.0,addr=0x1f" in args
+
+
+def test_guest_agent_slot_counts_q35_root_port_addr_not_downstream_slot() -> None:
+    command = [
+        "-machine", "q35",
+        "-device", "pcie-root-port,id=rp0,chassis=1,slot=3,addr=0x1e",
+    ]
+
+    args = NodeRuntimeService._qemu_guest_agent_args("/tmp/qga.sock", "pc", command)
+
+    assert "virtio-serial-pci,bus=pcie.0,addr=0x1d" in args
 
 
 @pytest.mark.parametrize(

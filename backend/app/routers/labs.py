@@ -113,7 +113,10 @@ from app.services.link_service import (
 from app.services.network_service import NetworkServiceError, network_service
 from app.services.node_catalog_service import NodeCatalogService
 from app.services.cloud_inventory_service import SharedCloudReferenceError
-from app.services.shared_network_service import patch_violation
+from app.services.shared_network_service import (
+    assert_no_external_members_for_scope,
+    patch_violation,
+)
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService, resolve_template_disk_bus
 from app.services.node_config_backup import ConfigBackupError, _ARCHIVE_NAME_RE
 from app.services.cluster.protocol import ACTIVE_STATES, ClusterError
@@ -2329,7 +2332,18 @@ async def get_node(
         }
 
     lab_id = str(data.get("id", "")).strip()
-    enriched = NodeRuntimeService().enrich_node(lab_id, node_id, node) if lab_id else node
+    enriched = node
+    if lab_id:
+        runtime = NodeRuntimeService()
+
+        def extended_node_info() -> dict:
+            result = runtime.enrich_node(lab_id, node_id, node)
+            result["qemu_guest_agent_running"] = runtime.qemu_guest_agent_status_for_node(
+                data, node_id
+            )
+            return result
+
+        enriched = await run_in_threadpool(extended_node_info)
     return {
         "code": 200,
         "status": "success",
@@ -2556,9 +2570,10 @@ async def _remove_runtime(data: dict, node_id: int, db: AsyncSession) -> dict | 
         )
     except NodeRuntimeError as exc:
         # Deleting a node that a host may still run would orphan it. A purely
-        # local node keeps its existing behaviour.
-        if managed:
-            return {"code": 409, "status": "fail", "reason": "host_unreachable", "message": str(exc)}
+        # local QEMU must remain in the lab when stop identity cannot be proved.
+        if managed or node.get("type") == "qemu":
+            reason = "host_unreachable" if managed else "runtime_cleanup_failed"
+            return {"code": 409, "status": "fail", "reason": reason, "message": str(exc)}
     if cluster_registry.remote(lab_id, node_id) is not None:
         return {
             "code": 409, "status": "fail", "reason": "host_unknown_state",
@@ -5372,9 +5387,128 @@ async def delete_lab_guarded(
             )
         node_ids = {int(i) for i in existing.get("nodes") or {} if str(i).isdecimal()}
         node_ids |= cluster_registry.remote_node_ids(deleted_id)
+        if deleted_id:
+            node_ids |= NodeRuntimeService().lab_runtime_node_ids(deleted_id)
         async with cluster_service.exclusive(deleted_id, node_ids):
             try:
+                # QEMU's 300-second graceful stop must not hold the host-wide IPAM
+                # lock. Reserve these node ids, stop their runtimes first, then
+                # re-read membership under the normal delete locks before cleanup.
+                nodes_before_stop = existing.get("nodes") or {}
+                qemu_nodes = {
+                    node_id
+                    for node_id in node_ids
+                    if (
+                        isinstance(nodes_before_stop.get(str(node_id)), dict)
+                        and nodes_before_stop[str(node_id)].get("type") == "qemu"
+                    )
+                    or (
+                        (record := NodeRuntimeService()._runtime_record(
+                            deleted_id, node_id, include_stopped=True
+                        )) is not None
+                        and record.get("kind") == "qemu"
+                    )
+                }
+                # Authorization and known shared-network refusals must precede
+                # runtime effects. This preflight lock is short; the graceful
+                # QEMU wait happens only after it has released the host IPAM lock.
                 async with lab_membership_lock(scoped_path, ipam=True):
+                    preflight_lab = await lab_service.get_lab_by_filename(scoped_path)
+                    preflight_file = _lab_file_path(scoped_path)
+                    if preflight_lab is not None:
+                        if (
+                            preflight_lab.owner != current_user.username
+                            and current_user.role != "admin"
+                        ):
+                            return {
+                                "code": 403,
+                                "status": "fail",
+                                "message": "Access denied.",
+                            }
+                    elif not preflight_file.is_file():
+                        return {
+                            "code": 404,
+                            "status": "fail",
+                            "message": "Lab does not exist (60038).",
+                        }
+                    elif current_user.role != "admin":
+                        return {
+                            "code": 403,
+                            "status": "fail",
+                            "message": "Access denied.",
+                        }
+                    try:
+                        current_before_stop = json.loads(preflight_file.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        current_before_stop = {}
+                    if not isinstance(current_before_stop, dict):
+                        current_before_stop = {}
+                    current_node_ids = {
+                        int(value) for value in (current_before_stop.get("nodes") or {})
+                        if str(value).isdecimal()
+                    }
+                    original_node_ids = {
+                        int(value) for value in nodes_before_stop
+                        if str(value).isdecimal()
+                    }
+                    if (
+                        (deleted_id and lab_identity(current_before_stop) != deleted_id)
+                        or current_node_ids != original_node_ids
+                    ):
+                        return {
+                            "code": 409,
+                            "status": "fail",
+                            "reason": "lab_changed",
+                            "message": "The lab changed while deletion was being prepared; retry the delete.",
+                        }
+                    await asyncio.to_thread(
+                        assert_no_external_members_for_scope, scoped_path
+                    )
+                    if precondition is not None and qemu_nodes:
+                        refusal = await precondition(scoped_path, deleted_id, preflight_lab)
+                        if refusal is not None:
+                            return refusal
+                for node_id in sorted(qemu_nodes):
+                    runtime = NodeRuntimeService()
+                    await run_mutation(runtime.prestop_node, existing, node_id)
+
+                async with lab_membership_lock(scoped_path, ipam=True):
+                    try:
+                        current_data = json.loads(
+                            _lab_file_path(scoped_path).read_text(encoding="utf-8")
+                        )
+                    except (OSError, ValueError):
+                        current_data = {}
+                    if not isinstance(current_data, dict):
+                        current_data = {}
+                    if deleted_id and lab_identity(current_data) != deleted_id:
+                        return {
+                            "code": 409,
+                            "status": "fail",
+                            "reason": "lab_identity_changed",
+                            "message": "The lab changed while its nodes were stopping; retry the delete.",
+                        }
+                    current_nodes = current_data.get("nodes") or {}
+                    current_ids = {int(i) for i in current_nodes if str(i).isdecimal()}
+                    if not current_ids.issubset(node_ids):
+                        return {
+                            "code": 409,
+                            "status": "fail",
+                            "reason": "lab_membership_changed",
+                            "message": "The lab's node membership changed while nodes were stopping; retry the delete.",
+                        }
+                    if any(
+                        str(node_id) in nodes_before_stop
+                        and _node_identity(nodes_before_stop[str(node_id)] or {})
+                        != _node_identity(current_nodes.get(str(node_id)) or {})
+                        for node_id in current_ids
+                    ):
+                        return {
+                            "code": 409,
+                            "status": "fail",
+                            "reason": "node_identity_changed",
+                            "message": "A node changed while the lab was stopping; retry the delete.",
+                        }
                     lab = await lab_service.get_lab_by_filename(scoped_path)
                     if precondition is not None:
                         refusal = await precondition(scoped_path, deleted_id, lab)
